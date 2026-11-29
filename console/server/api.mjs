@@ -375,24 +375,37 @@ export function createConsoleApi(options) {
     }
 
 
-    // ── Agent: LLM route config + session traces + one agent turn ────────
+
+    // ── Agent: configuration (global + per-workspace), traces, one turn ───
     if (path === '/agent/config' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, config: agent.readConfig() })
+      const ws = url.searchParams.get('workspaceId')
+      return sendJson(res, 200, { ok: true, config: agent.readConfig(ws || undefined) })
     }
     if (path === '/agent/config' && req.method === 'PUT') {
       const body = await readBody(req)
+      const ws = url.searchParams.get('workspaceId') || body.workspaceId || undefined
+      if (ws && !findWorkspace(ws)) return sendJson(res, 404, { ok: false, error: 'workspace not found' })
       const patch = {}
       for (const key of ['provider', 'model', 'reasoningEffort', 'dshHome', 'profile', 'runner', 'apiKeyEnv', 'apiKey']) {
         if (body[key] !== undefined) patch[key] = String(body[key])
       }
       try {
-        return sendJson(res, 200, { ok: true, config: agent.writeConfig(patch) })
+        const config = agent.writeConfig(patch, ws, Boolean(body.reset))
+        return sendJson(res, 200, { ok: true, config })
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: String(e && e.message ? e.message : e) })
       }
     }
     if (path === '/agent/sessions' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, sessions: agent.listSessions().slice(0, 50) })
+      const ws = url.searchParams.get('workspaceId')
+      const workspace = ws ? findWorkspace(ws) : null
+      let sessions = agent.listSessions()
+      if (workspace) {
+        // A session belongs to the workspace whose directory DSH named it after.
+        const slug = agent.workspaceSlug(workspace.path)
+        sessions = sessions.filter((s) => s.workspace === slug)
+      }
+      return sendJson(res, 200, { ok: true, sessions: sessions.slice(0, 80) })
     }
     const traceMatch = path.match(/^\/agent\/sessions\/([A-Za-z0-9-]+)\/trace$/)
     if (traceMatch && req.method === 'GET') {
@@ -403,11 +416,16 @@ export function createConsoleApi(options) {
     if (path === '/agent/run' && req.method === 'POST') {
       const body = await readBody(req)
       const prompt = String(body.prompt ?? '').trim()
-      const cwd = String(body.cwd ?? '');
+      const sessionId = body.sessionId ? String(body.sessionId) : undefined
+      const workspaceId = body.workspaceId ? String(body.workspaceId) : undefined
       if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt 不能为空' })
-      if (!cwd) return sendJson(res, 400, { ok: false, error: 'cwd 不能为空' })
-      const result = await agent.run(prompt, cwd);
-      return sendJson(res, 200, result)
+      // The working directory is the workspace's own path, resolved here rather
+      // than trusted from the client: the agent must audit the selected project,
+      // not wherever the console happens to live.
+      let cwd = workspaceId ? findWorkspace(workspaceId)?.path : String(body.cwd ?? '')
+      if (!cwd) return sendJson(res, 400, { ok: false, error: 'workspaceId 或 cwd 必填' })
+      const result = await agent.run({ prompt, cwd, workspaceId, sessionId })
+      return sendJson(res, 200, { ...result, workspaceId, cwd })
     }
     // ── Workspace ledger (counts + latest sessions) ──────────────────────
     const ledgerMatch = path.match(/^\/workspaces\/([^/]+)\/ledger$/)

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
-const props = defineProps<{ cwd?: string }>()
+const props = defineProps<{ cwd?: string; workspaceId?: string }>()
 import { ElMessage } from 'element-plus'
 import { API_BASE } from '../api'
 
@@ -15,6 +15,8 @@ interface AgentConfig {
   apiKeyPresent: boolean
   runnerPresent: boolean
   sessionsRootPresent: boolean
+  scope: string
+  overrides: string[]
 }
 
 interface TraceEvent {
@@ -41,6 +43,14 @@ const saving = ref(false)
 const runPrompt = ref("")
 const runBusy = ref(false)
 const runResult = ref<{ ok: boolean; text: string } | null>(null)
+const scope = ref<"global" | "workspace">("global")
+const overrides = ref<string[]>([])
+const continueMode = ref(false)
+
+/** Query string for workspace-scoped requests. */
+function wsQuery() {
+  return props.workspaceId ? "?workspaceId=" + encodeURIComponent(props.workspaceId) : ""
+}
 
 async function runAgent() {
   const prompt = runPrompt.value.trim()
@@ -51,13 +61,16 @@ async function runAgent() {
   runBusy.value = true
   runResult.value = null
   try {
+    const body: Record<string, string> = { prompt, cwd: props.cwd || "" }
+    if (props.workspaceId) body.workspaceId = props.workspaceId
+    if (continueMode.value && activeId.value) body.sessionId = activeId.value
     const r = await getJson(API_BASE + "/agent/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt, cwd: props.cwd || "" }),
+      body: JSON.stringify(body),
     })
     runResult.value = r.ok
-      ? { ok: true, text: "完成 · 会话 " + (r.sessionId || "?") }
+      ? { ok: true, text: (r.continued ? "已续会话 " : "完成 · 会话 ") + (r.sessionId || "?") }
       : { ok: false, text: (r.error || r.stderr || "运行失败").trim() }
     if (r.sessionId) await open(r.sessionId)
     await loadSessions()
@@ -72,6 +85,8 @@ const loading = ref(false)
 
 function apply(c: AgentConfig) {
   config.value = c
+  scope.value = (c.scope as "global" | "workspace") || "global"
+  overrides.value = c.overrides || []
   form.value = {
     provider: c.provider,
     model: c.model,
@@ -89,7 +104,7 @@ async function getJson(url: string, init?: RequestInit) {
 
 async function load() {
   try {
-    const r = await getJson(API_BASE + "/agent/config")
+    const r = await getJson(API_BASE + "/agent/config" + wsQuery())
     if (r.ok) apply(r.config)
   } catch (e) {
     ElMessage.error("读取 agent 配置失败: " + String(e))
@@ -99,7 +114,7 @@ async function load() {
 
 async function loadSessions() {
   try {
-    const r = await getJson(API_BASE + "/agent/sessions")
+    const r = await getJson(API_BASE + "/agent/sessions" + wsQuery())
     if (r.ok) sessions.value = r.sessions || []
     if (!activeId.value && sessions.value.length > 0) await open(sessions.value[0].sessionId)
   } catch {
@@ -117,7 +132,15 @@ async function open(id: string) {
   }
 }
 
-async function save() {
+/**
+ * Save the form at the chosen level.
+ *
+ * '全局' changes the default every workspace inherits; '本工作区' writes an
+ * override for this workspace only. Keeping the two explicit is the point:
+ * a workspace with no override keeps following global changes, and that is
+ * invisible unless the level is shown.
+ */
+async function save(level: "global" | "workspace") {
   saving.value = true
   try {
     const body: Record<string, string> = {
@@ -128,16 +151,38 @@ async function save() {
       runner: form.value.runner,
     }
     if (form.value.apiKey.trim()) body.apiKey = form.value.apiKey.trim()
-    const r = await getJson(API_BASE + "/agent/config", {
+    const qs = level === "workspace" ? wsQuery() : ""
+    const r = await getJson(API_BASE + "/agent/config" + qs, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     })
     if (r.ok) {
       apply(r.config)
-      ElMessage.success("已保存")
+      ElMessage.success(level === "workspace" ? "已保存为本工作区覆盖" : "已保存为全局配置")
     } else {
       ElMessage.error(r.error || "保存失败")
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+/** Drop this workspace's overrides and go back to inheriting the global level. */
+async function resetOverride() {
+  if (!props.workspaceId) return
+  saving.value = true
+  try {
+    const r = await getJson(API_BASE + "/agent/config" + wsQuery(), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reset: true }),
+    })
+    if (r.ok) {
+      apply(r.config)
+      ElMessage.success("已恢复继承全局配置")
+    } else {
+      ElMessage.error(r.error || "操作失败")
     }
   } finally {
     saving.value = false
@@ -169,7 +214,9 @@ onMounted(load)
     <section class="panel">
       <div class="panel-head">
         <span class="panel-title">发起一轮</span>
-        <span class="hint">工作目录：{{ cwd || "(未选择工作区)" }} · 会新建一个 agent 会话，结果可在下方回看</span>
+        <span class="hint">
+          工作目录：{{ cwd || "(未选择工作区)" }} · 单次任务新建会话；勾选「继续所选会话」则接着上一轮说
+        </span>
       </div>
       <textarea
         v-model="runPrompt"
@@ -178,13 +225,21 @@ onMounted(load)
         placeholder="例如：按 ctx-audit-auditor skill 对当前目录做一轮审计，Phase 0 体检 + 覆盖 triage + 对最能判的 3 条定向取证，输出 JSON"
       />
       <div class="panel-actions">
-        <el-button type="primary" :loading="runBusy" :disabled="!cwd" @click="runAgent">运行</el-button>
+        <el-button type="primary" :loading="runBusy" :disabled="!cwd" @click="runAgent">
+          {{ continueMode ? "继续会话" : "单次运行" }}
+        </el-button>
+        <el-checkbox v-model="continueMode" :disabled="!activeId">继续所选会话</el-checkbox>
+        <span class="hint" v-if="continueMode && activeId">接续 {{ activeId.slice(8, 20) }}</span>
+        <span class="hint" v-else-if="continueMode">先在下方选一个会话</span>
         <span class="hint" v-if="runResult" :class="runResult.ok ? 'ok-text' : 'err-text'">{{ runResult.text }}</span>
       </div>
     </section>
     <section class="panel">
       <div class="panel-head">
         <span class="panel-title">LLM 路由</span>
+        <span class="scope" :class="scope === 'workspace' ? 'ws' : ''">
+          {{ scope === "workspace" ? "本工作区覆盖（" + overrides.join(", ") + "）" : "继承全局" }}
+        </span>
         <span class="status" :class="status.ok ? 'ok' : 'warn'">{{ status.text }}</span>
       </div>
       <div class="form-grid">
@@ -196,7 +251,14 @@ onMounted(load)
         <label class="wide">API key<input v-model="form.apiKey" type="password" :placeholder="config && config.apiKeyPresent ? '已配置（留空则不修改）' : '粘贴 key'" /></label>
       </div>
       <div class="panel-actions">
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="save('global')">保存为全局</el-button>
+        <el-button :loading="saving" :disabled="!workspaceId" @click="save('workspace')">保存为本工作区</el-button>
+        <el-button
+          v-if="scope === 'workspace'"
+          text
+          :loading="saving"
+          @click="resetOverride"
+        >恢复继承</el-button>
         <span class="hint">key 存于 console/.state/agent.json（已被 .gitignore 排除）</span>
       </div>
     </section>
@@ -237,6 +299,14 @@ onMounted(load)
 .panel { background: var(--surface, #12161c); border: 1px solid var(--rule, #232a34); border-radius: 6px; padding: 12px 14px; }
 .panel-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
 .panel-title { font-size: 13px; font-weight: 600; }
+.scope {
+  font: 11px/1 ui-monospace, monospace;
+  padding: 3px 8px;
+  border-radius: 3px;
+  color: #7d8797;
+  background: rgba(125, 135, 151, .12);
+}
+.scope.ws { color: #d29922; background: rgba(210, 153, 34, .12); }
 .status { font: 11px/1 ui-monospace, monospace; padding: 3px 8px; border-radius: 3px; }
 .status.ok { color: #3fb950; background: rgba(63, 185, 80, .12); }
 .status.warn { color: #d29922; background: rgba(210, 153, 34, .12); }

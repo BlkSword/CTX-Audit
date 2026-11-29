@@ -344,8 +344,10 @@ A verdict is given by a person or an agent on top of the evidence — which is w
 The console can configure and drive the audit agent:
 
 - **LLM route**: provider / model / reasoningEffort / launcher / DSH home / API key;
+- **two configuration levels**: global settings are the default for every workspace, and a workspace may override any field. A workspace with no override keeps following global changes, and the page says which of the two is in effect;
 - **session trace**: parsed from the agent's own session log — reasoning, tool calls, tool results and injected context, in order;
-- **run a turn**: run the agent against the current workspace, stored as a session and inspectable afterwards.
+- **single run or continuation**: a task starts a new session; ticking "continue the selected session" resumes it, so the model sees the earlier reasoning and tool results;
+- **working directory is the workspace**: the server resolves the agent's cwd from the workspace path, so it always audits the selected project rather than wherever the console lives. The session list is filtered the same way.
 
 The route reaches the runtime through environment variables, so one console can switch models without editing any profile.
 

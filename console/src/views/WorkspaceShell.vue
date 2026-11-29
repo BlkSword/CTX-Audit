@@ -197,7 +197,7 @@ onMounted(async () => {
           :closable="false"
           class="content-alert"
         />
-        <RouterView :cwd="workspace?.path ?? ''" />
+        <RouterView :cwd="workspace?.path ?? ''" :workspace-id="workspaceId" />
       </main>
 
       <footer class="statusbar">
