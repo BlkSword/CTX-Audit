@@ -1,7 +1,7 @@
 {
   "name": "dsh-profile-ctxh",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "CTX-Audit agent runtime: the minimal DSH composition an audit actually needs.",
   "dependencies": {
     "@deepseek-ai/dsh-base": "0.2.2-rc.5",
