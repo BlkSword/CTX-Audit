@@ -218,13 +218,13 @@ export const api = {
   removeWorkspace: (id: string) =>
     fetch(`${API_BASE}/workspaces/${id}`, { method: 'DELETE' }).then((r) => json<{ ok: boolean; workspaces: Workspace[] }>(r)),
 
-  overview: (id: string) =>
-    fetch(`${API_BASE}/workspaces/${id}/overview`).then((r) =>
+  overview: (id: string, refresh = false) =>
+    fetch(`${API_BASE}/workspaces/${id}/overview${refresh ? '?refresh=1' : ''}`).then((r) =>
       json<{ ok: boolean; overview?: Overview; error?: string; durationMs?: number }>(r),
     ),
 
-  worklist: (id: string, limit = 200) =>
-    fetch(`${API_BASE}/workspaces/${id}/worklist?limit=${limit}`).then((r) =>
+  worklist: (id: string, limit = 200, refresh = false) =>
+    fetch(`${API_BASE}/workspaces/${id}/worklist?limit=${limit}${refresh ? '&refresh=1' : ''}`).then((r) =>
       json<{ ok: boolean; coverage: Coverage | null; worklist: WorklistItem[]; error?: string }>(r),
     ),
 

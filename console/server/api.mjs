@@ -71,6 +71,55 @@ export function createConsoleApi(options) {
 
   const findWorkspace = (id) => workspaces.find((w) => w.id === id)
 
+  // ── Result cache ────────────────────────────────────────────────────────
+  // Every read-only action is a fresh CLI process that rebuilds the project
+  // index, so moving between pages cost seconds each time. The console owns no
+  // index of its own; what it can do is not ask twice within one editing pause.
+  // Entries are keyed by (cwd, argv) and only successful runs are stored.
+  const cacheTtlMs = Number(process.env['CTX_CONSOLE_CACHE_TTL_MS'] ?? 120000)
+  const resultCache = new Map()
+  const cacheKey = (cwd, args) => cwd + '\u0001' + args.join('\u0000')
+
+  function cacheGet(cwd, args) {
+    if (cacheTtlMs <= 0) return undefined
+    const hit = resultCache.get(cacheKey(cwd, args))
+    if (!hit) return undefined
+    if (Date.now() - hit.at > cacheTtlMs) {
+      resultCache.delete(cacheKey(cwd, args))
+      return undefined
+    }
+    return hit.result
+  }
+
+  function cacheSet(cwd, args, result) {
+    if (cacheTtlMs <= 0 || !result.ok) return
+    // Bound the map: the console only ever asks for a handful of shapes.
+    if (resultCache.size > 200) resultCache.clear()
+    resultCache.set(cacheKey(cwd, args), { at: Date.now(), result })
+  }
+
+  /**
+   * Run the engine, reusing a recent identical result unless `refresh` is set.
+   * `refresh` is what the "重新分析" button sends; navigating between pages
+   * must not.
+   */
+  async function runCliCached(cwd, args, refresh = false) {
+    if (!refresh) {
+      const hit = cacheGet(cwd, args)
+      if (hit) return { ...hit, cached: true }
+    }
+    const fresh = await runCli(cwd, args)
+    cacheSet(cwd, args, fresh)
+    return fresh
+  }
+
+  /** Directory the engine may write analysis artifacts into: never the project. */
+  function analysisDir(workspaceId) {
+    const dir = join(stateDir, 'analysis', workspaceId)
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
   function runCli(cwd, args) {
     return new Promise((resolvePromise) => {
       const started = Date.now()
@@ -183,6 +232,10 @@ export function createConsoleApi(options) {
         binary: bin,
         version: (probe.stdout ?? '').trim(),
         workspaces: workspaces.length,
+        cache: {
+          entries: resultCache.size,
+          ttlMs: cacheTtlMs,
+        },
       })
     }
 
@@ -200,7 +253,7 @@ export function createConsoleApi(options) {
       const checked = validateActionArgs(action, body.args ?? body)
       if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error })
       const argv = action.build(ws, checked.args)
-      const result = await runCli(ws.path, argv)
+      const result = await runCliCached(ws.path, argv, /[?&]refresh=1\b/.test(req.url ?? ''))
       return sendJson(res, 200, {
         ok: result.ok,
         action: action.id,
@@ -424,9 +477,19 @@ export function createConsoleApi(options) {
       const ws = findWorkspace(m[1])
       if (!ws) return sendJson(res, 404, { ok: false, error: 'workspace not found' })
       const action = m[2]
+      // Navigating between pages reuses cached results; the "重新分析" button
+      // sends `?refresh=1` and is the only path that pays for a fresh run.
+      const refresh = /[?&]refresh=1\b/.test(req.url ?? '')
 
       if (action === 'overview' && req.method === 'GET') {
-        const audit = await runCli(ws.path, ['audit', ws.path, '-o', 'json', '--limit', '200'])
+        // The `audit` command writes its report into the directory it is told to
+      // use, so the console points it at its own state dir: the audited project
+      // stays untouched even though the console is only reading it.
+      const audit = await runCliCached(
+        ws.path,
+        ['audit', ws.path, '-O', analysisDir(ws.id), '-o', 'json', '--limit', '200'],
+        refresh,
+      )
         if (!audit.ok) {
           return sendJson(res, 200, {
             ok: false,
@@ -434,7 +497,11 @@ export function createConsoleApi(options) {
             durationMs: audit.durationMs,
           })
         }
-        const chains = await runCli(ws.path, ['chain', ws.path, '--list', '--limit', '40', '-o', 'json'])
+        const chains = await runCliCached(
+      ws.path,
+      ['chain', ws.path, '--list', '--limit', '40', '-o', 'json'],
+      refresh,
+    )
         return sendJson(res, 200, {
           ok: true,
           overview: buildOverview(ws, audit.data, chains.data, {
@@ -446,7 +513,11 @@ export function createConsoleApi(options) {
 
       if (action === 'worklist' && req.method === 'GET') {
         const limit = url.searchParams.get('limit') ?? '200'
-        const audit = await runCli(ws.path, ['audit', ws.path, '-o', 'json', '--limit', limit])
+        const audit = await runCliCached(
+        ws.path,
+        ['audit', ws.path, '-O', analysisDir(ws.id), '-o', 'json', '--limit', limit],
+        refresh,
+      )
         return sendJson(res, 200, {
           ok: audit.ok,
           coverage: audit.data?.coverage ?? null,
@@ -458,7 +529,11 @@ export function createConsoleApi(options) {
 
       if (action === 'chains' && req.method === 'GET') {
         const limit = url.searchParams.get('limit') ?? '20'
-        const result = await runCli(ws.path, ['chain', ws.path, '--list', '--limit', limit, '-o', 'json'])
+        const result = await runCliCached(
+          ws.path,
+          ['chain', ws.path, '--list', '--limit', limit, '-o', 'json'],
+          refresh,
+        )
         return sendJson(res, 200, {
           ok: result.ok,
           chains: result.data?.chains ?? [],
@@ -473,7 +548,11 @@ export function createConsoleApi(options) {
         if (!/^CH-[0-9a-f]{6,}$/i.test(chainId)) {
           return sendJson(res, 400, { ok: false, error: 'invalid chain id' })
         }
-        const result = await runCli(ws.path, ['chain', ws.path, '--id', chainId, '-o', 'json'])
+        const result = await runCliCached(
+          ws.path,
+          ['chain', ws.path, '--id', chainId, '-o', 'json'],
+          refresh,
+        )
         return sendJson(res, 200, {
           ok: result.ok,
           dossier: result.data,
@@ -497,7 +576,7 @@ export function createConsoleApi(options) {
           '--no-fail-on-block',
         ]
         if (body.strict) args.push('--strict-sinks')
-        const result = await runCli(ws.path, args)
+        const result = await runCliCached(ws.path, args, /[?&]refresh=1\b/.test(req.url ?? ''))
         return sendJson(res, 200, {
           ok: result.ok,
           report: result.data,
@@ -515,7 +594,7 @@ export function createConsoleApi(options) {
         const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
         send('open', { workspace: ws.id, at: new Date().toISOString() })
         const steps = [
-          ['coverage', ['audit', ws.path, '-o', 'json', '--limit', '200']],
+          ['coverage', ['audit', ws.path, '-O', analysisDir(ws.id), '-o', 'json', '--limit', '200']],
           ['chains', ['chain', ws.path, '--list', '--limit', '40', '-o', 'json']],
         ]
         for (const [name, args] of steps) {

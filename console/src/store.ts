@@ -64,7 +64,7 @@ async function loadOverview(id: string, force = false): Promise<void> {
   loadingOverview.value = true
   error.value = null
   try {
-    const r = await api.overview(id)
+    const r = await api.overview(id, force)
     if (r.ok && r.overview) overview.value = r.overview
     else error.value = r.error ?? '总览加载失败'
   } catch (e) {
