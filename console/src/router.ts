@@ -69,6 +69,12 @@ export const router = createRouter({
           meta: { title: '报告' },
         },
         {
+          path: 'agent',
+          name: 'agent',
+          component: () => import('./views/AgentView.vue'),
+          meta: { title: 'Agent 运行时' },
+        },
+        {
           path: 'assistant',
           name: 'assistant',
           component: () => import('./views/AssistantView.vue'),

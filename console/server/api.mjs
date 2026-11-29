@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileS
 import { join, resolve, sep } from 'node:path'
 import { actionCatalogue, findAction, validateActionArgs } from './actions.mjs'
 import { createSessionStore } from './sessions.mjs'
+import { createAgentBridge } from './agent.mjs'
 
 const DEFAULT_TIMEOUT_MS = 90000
 
@@ -36,6 +37,11 @@ export function createConsoleApi(options) {
 
   let workspaces = loadWorkspaces()
   const sessions = createSessionStore(stateDir)
+  const agent = createAgentBridge({
+    stateDir,
+    dshHome: options.dshHome,
+    runner: options.agentRunner,
+  })
 
   const slug = (p) =>
     p
@@ -315,6 +321,41 @@ export function createConsoleApi(options) {
       return sendJson(res, 200, { ok: true, sessionId: target.id, evidenceId: id, session: updated })
     }
 
+
+    // ── Agent: LLM route config + session traces + one agent turn ────────
+    if (path === '/agent/config' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, config: agent.readConfig() })
+    }
+    if (path === '/agent/config' && req.method === 'PUT') {
+      const body = await readBody(req)
+      const patch = {}
+      for (const key of ['provider', 'model', 'reasoningEffort', 'dshHome', 'profile', 'runner', 'apiKeyEnv', 'apiKey']) {
+        if (body[key] !== undefined) patch[key] = String(body[key])
+      }
+      try {
+        return sendJson(res, 200, { ok: true, config: agent.writeConfig(patch) })
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: String(e && e.message ? e.message : e) })
+      }
+    }
+    if (path === '/agent/sessions' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, sessions: agent.listSessions().slice(0, 50) })
+    }
+    const traceMatch = path.match(/^\/agent\/sessions\/([A-Za-z0-9-]+)\/trace$/)
+    if (traceMatch && req.method === 'GET') {
+      const trace = agent.readTrace(traceMatch[1], 400)
+      if (!trace) return sendJson(res, 404, { ok: false, error: 'session not found' })
+      return sendJson(res, 200, { ok: true, trace })
+    }
+    if (path === '/agent/run' && req.method === 'POST') {
+      const body = await readBody(req)
+      const prompt = String(body.prompt ?? '').trim()
+      const cwd = String(body.cwd ?? '');
+      if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt 不能为空' })
+      if (!cwd) return sendJson(res, 400, { ok: false, error: 'cwd 不能为空' })
+      const result = await agent.run(prompt, cwd);
+      return sendJson(res, 200, result)
+    }
     // ── Workspace ledger (counts + latest sessions) ──────────────────────
     const ledgerMatch = path.match(/^\/workspaces\/([^/]+)\/ledger$/)
     if (ledgerMatch && req.method === 'GET') {

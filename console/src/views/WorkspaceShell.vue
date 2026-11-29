@@ -16,6 +16,7 @@ const nav = [
   { name: 'actions', label: '能力动作', icon: 'SetUp' },
   { name: 'gate', label: '漂移闸门', icon: 'Lock' },
   { name: 'report', label: '报告', icon: 'Document' },
+  { name: 'agent', label: 'Agent 运行时', icon: 'Cpu' },
   { name: 'assistant', label: '审计助手', icon: 'ChatDotRound' },
 ]
 

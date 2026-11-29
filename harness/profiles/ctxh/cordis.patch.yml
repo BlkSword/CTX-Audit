@@ -33,3 +33,12 @@
         command: !!js process.env.CTX_AUDIT_MCP_CMD || 'ctx-audit'
         args: ['mcp', '--read-only']
         failOnStartupError: false
+
+# The bundle's control panel needs the web host's slot registry. ctxh is a
+# headless composition, so that row stays pending forever and logs a warning
+# on every run; the panel is useless here, it is disabled rather than left
+# waiting. The preset and the MCP row above still come from the bundle.
+- id: ctx-audit-web
+  name: '@local/ctx-audit-web'
+  disabled: true
+

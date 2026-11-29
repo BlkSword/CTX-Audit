@@ -1,0 +1,220 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { API_BASE } from '../api'
+
+interface AgentConfig {
+  provider: string
+  model: string
+  reasoningEffort: string
+  dshHome: string
+  runner: string
+  apiKeyEnv: string
+  apiKeyPresent: boolean
+  runnerPresent: boolean
+  sessionsRootPresent: boolean
+}
+
+interface TraceEvent {
+  kind: string
+  at?: number
+  text?: string
+  tool?: string
+  isError?: boolean
+}
+
+interface AgentSession {
+  sessionId: string
+  workspace: string
+  updatedAt: string
+  bytes: number
+}
+
+const config = ref<AgentConfig | null>(null)
+const form = ref({ provider: "", model: "", reasoningEffort: "", dshHome: "", runner: "", apiKey: "" })
+const sessions = ref<AgentSession[]>([])
+const activeId = ref("")
+const trace = ref<TraceEvent[]>([])
+const saving = ref(false)
+const loading = ref(false)
+
+function apply(c: AgentConfig) {
+  config.value = c
+  form.value = {
+    provider: c.provider,
+    model: c.model,
+    reasoningEffort: c.reasoningEffort,
+    dshHome: c.dshHome,
+    runner: c.runner,
+    apiKey: "",
+  }
+}
+
+async function getJson(url: string, init?: RequestInit) {
+  const res = await fetch(url, init)
+  return res.json()
+}
+
+async function load() {
+  try {
+    const r = await getJson(API_BASE + "/agent/config")
+    if (r.ok) apply(r.config)
+  } catch (e) {
+    ElMessage.error("读取 agent 配置失败: " + String(e))
+  }
+  await loadSessions()
+}
+
+async function loadSessions() {
+  try {
+    const r = await getJson(API_BASE + "/agent/sessions")
+    if (r.ok) sessions.value = r.sessions || []
+    if (!activeId.value && sessions.value.length > 0) await open(sessions.value[0].sessionId)
+  } catch {
+  }
+}
+
+async function open(id: string) {
+  activeId.value = id
+  loading.value = true
+  try {
+    const r = await getJson(API_BASE + "/agent/sessions/" + encodeURIComponent(id) + "/trace")
+    trace.value = r.ok ? r.trace.events || [] : []
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const body: Record<string, string> = {
+      provider: form.value.provider,
+      model: form.value.model,
+      reasoningEffort: form.value.reasoningEffort,
+      dshHome: form.value.dshHome,
+      runner: form.value.runner,
+    }
+    if (form.value.apiKey.trim()) body.apiKey = form.value.apiKey.trim()
+    const r = await getJson(API_BASE + "/agent/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    if (r.ok) {
+      apply(r.config)
+      ElMessage.success("已保存")
+    } else {
+      ElMessage.error(r.error || "保存失败")
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+const status = computed(() => {
+  const c = config.value
+  if (!c) return { ok: false, text: "未配置" }
+  if (!c.runnerPresent) return { ok: false, text: "启动器路径不存在" }
+  if (!c.sessionsRootPresent) return { ok: false, text: "会话目录不存在" }
+  if (!c.apiKeyPresent) return { ok: false, text: "缺少 API key" }
+  return { ok: true, text: c.provider + " / " + c.model + " / " + c.reasoningEffort }
+})
+
+function kindLabel(k: string) {
+  const map: Record<string, string> = { context: "注入", user: "需求", assistant: "判定", reasoning: "推理", tool: "工具", result: "结果" }
+  return map[k] || k
+}
+
+function timeOf(at?: number) {
+  return at ? new Date(at).toLocaleTimeString("zh-CN", { hour12: false }) : ""
+}
+
+onMounted(load)
+</script>
+<template>
+  <div class="agent-view">
+    <section class="panel">
+      <div class="panel-head">
+        <span class="panel-title">LLM 路由</span>
+        <span class="status" :class="status.ok ? 'ok' : 'warn'">{{ status.text }}</span>
+      </div>
+      <div class="form-grid">
+        <label>provider<input v-model="form.provider" placeholder="commandcode" /></label>
+        <label>model<input v-model="form.model" placeholder="deepseek/deepseek-v4.1-flash" /></label>
+        <label>reasoningEffort<input v-model="form.reasoningEffort" placeholder="max" /></label>
+        <label>DSH home<input v-model="form.dshHome" placeholder="~/.ctxh" /></label>
+        <label class="wide">启动器<input v-model="form.runner" placeholder="harness/bin/ctxh.cmd" /></label>
+        <label class="wide">API key<input v-model="form.apiKey" type="password" :placeholder="config && config.apiKeyPresent ? '已配置（留空则不修改）' : '粘贴 key'" /></label>
+      </div>
+      <div class="panel-actions">
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <span class="hint">key 存于 console/.state/agent.json（已被 .gitignore 排除）</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Agent 会话过程</span>
+        <span class="hint">{{ sessions.length }} 个会话 · 点击查看推理与工具调用</span>
+      </div>
+      <div class="agent-body">
+        <ul class="session-list">
+          <li
+            v-for="s in sessions.slice(0, 40)"
+            :key="s.sessionId"
+            :class="{ active: s.sessionId === activeId }"
+            @click="open(s.sessionId)"
+          >
+            <div class="sid">{{ s.sessionId.slice(8, 20) }}</div>
+            <div class="meta">{{ s.workspace }} · {{ new Date(s.updatedAt).toLocaleString("zh-CN") }}</div>
+          </li>
+          <li v-if="sessions.length === 0" class="empty">没有会话记录</li>
+        </ul>
+        <div class="trace" v-loading="loading">
+          <div v-for="(e, i) in trace" :key="i" class="trace-row" :class="e.kind">
+            <span class="trace-kind">{{ kindLabel(e.kind) }}</span>
+            <span class="trace-time">{{ timeOf(e.at) }}</span>
+            <span class="trace-tool" v-if="e.tool">{{ e.tool }}</span>
+            <span class="trace-text" :class="{ err: e.isError }">{{ e.text }}</span>
+          </div>
+          <div v-if="trace.length === 0" class="empty">选择左侧会话查看过程</div>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>
+<style scoped>
+.agent-view { display: flex; flex-direction: column; gap: 14px; padding: 4px 0; }
+.panel { background: var(--surface, #12161c); border: 1px solid var(--rule, #232a34); border-radius: 6px; padding: 12px 14px; }
+.panel-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+.panel-title { font-size: 13px; font-weight: 600; }
+.status { font: 11px/1 ui-monospace, monospace; padding: 3px 8px; border-radius: 3px; }
+.status.ok { color: #3fb950; background: rgba(63, 185, 80, .12); }
+.status.warn { color: #d29922; background: rgba(210, 153, 34, .12); }
+.hint { font-size: 11px; color: #7d8797; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #9aa7bd; }
+.form-grid label.wide { grid-column: 1 / -1; }
+.form-grid input { background: #0b0e14; border: 1px solid #232a34; color: #e6ebf4; border-radius: 4px; padding: 6px 8px; font: 12px/1.4 ui-monospace, monospace; }
+.panel-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.agent-body { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; min-height: 320px; }
+.session-list { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow: auto; border-right: 1px solid #1b222c; }
+.session-list li { padding: 7px 8px; border-radius: 4px; cursor: pointer; }
+.session-list li:hover { background: #171d26; }
+.session-list li.active { background: #1b2431; }
+.session-list .sid { font: 12px/1.4 ui-monospace, monospace; color: #4c8dff; }
+.session-list .meta { font-size: 11px; color: #7d8797; }
+.trace { max-height: 520px; overflow: auto; }
+.trace-row { display: grid; grid-template-columns: 44px 64px auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid #171d26; font-size: 12px; }
+.trace-kind { font: 10px/1.6 ui-monospace, monospace; color: #7d8797; }
+.trace-time { font: 10px/1.6 ui-monospace, monospace; color: #5b6675; }
+.trace-tool { font: 11px/1.6 ui-monospace, monospace; color: #4c8dff; }
+.trace-text { grid-column: 3; color: #c9d3e0; white-space: pre-wrap; word-break: break-word; }
+.trace-row.user .trace-text { color: #e6ebf4; }
+.trace-row.context .trace-text { color: #6b7686; font-size: 11px; }
+.trace-row.reasoning .trace-text { color: #8b98a8; font-style: italic; }
+.trace-row.tool .trace-text { color: #9aa7bd; font-family: ui-monospace, monospace; font-size: 11px; }
+.trace-text.err { color: #f85149; }
+.empty { padding: 16px; color: #6b7686; font-size: 12px; }
+</style>
