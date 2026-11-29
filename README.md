@@ -156,7 +156,8 @@ cd /path/to/target
 不含 Web 控制台、Office 渲染、语音等审计用不到的部分。对比 `npm i -g @deepseek-ai/dsh`
 的 1,165 MB，实测 **254 MB**，且宿主不需要装全局 DSH（启动器用 profile 内的瘦 CLI）。
 
-需要 Web 控制台时用 `ctxa`（完整运行时，见 `harness/README.md`）。
+需要界面时用独立控制台（`console/`）：它负责工作区、引擎调用与 Agent 驱动，
+Agent 运行时就是上面这个 `ctxh`。见下方「审计控制台」。
 
 ### 常用命令
 

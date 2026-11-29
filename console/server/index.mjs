@@ -37,6 +37,7 @@ const api = createConsoleApi({
   // Agent runtime the console drives: the ctxh launcher by default, with its
   // own DSH home. Both are overridable from the Agent settings panel.
   agentRunner: process.env['CTX_CONSOLE_AGENT_RUNNER'] ?? join(ROOT, '..', 'harness', 'bin', 'ctxh'),
+  repoRoot: join(ROOT, '..'),
   dshHome: process.env['CTX_CONSOLE_DSH_HOME'] ?? join(homedir(), '.ctxh'),
   logger: console,
 })

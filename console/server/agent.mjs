@@ -14,7 +14,7 @@
  *     faithful record of reasoning, tool calls and injected context. The
  *     console parses it instead of re-deriving anything.
  */
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -22,6 +22,32 @@ import { zstdDecompressSync } from 'node:zlib'
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const FIELDS = ['provider', 'model', 'reasoningEffort', 'dshHome', 'profile', 'runner', 'apiKeyEnv']
+
+/**
+ * Persona injected ahead of each task.
+ *
+ * A headless composition never selects an agent preset, so the audit persona
+ * declared by the preset is never applied there -- only the skill is offered,
+ * and the model has no reason to load it. Both launchers therefore carry the
+ * persona as the leading instruction of the task. The text is read from the
+ * preset itself so the two cannot drift.
+ */
+let personaCache
+function auditPersona(repoRoot) {
+  if (personaCache !== undefined) return personaCache
+  personaCache = null
+  try {
+    const out = execFileSync(process.execPath, [join(repoRoot, 'harness', 'scripts', 'extract-persona.mjs')], {
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+    const text = String(out).trim()
+    if (text) personaCache = text
+  } catch {
+    /* a missing persona must not block a run */
+  }
+  return personaCache
+}
 
 /** Decode a file of concatenated zstd frames into UTF-8 text. */
 function decodeFrames(buf) {
@@ -128,6 +154,7 @@ export function createAgentBridge(options) {
   const defaultHome = options.dshHome ?? join(homedir(), '.ctxh')
   const configFile = join(stateDir, 'agent.json')
   const defaultRunner = options.runner ?? ''
+  const repoRoot = options.repoRoot ?? join(process.cwd(), '..')
 
   function defaults() {
     return {
@@ -298,7 +325,13 @@ export function createAgentBridge(options) {
     if (cfg.reasoningEffort) env.CTXH_EFFORT = cfg.reasoningEffort
     const rawKey = cfg.apiKey || process.env[cfg.apiKeyEnv || 'COMMANDCODE_API_KEY'] || ''
     if (rawKey && cfg.apiKeyEnv) env[cfg.apiKeyEnv] = rawKey
-    const args = sessionId ? ['--session-id', sessionId, prompt] : [prompt]
+    // Carry the audit persona into the task, unless the caller already did or
+    // opted out: a headless run never selects a preset, so nothing else applies it.
+    const persona = cfg.auditPersona === false ? null : auditPersona(options.repoRoot)
+    const task = persona && !prompt.includes('ctx-audit-auditor')
+      ? persona + '\n\n---\n\nTask:\n' + prompt
+      : prompt
+    const args = sessionId ? ['--session-id', sessionId, task] : [task]
     const before = listSessions(cfg.dshHome).map((s) => s.sessionId)
     return new Promise((resolvePromise) => {
       // Launcher forms, in the order they occur on Windows:

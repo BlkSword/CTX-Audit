@@ -16,7 +16,7 @@ CTX_AUDIT_MCP_CMD=ctx-audit ./bin/ctx-audit-dsh "对 ./project 做安全审计"
 
 ## 最小运行时（`ctxh`）
 
-如果只需要**审计 agent**（不需要 Web 控制台、Office 渲染、语音等），用最小组合：
+审计 agent 只需要最小组合（不含 Web 前端、Office 渲染、语音等）：
 
 ```bash
 ./bin/ctxh-install.sh          # 装到 ~/.ctxh，实测约 254 MB
@@ -64,7 +64,8 @@ export COMMANDCODE_API_KEY=...   # 首选
 
 ### 边界
 
-- 这是 **headless** 组合，没有 Web UI。要控制台用 `ctxa`（另一条路径）。
+- 这是 **headless** 组合，没有 Web UI。要界面用仓库根下的 `console/`（独立控制台），
+  它把 `ctxh` 当 Agent 启动器调用。
 - 版本组合是钉死的（`0.2.2-rc.5` + provider `0.12.0`）；升级时改
   `profiles/ctxh/package.json` 里的版本号并重跑安装脚本。
 

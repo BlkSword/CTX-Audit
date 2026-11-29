@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ctxh — CTX-Audit 的最小 agent 运行时启动器。
 #
-# 与 `ctxa` 的分工：
-#   ctxa  = 完整开发运行时（Web 控制台 + 全部 bundle，依赖全局 dsh）
-#   ctxh  = 最小运行时（只有审计必需的 bundle，自带头 CLI，不依赖全局 dsh）
+# 这是**唯一**的审计 agent 运行时：只有审计必需的 bundle，自带瘦 CLI，
+# 不依赖全局 dsh。界面由仓库根下的 `console/` 提供，它把本脚本当启动器。
 #
 # 为什么单独一个：`npm i -g @deepseek-ai/dsh` 是 1.1 GB，而审计 agent 需要的
 # 最小组合实测 254 MB。ctxh 用 profile 内的瘦 CLI 启动，宿主不需要装全局 dsh。
@@ -42,6 +41,36 @@ if [ -z "${CTX_AUDIT_MCP_CMD:-}" ]; then
   fi
 fi
 export CTX_AUDIT_MCP_CMD
+
+# ── 审计人格注入 ────────────────────────────────────────────────────────────
+# headless 组合不会选择 agent preset，所以 preset 声明的审计人格不会被应用：
+# 模型只看得到 skill 目录，没有理由主动加载它。启动器于是把人格作为任务的前置
+# 指令带进去。文本从 preset 自身抽取，两处不会漂移。
+#   CTXH_NO_PERSONA=1 关闭注入。
+if [ "${CTXH_NO_PERSONA:-0}" != "1" ] && [ $# -gt 0 ]; then
+  last="${!#}"
+  case "$last" in
+    -*) : ;;
+    *)
+      if command -v node >/dev/null 2>&1; then
+        persona="$(node "$SCRIPT_DIR/../scripts/extract-persona.mjs" 2>/dev/null || true)"
+        case "$last" in
+          *ctx-audit-auditor*) : ;;
+          *)
+            if [ -n "$persona" ]; then
+              set -- "${@:1:$#-1}" "$persona
+
+---
+
+Task:
+$last"
+            fi
+            ;;
+        esac
+      fi
+      ;;
+  esac
+fi
 
 # ── CLI：优先 profile 内的瘦副本，其次 PATH 上的 dsh ────────────────────────
 LOCAL_CLI="$PROFILE_DIR/node_modules/@deepseek-ai/dsh/lib/bin.js"
