@@ -299,14 +299,85 @@ Every tool accepts an optional `project_path`, so one session can audit several 
 
 `console/` is a workspace-centric web console for auditors: one workspace per audited project.
 
-Views: overview (with the audit ledger), audit stream, coverage and triage, chains (with dossier path graphs), payload tiers, capability actions, drift gate, reports, and the audit assistant.
+Views are grouped by who opens them, and views that only re-slice the same data are tabs rather than peers:
 
-Audit sessions:
+| Group | Views |
+|---|---|
+| **Audit** | overview · coverage and triage · chains (↔ payload tiers) · audit sessions |
+| **CI / PR** | drift gate (↔ reports) |
+| **Runtime** | agent runtime · capability actions |
+
+![Workspaces](assets/console/workspaces.png)
+
+![Overview](assets/console/overview.png)
+
+![Coverage and triage](assets/console/coverage.png)
+
+![Chains](assets/console/chains.png)
+
+![Audit sessions](assets/console/sessions.png)
+
+![Agent runtime](assets/console/agent.png)
+
+> Screenshots come from a synthetic example project (5 endpoints, 1 candidate chain). They show the interface, not any real audit target.
+
+### Where one-click audit stops
+
+One-click audit runs the deterministic pipeline: five fixed, bounded, interruptible stages.
+
+```
+coverage → triage → chains → dossier → payload
+```
+
+It **produces evidence, not verdicts**:
+
+| It does | It does not |
+|---|---|
+| Coverage, ranked triage list, candidate chains, chain dossier, payload tiers | Decide TP/FP — it reports tiers such as `payload_may_survive` |
+| Give every fact a stable id (`EV-coverage-1`, `EV-payload-1`, …) | Call an LLM; no model is involved |
+| Record each stage's limits and truncation explicitly | Verify dynamically (that needs `verify_payload` plus a runtime) |
+
+A verdict is given by a person or an agent on top of the evidence — which is why the console counts engine evidence and verdicts separately.
+
+### Agent runtime
+
+The console can configure and drive the audit agent:
+
+- **LLM route**: provider / model / reasoningEffort / launcher / DSH home / API key;
+- **session trace**: parsed from the agent's own session log — reasoning, tool calls, tool results and injected context, in order;
+- **run a turn**: run the agent against the current workspace, stored as a session and inspectable afterwards.
+
+The route reaches the runtime through environment variables, so one console can switch models without editing any profile.
+
+### Audit sessions
 
 - **one-click audit** — pick a budget on the overview page and run the whole SOP, stored as a session;
-- **ledger** — session count, evidence count, finding count, done/failed;
-- **evidence table** — every entry carries a stable id (`EV-coverage-1`, `EV-payload-1`, …) that an agent can cite;
+- **ledger** — session count, evidence count, verdict count, done/failed;
+- **evidence table** — every entry carries a stable id that an agent can cite;
 - **multiple sessions** — a workspace keeps its audit history across restarts.
+
+### Working directory semantics
+
+"Where is the project" is four layers, all resolving to the same absolute path:
+
+| Layer | Decided by |
+|---|---|
+| **Engine project root** | the **cwd of the `ctx-audit mcp` process** — there is no `--project` flag |
+| **Per-tool project root** | the layer above, overridable per call via `project_path` (one MCP process can serve several projects) |
+| **Console workspace** | the absolute path registered for it, normalised with `realpath` so one directory cannot be registered twice |
+| **Agent working directory** | the cwd the agent is launched with, which the console sets to the selected workspace |
+
+The chain:
+
+```
+workspace path → agent process cwd → MCP child cwd → engine project root
+```
+
+Worth knowing:
+
+- **relative paths resolve against the cwd, not the project root** — `-O report` lands under the cwd. The console therefore writes absolute paths and keeps analysis artifacts in its own state directory, so **reading a project leaves nothing behind in it**;
+- **large build directories in a workspace slow everything down**: the index has a file cap, and crawling `target/` or `node_modules/` means parsing a lot of nothing before truncating;
+- **the daemon matches projects by normalised absolute path**, so `./proj` and `/abs/proj` are the same project.
 
 ```bash
 cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serve
