@@ -351,6 +351,13 @@ autopilot(budget=3)                                             # 3.3KB
 
 ## 6. 输出契约
 
+**`audit_brief` 的响应里带 `report_skeleton`——直接用那一份填空。**
+字段名和下面的契约一一对应，`target` 与 `engine_blindness` 已由引擎预填
+（三条判据自动判定：无端点 → `endpoint_axis`；无鉴权链 → `auth_chain`；索引截断 → `index_truncated`）。
+你要做的只有：替换占位符、删掉没有证据的条目。**不要自己另起一套字段名。**
+
+没有 `report_skeleton` 时（例如换了工具面）按下面这份契约写：
+
 ```json
 {
   "round": "<轮号>",

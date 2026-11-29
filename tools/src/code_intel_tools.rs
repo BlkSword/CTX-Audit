@@ -4232,14 +4232,57 @@ pub fn audit_brief_report(project: &Path, limit: usize) -> Result<Value, String>
         })
         .collect();
 
+    let cov = &bundle["coverage"];
+    // 引擎自己知道的三条"失明"判据：预填进报告骨架，省得调用方漏写或写错。
+    let mut blindness: Vec<&str> = Vec::new();
+    if cov["method_routes"].as_u64().unwrap_or(0) == 0 {
+        blindness.push("endpoint_axis");
+    }
+    if cov["chain_count"].as_u64().unwrap_or(0) == 0 {
+        blindness.push("auth_chain");
+    }
+    if cov["index_truncated_at_limit"].as_bool().unwrap_or(false) {
+        blindness.push("index_truncated");
+    }
+
     Ok(json!({
         "schema": "audit-brief/v1",
         "project": bundle["project"].clone(),
-        "coverage": bundle["coverage"].clone(),
+        "coverage": cov.clone(),
         "worklist": items,
         "total_worklist": worklist.len(),
         "chains": top,
         "limits": {"worklist": limit, "chains": limit.min(8)},
+        // 可直接填空的报告骨架：字段名与审计 skill 的输出契约一一对应，
+        // 已由引擎确定的项（project / engine_blindness）预填好。
+        // 调用方只需替换占位符、删掉没有证据的条目——契约不再靠散文描述。
+        "report_skeleton": {
+            "_how_to_use": "把每个尖括号占位符换成证据；没有证据的条目整条删掉，不要编。engine_blindness 已由引擎预填。",
+            "round": "<round>",
+            "target": bundle["project"].clone(),
+            "phase": "triage|deep_review|final",
+            "engine_blindness": blindness,
+            "summary": {"tp_candidates": 0, "fp": 0, "hardening": 0},
+            "tp_candidates": [{
+                "title": "<一句话>",
+                "cwe": "CWE-xxx",
+                "chain": ["<入口 file:line>", "<传播 file:line>", "<sink file:line>"],
+                "scenario": "<攻击者画像 + 前提 + 后果>",
+                "evidence_refs": ["<file:line + 不超过 5 行摘录（注明工具）>"],
+                "verified": false,
+                "verify_plan": "<实机验证步骤>",
+                "human_gate": true
+            }],
+            "fp_families": [{
+                "family": "<家族>",
+                "count": 0,
+                "reason": "<为什么是 FP>",
+                "examples": ["<file:line>"]
+            }],
+            "hardening": [{"title": "<加固建议>", "evidence": "<file:line>"}],
+            "deep_review_suggestions": ["<下一轮该看什么>"],
+            "human_gate": false
+        },
         "uncertainty": {"level": "medium", "reasons": ["name_level_graph", "heuristic_guards"]},
     }))
 }

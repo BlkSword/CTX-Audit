@@ -386,6 +386,52 @@ use super::super::*;
             &code[code.len().saturating_sub(80)..]
         );
     }
+    /// `audit_brief` 直接给出可填空的报告骨架：契约字段与引擎已知事实同源，
+    /// 调用方不再需要从散文里抄字段名，也不会漏写 `engine_blindness`。
+    #[tokio::test]
+    async fn audit_brief_returns_a_report_skeleton_with_prefilled_blindness() {
+        let root = std::env::temp_dir().join("ctx-audit-brief-skeleton");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        // 没有任何端点/鉴权链：引擎对这个目标的两条轴都是盲的
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        crate::index_cache::invalidate(&root);
+        crate::symbol_index::invalidate(&root);
+
+        let tool = CodeIntelTool::new(root.to_string_lossy().to_string(), IntelKind::AuditBrief);
+        let out = tool.execute(json!({"limit": 5})).await.unwrap();
+        let d = out.data.clone().expect("应有 envelope data");
+        let sk = &d["data"]["report_skeleton"];
+        assert!(sk.is_object(), "audit_brief 必须带 report_skeleton: {d}");
+        for key in [
+            "round",
+            "target",
+            "phase",
+            "engine_blindness",
+            "summary",
+            "tp_candidates",
+            "fp_families",
+            "hardening",
+            "deep_review_suggestions",
+            "human_gate",
+        ] {
+            assert!(sk.get(key).is_some(), "report_skeleton 缺少 {key}: {sk}");
+        }
+        let blind = sk["engine_blindness"].as_array().unwrap();
+        assert!(
+            blind.iter().any(|v| v == "endpoint_axis"),
+            "无端点时必须预填 endpoint_axis: {sk}"
+        );
+        assert!(
+            blind.iter().any(|v| v == "auth_chain"),
+            "无鉴权链时必须预填 auth_chain: {sk}"
+        );
+        assert_eq!(sk["target"], d["data"]["project"], "{sk}");
+    }
 
     /// 未超预算时不得改动响应，也不得凭空标注截断。
     #[test]
