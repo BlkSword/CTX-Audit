@@ -74,12 +74,9 @@ export const router = createRouter({
           component: () => import('./views/AgentView.vue'),
           meta: { title: 'Agent 运行时' },
         },
-        {
-          path: 'assistant',
-          name: 'assistant',
-          component: () => import('./views/AssistantView.vue'),
-          meta: { title: '审计助手' },
-        },
+        // The old '审计助手' page posted to endpoints that never existed and
+        // duplicated what the Agent runtime page does for real; its job (send a
+        // brief, read the reply) now lives on that page.
       ],
     },
   ],

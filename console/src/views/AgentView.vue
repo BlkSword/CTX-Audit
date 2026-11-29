@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+
+const props = defineProps<{ cwd?: string }>()
 import { ElMessage } from 'element-plus'
 import { API_BASE } from '../api'
 
@@ -36,6 +38,36 @@ const sessions = ref<AgentSession[]>([])
 const activeId = ref("")
 const trace = ref<TraceEvent[]>([])
 const saving = ref(false)
+const runPrompt = ref("")
+const runBusy = ref(false)
+const runResult = ref<{ ok: boolean; text: string } | null>(null)
+
+async function runAgent() {
+  const prompt = runPrompt.value.trim()
+  if (!prompt) {
+    ElMessage.warning("先写任务")
+    return
+  }
+  runBusy.value = true
+  runResult.value = null
+  try {
+    const r = await getJson(API_BASE + "/agent/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt, cwd: props.cwd || "" }),
+    })
+    runResult.value = r.ok
+      ? { ok: true, text: "完成 · 会话 " + (r.sessionId || "?") }
+      : { ok: false, text: (r.error || r.stderr || "运行失败").trim() }
+    if (r.sessionId) await open(r.sessionId)
+    await loadSessions()
+  } catch (e) {
+    runResult.value = { ok: false, text: String(e) }
+  } finally {
+    runBusy.value = false
+  }
+}
+
 const loading = ref(false)
 
 function apply(c: AgentConfig) {
@@ -136,6 +168,22 @@ onMounted(load)
   <div class="agent-view">
     <section class="panel">
       <div class="panel-head">
+        <span class="panel-title">发起一轮</span>
+        <span class="hint">工作目录：{{ cwd || "(未选择工作区)" }} · 会新建一个 agent 会话，结果可在下方回看</span>
+      </div>
+      <textarea
+        v-model="runPrompt"
+        class="run-input"
+        rows="3"
+        placeholder="例如：按 ctx-audit-auditor skill 对当前目录做一轮审计，Phase 0 体检 + 覆盖 triage + 对最能判的 3 条定向取证，输出 JSON"
+      />
+      <div class="panel-actions">
+        <el-button type="primary" :loading="runBusy" :disabled="!cwd" @click="runAgent">运行</el-button>
+        <span class="hint" v-if="runResult" :class="runResult.ok ? 'ok-text' : 'err-text'">{{ runResult.text }}</span>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
         <span class="panel-title">LLM 路由</span>
         <span class="status" :class="status.ok ? 'ok' : 'warn'">{{ status.text }}</span>
       </div>
@@ -217,4 +265,17 @@ onMounted(load)
 .trace-row.tool .trace-text { color: #9aa7bd; font-family: ui-monospace, monospace; font-size: 11px; }
 .trace-text.err { color: #f85149; }
 .empty { padding: 16px; color: #6b7686; font-size: 12px; }
+.run-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0b0e14;
+  border: 1px solid #232a34;
+  color: #e6ebf4;
+  border-radius: 4px;
+  padding: 8px 10px;
+  font: 12px/1.5 ui-monospace, monospace;
+  resize: vertical;
+}
+.ok-text { color: #3fb950; }
+.err-text { color: #f85149; }
 </style>

@@ -7,18 +7,57 @@ const store = useWorkspaceStore()
 const route = useRoute()
 const router = useRouter()
 
+/**
+ * Navigation is grouped by who opens the console:
+ *   audit  - a person or agent reviewing a code base (the main product)
+ *   ci     - a PR gate consumer, which never runs an audit
+ *   runtime- the agent route and the raw capability surface (setup/debug)
+ * Views that only differ in how the same data is sliced are tabs, not
+ * entries: payload is a tab of chains, report is a tab of gate.
+ */
 const nav = [
-  { name: 'overview', label: '总览', icon: 'DataBoard' },
-  { name: 'sessions', label: '审计会话', icon: 'Tickets' },
-  { name: 'coverage', label: '覆盖与待审', icon: 'Aim' },
-  { name: 'chains', label: '候选链', icon: 'Share' },
-  { name: 'payload', label: '载荷档位', icon: 'Histogram' },
-  { name: 'actions', label: '能力动作', icon: 'SetUp' },
-  { name: 'gate', label: '漂移闸门', icon: 'Lock' },
-  { name: 'report', label: '报告', icon: 'Document' },
-  { name: 'agent', label: 'Agent 运行时', icon: 'Cpu' },
-  { name: 'assistant', label: '审计助手', icon: 'ChatDotRound' },
+  {
+    group: '审计',
+    items: [
+      { name: 'overview', label: '总览', icon: 'DataBoard' },
+      { name: 'coverage', label: '覆盖与待审', icon: 'Aim' },
+      { name: 'chains', label: '候选链', icon: 'Share', tabs: ['chains', 'payload'] },
+      { name: 'sessions', label: '审计会话', icon: 'Tickets' },
+    ],
+  },
+  {
+    group: 'CI / PR',
+    items: [{ name: 'gate', label: '漂移闸门', icon: 'Lock', tabs: ['gate', 'report'] }],
+  },
+  {
+    group: '运行时',
+    items: [
+      { name: 'agent', label: 'Agent 运行时', icon: 'Cpu' },
+      { name: 'actions', label: '能力动作', icon: 'SetUp' },
+    ],
+  },
 ]
+
+const TAB_LABELS: Record<string, string> = {
+  chains: '候选链',
+  payload: '载荷档位',
+  gate: '漂移闸门',
+  report: '报告',
+}
+
+/** The tab row shown under the topbar when the active view is part of a group. */
+const activeTabs = computed(() => {
+  const current = String(route.name ?? '')
+  for (const group of nav) {
+    for (const item of group.items) {
+      if (item.tabs && item.tabs.includes(current)) return item.tabs
+    }
+  }
+  return []
+})
+
+const isActive = (names: string[] | undefined, name: string) =>
+  names ? names.includes(String(route.name ?? '')) : String(route.name ?? '') === name
 
 const workspaceId = computed(() => String(route.params.id ?? ''))
 const workspace = computed(() => store.workspaces.value.find((w) => w.id === workspaceId.value) ?? null)
@@ -40,10 +79,28 @@ const kpis = computed(() => {
     {
       label: '会话',
       value: String(ledger.value?.sessions ?? 0),
-      hint: `证据 ${ledger.value?.evidenceTotal ?? 0}`,
+      hint: `引擎证据 ${ledger.value?.evidenceTotal ?? 0}`,
     },
   ]
 })
+
+/**
+ * Two different kinds of number, which the old KPI row merged into one:
+ *   engine facts - what the deterministic pipeline produced (no LLM involved)
+ *   verdicts     - what a person or an agent concluded on top of those facts
+ * The console must never let the second look like the first.
+ */
+const engineFacts = computed(() => {
+  const l = ledger.value
+  return {
+    sessions: l?.sessions ?? 0,
+    evidence: l?.evidenceTotal ?? 0,
+    done: l?.byStatus?.done ?? 0,
+    failed: l?.byStatus?.failed ?? 0,
+  }
+})
+
+const verdictCount = computed(() => ledger.value?.findingsTotal ?? 0)
 
 onMounted(async () => {
   if (store.workspaces.value.length === 0) await store.loadWorkspaces()
@@ -71,16 +128,19 @@ onMounted(async () => {
       </div>
 
       <nav class="nav">
-        <RouterLink
-          v-for="item in nav"
-          :key="item.name"
-          :to="{ name: item.name, params: { id: workspaceId } }"
-          class="nav-item"
-          active-class="active"
-        >
-          <el-icon class="nav-icon"><component :is="item.icon" /></el-icon>
-          <span>{{ item.label }}</span>
-        </RouterLink>
+        <template v-for="group in nav" :key="group.group">
+          <div class="nav-group">{{ group.group }}</div>
+          <RouterLink
+            v-for="item in group.items"
+            :key="item.name"
+            :to="{ name: item.tabs ? item.tabs[0] : item.name, params: { id: workspaceId } }"
+            class="nav-item"
+            :class="{ active: isActive(item.tabs, item.name) }"
+          >
+            <el-icon class="nav-icon"><component :is="item.icon" /></el-icon>
+            <span>{{ item.label }}</span>
+          </RouterLink>
+        </template>
       </nav>
 
       <div class="sidebar-foot">
@@ -97,6 +157,14 @@ onMounted(async () => {
             <span class="topbar-kpi-label">{{ k.label }}</span>
             <span class="topbar-kpi-value num" :class="k.tone">{{ k.value }}</span>
           </div>
+          <div class="topbar-kpi">
+            <span class="topbar-kpi-label">引擎证据</span>
+            <span class="topbar-kpi-value num">{{ engineFacts.evidence }}</span>
+          </div>
+          <div class="topbar-kpi">
+            <span class="topbar-kpi-label">判定</span>
+            <span class="topbar-kpi-value num" :class="verdictCount > 0 ? 'warn' : ''">{{ verdictCount }}</span>
+          </div>
         </div>
         <div class="spacer" />
         <el-button
@@ -108,6 +176,18 @@ onMounted(async () => {
         </el-button>
       </header>
 
+      <div class="tabs" :class="{ 'tabs-empty': activeTabs.length <= 1 }">
+        <RouterLink
+          v-for="tab in activeTabs"
+          :key="tab"
+          :to="{ name: tab, params: { id: workspaceId } }"
+          class="tab"
+          active-class="active"
+        >
+          {{ TAB_LABELS[tab] ?? tab }}
+        </RouterLink>
+      </div>
+
       <main class="content">
         <el-alert
           v-if="store.error.value"
@@ -117,7 +197,7 @@ onMounted(async () => {
           :closable="false"
           class="content-alert"
         />
-        <RouterView />
+        <RouterView :cwd="workspace?.path ?? ''" />
       </main>
 
       <footer class="statusbar">
@@ -210,11 +290,59 @@ onMounted(async () => {
   white-space: nowrap;
 }
 
+.nav-group {
+  padding: 10px 10px 4px;
+  font: 10px/1 ui-monospace, monospace;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: #5b6675;
+}
+
+.nav-group:first-child {
+  padding-top: 2px;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--rule, #232a34);
+  background: var(--surface, #12161c);
+  flex: none;
+}
+
+/* Kept in the grid as a zero-height row: dropping it would shift every later
+   row up by one and push the content into the statusbar slot. */
+.tabs-empty {
+  height: 0;
+  padding: 0;
+  border-bottom: none;
+  overflow: hidden;
+}
+
+.tab {
+  padding: 7px 12px;
+  font-size: 12px;
+  color: #8b98a8;
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+
+.tab:hover {
+  color: #c9d3e0;
+}
+
+.tab.active {
+  color: #e6ebf4;
+  border-bottom-color: #4c8dff;
+}
+
 .nav {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 4px 10px;
+  padding: 0 10px 4px;
   overflow: auto;
   flex: 1;
 }
@@ -248,7 +376,8 @@ onMounted(async () => {
 
 .main {
   display: grid;
-  grid-template-rows: var(--topbar-h) minmax(0, 1fr) var(--statusbar-h);
+  /* topbar / (tab row, zero-height when the view has no tabs) / content / statusbar */
+  grid-template-rows: var(--topbar-h) auto minmax(0, 1fr) var(--statusbar-h);
   min-width: 0;
   min-height: 0;
 }
