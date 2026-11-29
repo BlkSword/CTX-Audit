@@ -42,6 +42,29 @@ export COMMANDCODE_API_KEY=...
 
 **宿主不需要装全局 `dsh`**——`ctxh` 用 profile 内的瘦 CLI 启动。
 
+### 人格注入（补齐 headless 的 preset 缺口）
+
+headless 组合**不会选择 agent preset**：`dsh-headless` 创建会话时只传
+`{ sessionId, meta, agentOptions }`，`agent-preset-registry.default` 那条配置根本没有读者
+（读它的是 Web 应用）。结果是 preset 声明的审计人格不会被应用，模型只看得到 skill 目录，
+没有理由主动加载。
+
+启动器因此把人格作为任务的前置指令带进去：
+
+```
+<审计人格：You are the verdict layer of a CTX-Audit security audit…>
+---
+Task:
+<任务原文>
+```
+
+- **文本来源**：`scripts/extract-persona.mjs` 从 `plugins/ctx-audit-web/presets/ctx-audit.patch.yml`
+  的 `prefix: |` 块抽取并去缩进——不在第二个地方手抄，preset 改了自动跟着变
+- **控制台走同一条路**：`console/server/agent.mjs` 也用这个人格，Web 与命令行行为一致
+- **关闭**：`CTXH_NO_PERSONA=1`；任务里已含 `ctx-audit-auditor` 时不重复注入
+
+实测效果：以前问“这个项目有几个 HTTP 端点”会凭常识答；现在开场先调 `skill` 加载
+`ctx-audit-auditor`，再调 `mcp__ctxaudit__*` 取证，答案带 `file:line`。
 ### 安装脚本处理掉的四个坑（都实测踩过）
 
 1. **先普通 `npm install` base+headless**，让 npm 自动装 peer。用 `--legacy-peer-deps`

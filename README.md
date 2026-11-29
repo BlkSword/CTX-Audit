@@ -156,6 +156,17 @@ cd /path/to/target
 不含 Web 控制台、Office 渲染、语音等审计用不到的部分。对比 `npm i -g @deepseek-ai/dsh`
 的 1,165 MB，实测 **254 MB**，且宿主不需要装全局 DSH（启动器用 profile 内的瘦 CLI）。
 
+**人格自动注入。** headless 组合不会选择 agent preset，所以 preset 里声明的审计人格
+不会被系统应用。启动器把它作为任务的前置指令带进去，文本从 preset 自身抽取（两处不会漂移）：
+
+```bash
+ctxh "审一遍这个目录"
+# 实际发给模型的是：<审计人格> + "---" + "Task:" + "审一遍这个目录"
+```
+
+效果是模型开场就会调 `skill` 加载 `ctx-audit-auditor`，然后走引擎取证流程，而不是
+凭常识作答。不需要时用 `CTXH_NO_PERSONA=1` 关闭。
+
 需要界面时用独立控制台（`console/`）：它负责工作区、引擎调用与 Agent 驱动，
 Agent 运行时就是上面这个 `ctxh`。见下方「审计控制台」。
 

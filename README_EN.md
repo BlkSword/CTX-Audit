@@ -142,6 +142,37 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ctx-audit mcp
 ```
 
+### Run an audit agent (`ctxh`)
+
+When you want an LLM that reads the evidence and decides, install the minimal runtime:
+
+```bash
+./harness/bin/ctxh-install.sh        # Node >= 24.9; installs to ~/.ctxh, ~254 MB
+export COMMANDCODE_API_KEY=...
+cd /path/to/target
+/path/to/CTX-Audit/harness/bin/ctxh "audit this project completely, follow the ctx-audit-auditor skill, output JSON"
+```
+
+It installs **two DSH bundles (base + headless) plus this repository's preset, MCP row and
+skill** — no web app, no Office rendering, no speech. Against 1,165 MB for a full global DSH,
+the measured size is **254 MB**, and the host needs no global DSH.
+
+**The audit persona is injected.** A headless composition never selects an agent preset, so the
+persona the preset declares would otherwise never be applied. The launcher prepends it to the
+task, reading the text out of the preset itself so the two cannot drift:
+
+```bash
+ctxh "audit this directory"
+# what the model receives: <audit persona> + "---" + "Task:" + "audit this directory"
+```
+
+The effect is that the model opens by loading `ctx-audit-auditor` through the `skill` tool and
+then works through the engine instead of answering from general knowledge. Set
+`CTXH_NO_PERSONA=1` to opt out.
+
+For a UI, use the standalone console in `console/`: it owns workspaces, engine calls and agent
+driving, and `ctxh` is the agent runtime behind it.
+
 ---
 
 ## One-command audit workflow

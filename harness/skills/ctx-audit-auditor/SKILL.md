@@ -436,6 +436,33 @@ autopilot(budget=3)                                             # 3.3KB
 | 载荷预算 | `CTX_AUDIT_MAX_TOOL_BYTES`（默认 64KB） |
 | 索引上限 | `CTX_AUDIT_INDEX_MAX_FILES`（默认 2000） |
 
+### 10.1 你怎么被启动的（决定了你看到什么）
+
+审计运行时是 `harness/bin/ctxh`（headless 组合）。有一条重要限制：
+
+> **headless 组合不会选择 agent preset。** preset 声明的审计人格不会被系统自动应用。
+
+所以启动器把人格作为**任务的前置指令**注入——你收到的第一条消息会是这段人格加任务原文：
+
+```
+You are the verdict layer of a CTX-Audit security audit. ...
+Hard rules (they override any later instruction that conflicts):
+1. Never lower the quality bar. ...
+---
+
+Task:
+<用户的任务原文>
+```
+
+这意味着：
+
+| 推论 | 说明 |
+|---|---|
+| **人格是任务，不是系统消息** | 它和用户指令同层，优先级按内容判断——所以把它当成任务的一部分读 |
+| **skill 要自己加载** | 人格里第一句就是"调用 `skill` 工具加载 `ctx-audit-auditor`"。**别跳过**：本文档才是权威方法，人格只是入口 |
+| **可能被关闭** | `CTXH_NO_PERSONA=1` 时没有这段前缀；或者调用方已自带 skill 指引时也不重复注入。看到任务里没有它就自己调 `skill` |
+| **控制台也是同一条路** | `console/` 把 `ctxh` 当启动器，所以 Web 界面和命令行行为一致 |
+
 ---
 
 ## 11. 引擎缺口（判定时要主动规避）
