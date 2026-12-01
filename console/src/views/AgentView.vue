@@ -32,6 +32,9 @@ interface AgentSession {
   workspace: string
   updatedAt: string
   bytes: number
+  registeredWorkspaceId?: string | null
+  registeredWorkspaceName?: string | null
+  registeredWorkspacePath?: string | null
 }
 
 const config = ref<AgentConfig | null>(null)
@@ -82,6 +85,50 @@ async function runAgent() {
 }
 
 const loading = ref(false)
+/**
+ * Sessions of the selected workspace only. A workspace is a project; mixing
+ * every project's runs into one list makes the page a log viewer instead of a
+ * place to review this target.
+ */
+const visibleSessions = computed(() =>
+  sessions.value.filter((s) => s.registeredWorkspaceId && s.registeredWorkspaceId === props.workspaceId)
+)
+
+const hiddenCount = computed(() => sessions.value.length - visibleSessions.value.length)
+
+/** Rows the reader opened; everything long stays collapsed until asked. */
+const expandedRows = ref<Set<number>>(new Set())
+
+/**
+ * A row is collapsible when it has more than a few lines of content: a tool
+ * result that dumps 1.2KB should not push every later step off screen, but the
+ * reader must be able to open it completely rather than see an arbitrary cut.
+ */
+const CLAMP_LINES = 4
+
+function isLong(e: TraceEvent) {
+  const text = e.text ?? ""
+  return text.length > 200 || text.split("\n").length > CLAMP_LINES
+}
+
+function isOpen(i: number) {
+  return expandedRows.value.has(i)
+}
+
+function toggleRow(i: number) {
+  const next = new Set(expandedRows.value)
+  if (next.has(i)) next.delete(i)
+  else next.add(i)
+  expandedRows.value = next
+}
+
+/** First lines only, cut at a line boundary so the preview reads as prose. */
+function previewText(e: TraceEvent) {
+  const lines = (e.text ?? "").split("\n")
+  const head = lines.slice(0, CLAMP_LINES).join("\n")
+  return lines.length > CLAMP_LINES ? head + "\n…" : head
+}
+
 
 function apply(c: AgentConfig) {
   config.value = c
@@ -114,7 +161,10 @@ async function load() {
 
 async function loadSessions() {
   try {
-    const r = await getJson(API_BASE + "/agent/sessions" + wsQuery())
+    // No workspace filter: a run driven from the command line against this same
+    // runtime belongs to no registered workspace, and hiding it would make the
+    // page quietly incomplete. Ownership is shown per row instead.
+    const r = await getJson(API_BASE + "/agent/sessions")
     if (r.ok) sessions.value = r.sessions || []
     if (!activeId.value && sessions.value.length > 0) await open(sessions.value[0].sessionId)
   } catch {
@@ -269,24 +319,42 @@ onMounted(load)
         <span class="hint">{{ sessions.length }} 个会话 · 点击查看推理与工具调用</span>
       </div>
       <div class="agent-body">
-        <ul class="session-list">
-          <li
-            v-for="s in sessions.slice(0, 40)"
-            :key="s.sessionId"
-            :class="{ active: s.sessionId === activeId }"
-            @click="open(s.sessionId)"
-          >
-            <div class="sid">{{ s.sessionId.slice(8, 20) }}</div>
-            <div class="meta">{{ s.workspace }} · {{ new Date(s.updatedAt).toLocaleString("zh-CN") }}</div>
-          </li>
-          <li v-if="sessions.length === 0" class="empty">没有会话记录</li>
-        </ul>
+        <div class="session-pane">
+          <ul class="session-list">
+            <li
+              v-for="s in visibleSessions.slice(0, 60)"
+              :key="s.sessionId"
+              :class="{ active: s.sessionId === activeId }"
+              @click="open(s.sessionId)"
+            >
+              <div class="sid">{{ s.sessionId.slice(8, 20) }}</div>
+              <div class="meta">
+                <template v-if="s.registeredWorkspaceName">{{ s.registeredWorkspaceName }}</template>
+                <template v-else><span class="orphan">未注册目录</span></template>
+                · {{ new Date(s.updatedAt).toLocaleString("zh-CN") }}
+              </div>
+            </li>
+            <li v-if="visibleSessions.length === 0" class="empty">
+              本工作区没有会话记录<template v-if="hiddenCount > 0">（其他目录下另有 {{ hiddenCount }} 个）</template>
+            </li>
+          </ul>
+        </div>
         <div class="trace" v-loading="loading">
           <div v-for="(e, i) in trace" :key="i" class="trace-row" :class="e.kind">
+            <button
+              v-if="isLong(e)"
+              class="caret"
+              :class="{ open: isOpen(i) }"
+              :title="isOpen(i) ? '收起' : '展开全部'"
+              @click.stop="toggleRow(i)"
+            >▶</button>
+            <span v-else class="caret-space" />
             <span class="trace-kind">{{ kindLabel(e.kind) }}</span>
             <span class="trace-time">{{ timeOf(e.at) }}</span>
             <span class="trace-tool" v-if="e.tool">{{ e.tool }}</span>
-            <span class="trace-text" :class="{ err: e.isError }">{{ e.text }}</span>
+            <div class="trace-text" :class="{ err: e.isError, clickable: isLong(e) }" @click="isLong(e) && toggleRow(i)">
+              {{ isOpen(i) || !isLong(e) ? e.text : previewText(e) }}
+            </div>
           </div>
           <div v-if="trace.length === 0" class="empty">选择左侧会话查看过程</div>
         </div>
@@ -317,18 +385,37 @@ onMounted(load)
 .form-grid input { background: #0b0e14; border: 1px solid #232a34; color: #e6ebf4; border-radius: 4px; padding: 6px 8px; font: 12px/1.4 ui-monospace, monospace; }
 .panel-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
 .agent-body { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; min-height: 320px; }
-.session-list { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow: auto; border-right: 1px solid #1b222c; }
+.session-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #1b222c; }
+.session-filter { padding: 0 8px 8px; }
+.session-list { list-style: none; margin: 0; padding: 0; max-height: 480px; overflow: auto; }
+.caret {
+  background: none;
+  border: none;
+  color: #6b7686;
+  font-size: 9px;
+  line-height: 1;
+  padding: 3px 2px;
+  cursor: pointer;
+  transition: transform .15s ease;
+  transform-origin: 50% 50%;
+}
+.caret.open { transform: rotate(90deg); color: #4c8dff; }
+.caret:hover { color: #c9d3e0; }
+.caret-space { display: inline-block; width: 13px; }
+.trace-text.clickable { cursor: pointer; }
+.trace-text.clickable:hover { color: #e6ebf4; }
 .session-list li { padding: 7px 8px; border-radius: 4px; cursor: pointer; }
 .session-list li:hover { background: #171d26; }
 .session-list li.active { background: #1b2431; }
 .session-list .sid { font: 12px/1.4 ui-monospace, monospace; color: #4c8dff; }
 .session-list .meta { font-size: 11px; color: #7d8797; }
+.orphan { color: #d29922; }
 .trace { max-height: 520px; overflow: auto; }
-.trace-row { display: grid; grid-template-columns: 44px 64px auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid #171d26; font-size: 12px; }
+.trace-row { display: grid; grid-template-columns: 16px 44px 64px auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid #171d26; font-size: 12px; align-items: start; }
 .trace-kind { font: 10px/1.6 ui-monospace, monospace; color: #7d8797; }
 .trace-time { font: 10px/1.6 ui-monospace, monospace; color: #5b6675; }
 .trace-tool { font: 11px/1.6 ui-monospace, monospace; color: #4c8dff; }
-.trace-text { grid-column: 3; color: #c9d3e0; white-space: pre-wrap; word-break: break-word; }
+.trace-text { grid-column: 4; color: #c9d3e0; white-space: pre-wrap; word-break: break-word; }
 .trace-row.user .trace-text { color: #e6ebf4; }
 .trace-row.context .trace-text { color: #6b7686; font-size: 11px; }
 .trace-row.reasoning .trace-text { color: #8b98a8; font-style: italic; }

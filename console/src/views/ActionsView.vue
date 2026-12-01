@@ -72,6 +72,7 @@ onMounted(async () => {
         >
           <div class="action-label">{{ s.label }}</div>
           <div class="action-desc">{{ s.description }}</div>
+          <div class="action-when" v-if="s.when">{{ s.when }}</div>
         </button>
       </div>
     </div>
@@ -82,6 +83,7 @@ onMounted(async () => {
           <div>
             <div class="panel-title">{{ active.label }}</div>
             <div class="panel-sub">{{ active.description }}</div>
+            <div class="panel-when" v-if="active.when">{{ active.when }}</div>
           </div>
           <el-button type="primary" size="small" :loading="busy" @click="run">执行</el-button>
         </div>
@@ -145,6 +147,21 @@ onMounted(async () => {
   color: var(--text-3);
   margin-top: 2px;
   line-height: 1.5;
+}
+/* 何时用：比 description 更"劝退"，是判断要不要点它的依据 */
+.action-when {
+  font-size: 11px;
+  color: var(--text-4, #5b6675);
+  margin-top: 4px;
+  line-height: 1.45;
+  padding-left: 8px;
+  border-left: 2px solid rgba(91, 102, 117, .35);
+}
+.panel-when {
+  font-size: 11px;
+  color: var(--text-4, #5b6675);
+  margin-top: 4px;
+  line-height: 1.45;
 }
 .result-json {
   font-size: 10.5px;

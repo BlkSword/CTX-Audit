@@ -12,6 +12,7 @@
 export const ACTIONS = [
   {
     id: 'audit',
+    when: '先看全貌：哪些端点、哪些没被鉴权覆盖、该从哪儿审起。一次几秒，适合每轮开头跑。',
     label: '审计驾驶舱',
     description: '覆盖率摘要 + 排序待审清单 + 证据包',
     args: [{ name: 'limit', pattern: /^\d{1,4}$/, hint: '待审条数上限' }],
@@ -19,6 +20,7 @@ export const ACTIONS = [
   },
   {
     id: 'chains',
+    when: '想知道「入口 → 危险汇」有哪些可能路径时用。输出只是候选，不是结论。',
     label: '候选链',
     description: '入口 → 危险汇的可达链',
     args: [{ name: 'limit', pattern: /^\d{1,3}$/, hint: '返回条数' }],
@@ -26,6 +28,7 @@ export const ACTIONS = [
   },
   {
     id: 'chain-dossier',
+    when: '已经选定一条链，要看它每一步、守卫在哪、断点在哪时用。参数 id 从「候选链」页拿。',
     label: '链档',
     description: '单条链的步骤 / 守卫 / 断点 / 证伪',
     args: [{ name: 'id', required: true, pattern: /^CH-[0-9a-f]{6,}$/i, hint: '链 ID' }],
@@ -33,6 +36,7 @@ export const ACTIONS = [
   },
   {
     id: 'explain-route',
+    when: '只关心一个端点到底要不要登录时用；带 --assert 可以当断言跑，适合回归和 CI。',
     label: '单路由判定',
     description: 'verbatim 证据 + 可机械证伪的断言',
     args: [
@@ -47,6 +51,7 @@ export const ACTIONS = [
   },
   {
     id: 'payload',
+    when: '想知道某条链的输入能不能活着到达 sink 时用。给入口与 sink 的 file:line，返回载荷档位。',
     label: '载荷存活判定',
     description: '入口 → 汇的载荷是否被现有守卫杀死（ant 档位）',
     args: [
@@ -76,6 +81,7 @@ export const ACTIONS = [
   },
   {
     id: 'baseline',
+    when: '把已确认的误报写进基线，后续扫描不再重复报同一处。',
     label: '鉴权基线卡',
     description: '链 / 规则 / 过滤器 / 注解消费者 / 被关闭的钩子',
     args: [],
@@ -83,6 +89,7 @@ export const ACTIONS = [
   },
   {
     id: 'probe-reach',
+    when: '手工指定两个 file:line，问「这两点之间在调用图上通不通」。',
     label: '可达性探针',
     description: '两点之间是否存在调用路径（probe reach）',
     args: [
@@ -109,6 +116,7 @@ export const ACTIONS = [
   },
   {
     id: 'probe-slice',
+    when: '手工指定 file:line，取该点所在的函数体切片，用来看上下文。',
     label: '路径切片',
     description: '沿可达路径切出每步代码窗口',
     args: [
@@ -140,6 +148,7 @@ export const ACTIONS = [
   },
   {
     id: 'analyze',
+    when: '只看单个文件：符号、依赖、可疑模式。适合快速读一个新文件。',
     label: '单文件分析',
     description: 'AST / 符号信息（analyze）',
     args: [
@@ -154,6 +163,7 @@ export const ACTIONS = [
   },
   {
     id: 'signal-chain',
+    when: '人工判定之后，把结论写成信号存下来，供下一轮复用。',
     label: '三角色信号链',
     description: '循环界 / 守卫检索 / 写 sink 累积性候选',
     args: [],
@@ -161,6 +171,7 @@ export const ACTIONS = [
   },
   {
     id: 'diff-routes',
+    when: '两个版本之间路由有变化时用：新增、删除、鉴权变化。',
     label: '端点基线 diff',
     description: '端点与覆盖判定的基线差异（CI 门禁用）',
     args: [{ name: 'since', pattern: /^[A-Za-z0-9_\-./]{1,200}$/, hint: '基线文件' }],
@@ -172,6 +183,7 @@ export const ACTIONS = [
   },
   {
     id: 'gate',
+    when: 'PR 前的漂移闸门：拿两个 git ref 比较，输出是否拦截。适合进 CI。',
     label: 'PR 漂移闸门',
     description: '对比 base/head 输出漂移判决',
     args: [
@@ -187,6 +199,7 @@ export const ACTIONS = [
   },
   {
     id: 'scan',
+    when: '按 YAML 规则做模式扫描。适合已知形态的问题，不负责判定。',
     label: '规则扫描',
     description: 'YAML 规则快速扫描',
     args: [{ name: 'taint', pattern: /^(1|0)$/, hint: '启用污点分析' }],
@@ -198,6 +211,7 @@ export const ACTIONS = [
   },
   {
     id: 'report',
+    when: '把当前工作区的结果导出成报告（Markdown / JSON）。',
     label: '闸门汇总报告',
     description: '汇总多份 gate JSON artifact',
     args: [{ name: 'from', required: true, pattern: /^[A-Za-z0-9_\-./:]{1,300}$/, hint: 'artifact 目录' }],
@@ -239,6 +253,7 @@ export function actionCatalogue() {
     id: a.id,
     label: a.label,
     description: a.description,
+    when: a.when,
     args: a.args.map((s) => ({ name: s.name, required: Boolean(s.required), hint: s.hint ?? '' })),
   }))
 }

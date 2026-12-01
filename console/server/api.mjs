@@ -399,13 +399,32 @@ export function createConsoleApi(options) {
     if (path === '/agent/sessions' && req.method === 'GET') {
       const ws = url.searchParams.get('workspaceId')
       const workspace = ws ? findWorkspace(ws) : null
-      let sessions = agent.listSessions()
+      // Attach the workspace each session belongs to. A session is named after
+      // the directory it ran in, so the slug is the join key -- and a session
+      // may belong to no registered workspace at all, which happens whenever
+      // an audit is driven from the command line against the same runtime.
+      // Those are shown with registeredWorkspaceId: null rather than hidden: a
+      // run you cannot see is worse than one you cannot place.
+      const bySlug = new Map()
+      for (const w of workspaces) bySlug.set(agent.workspaceSlug(w.path), w)
+      let sessions = agent.listSessions().map((s) => {
+        const owner = bySlug.get(s.workspace)
+        return {
+          ...s,
+          registeredWorkspaceId: owner ? owner.id : null,
+          registeredWorkspaceName: owner ? owner.name : null,
+          registeredWorkspacePath: owner ? owner.path : null,
+        }
+      })
       if (workspace) {
-        // A session belongs to the workspace whose directory DSH named it after.
         const slug = agent.workspaceSlug(workspace.path)
         sessions = sessions.filter((s) => s.workspace === slug)
       }
-      return sendJson(res, 200, { ok: true, sessions: sessions.slice(0, 80) })
+      return sendJson(res, 200, {
+        ok: true,
+        sessions: sessions.slice(0, 120),
+        unregistered: sessions.filter((s) => !s.registeredWorkspaceId).length,
+      })
     }
     const traceMatch = path.match(/^\/agent\/sessions\/([A-Za-z0-9-]+)\/trace$/)
     if (traceMatch && req.method === 'GET') {

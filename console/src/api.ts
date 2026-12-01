@@ -101,6 +101,8 @@ export interface ActionSpec {
   id: string
   label: string
   description: string
+  /** 何时该用它：一句话，显示为列表里的灰字。 */
+  when?: string
   args: ActionArgSpec[]
 }
 
