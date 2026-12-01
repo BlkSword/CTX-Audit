@@ -470,6 +470,46 @@ pub(crate) fn scan_sinks(files: &[(String, String)]) -> Vec<Value> {
 
 /// 附加词汇扫描：`extra` 来自 `chain learn` 的派生结果；`include_builtin=false` 时只用派生词汇
 /// （用于验证"换靶不加内置 pattern 也能找到"，即泛化性）。
+
+/// 异常处理行不是危险汇。
+///
+/// `except subprocess.CalledProcessError` / `catch (e)` 这类行只是接收错误，
+/// 却在真实项目里被算成 exec 汇（实测 8 条候选链里有 4 条来自 except 子句，
+/// 全是噪声）。判据只看行的开头：处理语句必然以 except/catch/raise/finally 起头。
+fn is_error_handler_line(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("except")
+        || t.starts_with("catch")
+        || t.starts_with("finally")
+        || t.starts_with("raise ")
+        || t.starts_with("#")
+        || t.starts_with("//")
+}
+
+/// 浏览器侧的文件。
+///
+/// 前端 `fetch(url)` 是浏览器发起的请求，不是服务端 SSRF；把它当 ssrf 汇
+/// 会让每个前端项目都刷出成对的假链。判据是路径里的前端目录名——服务端
+/// 代码不会住在这些目录下。
+fn is_browser_side_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let js_like = p.ends_with(".js") || p.ends_with(".ts") || p.ends_with(".jsx") || p.ends_with(".tsx") || p.ends_with(".vue");
+    if !js_like {
+        return false;
+    }
+    [
+        "/frontend/",
+        "/client/",
+        "/static/",
+        "/public/",
+        "/assets/",
+        "/ui/",
+        "/web/",
+        "/src/js/",
+    ]
+    .iter()
+    .any(|seg| p.contains(seg))
+}
 pub(crate) fn scan_sinks_with(
     files: &[(String, String)],
     extra: &[(String, String)],
@@ -641,8 +681,15 @@ pub(crate) fn scan_sinks_with(
                     || raw.contains("==")
                     || raw.contains("!=");
                 let mut hit = false;
-                if include_builtin && !is_compare {
+                // 异常处理行与浏览器侧的请求都不是危险汇：前者只是接收错误，
+                // 后者不是服务端发起的请求。两者都会成对地刷出假链。
+                let is_handler = is_error_handler_line(raw);
+                let browser_side = is_browser_side_path(path);
+                if include_builtin && !is_compare && !is_handler {
                     for (kind, pats) in PATTERNS.iter() {
+                        if *kind == "ssrf" && browser_side {
+                            continue;
+                        }
                         if pats.iter().any(|p| raw.contains(p)) {
                             // module_access 只收动态键：`moduleExports['*']` 常量键、
                             // `name = metadata[NAME]` 纯赋值都不是动态取值

@@ -20,6 +20,54 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
+/**
+ * Repetition trip-wire.
+ *
+ * A model that starts restating its own plan ("let me do the reads. let me
+ * go. ok, let me do the reads.") will keep doing it until the output budget
+ * is gone. That budget is measured in hundreds of thousands of tokens, so the
+ * failure is slow and expensive, and the error it finally produces names the
+ * symptom rather than the cause. Watch the stream instead: a long run is
+ * normal, the same line over and over is not.
+ */
+export function createLoopGuard(options = {}) {
+  const windowSize = options.windowSize ?? 60
+  const distinctFloor = options.distinctFloor ?? 8
+  const minLines = options.minLines ?? 40
+  const seen = []
+  let tripped = null
+
+  function push(chunk) {
+    if (tripped) return null
+    for (const raw of String(chunk).split(/\r?\n/)) {
+      const line = raw.trim()
+      // Short interjections carry no information either way, and DSH prefixes
+      // its own diagnostics, so only count a line that could be reasoning.
+      if (line.length < 6) continue
+      seen.push(line)
+      if (seen.length > windowSize) seen.shift()
+      if (seen.length < minLines) continue
+      const distinct = new Set(seen).size
+      if (distinct <= distinctFloor) {
+        tripped = {
+          kind: 'degenerate_loop',
+          distinct,
+          window: seen.length,
+          sample: seen.slice(-6),
+        };
+        return tripped
+      }
+    }
+    return null
+  }
+
+  return {
+    push,
+    get tripped() {
+      return tripped
+    },
+  }
+}
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const FIELDS = ['provider', 'model', 'reasoningEffort', 'dshHome', 'profile', 'runner', 'apiKeyEnv']
 
@@ -351,6 +399,17 @@ export function createAgentBridge(options) {
       }
       let stdout = ''
       let stderr = ''
+      const guard = createLoopGuard()
+      let loopKill = null
+      const trip = (info) => {
+        if (loopKill) return
+        loopKill = info
+        try {
+          child.kill()
+        } catch {
+          /* already gone */
+        }
+      }
       const timer = setTimeout(() => {
         try {
           child.kill()
@@ -359,10 +418,16 @@ export function createAgentBridge(options) {
         }
       }, timeoutMs)
       child.stdout.on('data', (b) => {
-        stdout += b.toString('utf8')
+        const text = b.toString('utf8')
+        stdout += text
+        const info = guard.push(text)
+        if (info) trip(info)
       })
       child.stderr.on('data', (b) => {
-        stderr += b.toString('utf8')
+        const text = b.toString('utf8')
+        stderr += text
+        const info = guard.push(text)
+        if (info) trip(info)
       })
       child.on('error', (err) => {
         clearTimeout(timer)
@@ -373,10 +438,17 @@ export function createAgentBridge(options) {
         const after = listSessions(cfg.dshHome)
         const fresh = sessionId ? after.find((s) => s.sessionId === sessionId) : after.find((s) => !before.includes(s.sessionId))
         resolvePromise({
-          ok: code === 0,
+          ok: code === 0 && !loopKill,
           code,
           sessionId: fresh ? fresh.sessionId : (sessionId || null),
           continued: Boolean(sessionId),
+          // A killed run is reported as what it is, not as a mysterious exit
+          // code: the caller needs to know the model was restating itself.
+          stoppedBy: loopKill ? 'degenerate_loop' : null,
+          loop: loopKill,
+          error: loopKill
+            ? '模型陷入重复推理（窗口 ' + loopKill.window + ' 行里只有 ' + loopKill.distinct + ' 种内容），已中止。建议：缩小任务范围或降低推理强度后重试。'
+            : undefined,
           stdout: stdout.slice(-20000),
           stderr: stderr.slice(-8000),
         })

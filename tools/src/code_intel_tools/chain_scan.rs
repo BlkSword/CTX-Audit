@@ -31,6 +31,93 @@ struct Extracted {
 }
 
 /// 测试/构建产物目录不作为链证据来源（避免 __tests__ 噪声与 dist 干扰）。
+/// 汇所在函数在**生产代码**里有没有调用者。
+///
+/// 真实事故：引擎给一条死代码链打了最高分——sink 所在模块的注释写着
+/// 「isn't used at the moment」，全仓只有测试引用它。链在语法上成立，在可达性
+/// 上不成立。判据是最小可复核的那种：把汇所在函数的定义名在全仓数一遍，
+/// 排除定义行本身与测试路径；一个都没有就标记 `sink_dead` 并降分。
+fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -> (bool, usize) {
+    let Some((_, content)) = files.iter().find(|(p, _)| p == sink_file) else {
+        return (false, 0);
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let mut name = String::new();
+    let mut idx = (sink_line as usize).min(lines.len()).saturating_sub(1);
+    loop {
+        let t = lines[idx].trim();
+        let rest = if let Some(r) = t.strip_prefix("async def ") {
+            Some(r)
+        } else if let Some(r) = t.strip_prefix("def ") {
+            Some(r)
+        } else if let Some(r) = t.strip_prefix("pub fn ") {
+            Some(r)
+        } else if let Some(r) = t.strip_prefix("fn ") {
+            Some(r)
+        } else if let Some(r) = t.strip_prefix("func ") {
+            Some(r)
+        } else {
+            None
+        };
+        if let Some(r) = rest {
+            name = r
+                .split(['(', ':', '<', ' '])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            break;
+        }
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+    }
+    if name.is_empty() || name.len() < 3 {
+        return (false, 0);
+    }
+    // 只数**指向这个模块**的调用。同名函数很常见（这个项目里 monolith 和
+    // singlefile 都叫 create_snapshot），只按裸名数会把另一条生产路径的调用
+    // 算进来，于是死代码看着像活的。
+    let stem = sink_file
+        .rsplit('/')
+        .next()
+        .unwrap_or(sink_file)
+        .trim_end_matches(".py")
+        .trim_end_matches(".rs")
+        .trim_end_matches(".go")
+        .to_string();
+    let qualified = format!("{stem}.{name}(");
+    let bare = format!("{name}(");
+    let mut callers = 0usize;
+    for (p, c) in files {
+        let pl = p.replace('\\', "/").to_ascii_lowercase();
+        if pl.contains("/test") || pl.contains("_test.") || pl.contains("conftest") {
+            continue;
+        }
+        // 这个文件是否从汇所在模块导入过名字
+        let imports_stem = c.contains(&format!("from .{stem} import"))
+            || c.contains(&format!("from ..{stem} import"))
+            || c.contains(&format!("import {stem}"))
+            || c.contains(&format!("use crate::{stem}"));
+        for line in c.lines() {
+            let t = line.trim();
+            if t.starts_with("def ")
+                || t.starts_with("async def ")
+                || t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("func ")
+                || t.starts_with('#')
+            {
+                continue;
+            }
+            if t.contains(&qualified) || (imports_stem && t.contains(&bare)) {
+                callers += 1;
+            }
+        }
+    }
+    (callers == 0, callers)
+}
 fn skipped_path(path: &str) -> bool {
     const BAD: [&str; 8] = [
         "/__tests__/", "/__mocks__/", "/node_modules/", "/dist/", "/build/", "/.next/", "/test/", "/tests/",
@@ -1277,10 +1364,31 @@ pub(crate) fn candidates(
     // I2：分层 + 排序 + 硬上限
     for c in chains.iter_mut() {
         let shown = is_shown(c);
-        let score = chain_score(c);
+        let mut score = chain_score(c);
+        // 死代码惩罚：汇所在函数在生产代码里没有调用者时，链的可达性不成立。
+        let dead = c
+            .get("sink")
+            .and_then(|s| s.get("file"))
+            .and_then(|v| v.as_str())
+            .map(|f| {
+                let line = c["sink"]["line"].as_u64().unwrap_or(0) as u32;
+                sink_dead_hint(files, f, line)
+            })
+            .unwrap_or((false, 0));
+        if dead.0 {
+            score = score.saturating_sub(40);
+        }
         if let Some(o) = c.as_object_mut() {
             o.insert("tier".to_string(), json!(if shown { "shown" } else { "candidate" }));
             o.insert("score".to_string(), json!(score));
+            if dead.1 == 0 {
+                o.insert("sink_dead".to_string(), json!(true));
+                o.insert(
+                    "sink_dead_basis".to_string(),
+                    json!("汇所在函数在生产代码里没有调用者（仅测试或无人调用）"),
+                );
+            }
+            o.insert("sink_callers".to_string(), json!(dead.1));
         }
     }
     chains.sort_by(|a, b| {

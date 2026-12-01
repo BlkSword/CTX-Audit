@@ -55,8 +55,15 @@ if ($Check) {
         if ($LASTEXITCODE -ne 0) { throw 'typecheck failed' }
 
         Write-Host '[ctx-console] tests…'
-        node --test tests/*.test.mjs
-        if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+        # PowerShell does not expand the glob for a native command, and the test
+        # runner treats a bare directory as a single (failing) test file, so the
+        # list is built here.
+        $testFiles = Get-ChildItem (Join-Path $ConsoleDir 'tests') -Filter '*.test.mjs' |
+            ForEach-Object { $_.FullName }
+        if ($testFiles.Count -gt 0) {
+            node --test @testFiles
+            if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+        }
     } finally {
         Pop-Location
     }

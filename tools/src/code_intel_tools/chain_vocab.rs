@@ -329,6 +329,48 @@ pub(crate) fn python_entries(files: &[(String, String)]) -> Vec<Value> {
             if !is_decorator && !t.contains("path(") && !t.contains("url(") {
                 continue;
             }
+            // DRF 的 `@action(methods=["post"], detail=False)` 不是路由装饰器：
+            // 里面的 "post" 是 HTTP 方法名，不是路径。取它当 route 会让入口名变成
+            // "post"（实测 handler 被标成 post，而函数是 def singlefile）。
+            // 这类动作的真实标识是下方被装饰的函数名。
+            if is_decorator && t.starts_with("@action(") {
+                let mut method = "ANY";
+                let lower = t.to_ascii_lowercase();
+                for (tok, label) in [
+                    ("post", "POST"), ("put", "PUT"), ("delete", "DELETE"),
+                    ("patch", "PATCH"), ("get", "GET"),
+                ] {
+                    if lower.contains(tok) {
+                        method = label;
+                        break;
+                    }
+                }
+                let mut handler = String::new();
+                for follow in lines.iter().skip(i + 1).take(6) {
+                    let f = follow.trim();
+                    if let Some(rest) = f.strip_prefix("def ") {
+                        handler = rest
+                            .split(['(', ':'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        break;
+                    }
+                }
+                if handler.is_empty() {
+                    continue;
+                }
+                out.push(json!({
+                    "file": path,
+                    "line": (i + 1) as u32,
+                    "method": method,
+                    "route": handler.clone(),
+                    "handler": handler,
+                    "entry_kind": "http",
+                }));
+                continue;
+            }
             let (method, route) = if is_decorator {
                 let mut method = "ANY";
                 let lower = t.to_ascii_lowercase();
