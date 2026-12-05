@@ -24,9 +24,10 @@
  * the web server binds loopback only (the launcher rejects `--host 0.0.0.0`).
  */
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createConsoleApi } from './server/api.mjs';
 
 /**
  * `webServer` is optional: declaring it keeps this plugin inactive in profiles
@@ -42,6 +43,64 @@ const MAX_ARTIFACTS = 30;
 /** Upper bound on log files offered, and on the tail a caller may request. */
 const MAX_LOG_FILES = 5;
 const MAX_LOG_LINES = 500;
+/** Prefix this plugin owns for the audit console. */
+const CONSOLE_PREFIX = '/ctx-audit-console'
+
+/** Where the built SPA lives inside this bundle. */
+const CONSOLE_DIST = join(dirname(fileURLToPath(import.meta.url)), 'dist')
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+}
+
+/**
+ * Serve one file out of the built SPA, falling back to index.html.
+ *
+ * The router uses hash history, so every deep link is still index.html; the
+ * fallback is not a convenience, it is what makes refresh work.
+ */
+function serveStatic(route, res, req) {
+  let rel = route.slice(CONSOLE_PREFIX.length) || '/'
+  if (rel === '/' || rel === '') rel = '/index.html'
+  const target = resolve(CONSOLE_DIST, '.' + rel)
+  const inside = relative(CONSOLE_DIST, target)
+  const safe = inside && !inside.startsWith('..') && !isAbsolute(inside)
+  const file = safe && existsSync(target) && statSync(target).isFile()
+    ? target
+    : join(CONSOLE_DIST, 'index.html')
+  if (!existsSync(file)) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('console not built: run the web build')
+    return
+  }
+  res.writeHead(200, {
+    'content-type': MIME[extname(file)] ?? 'application/octet-stream',
+    'cache-control': 'no-cache',
+  })
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+  createReadStream(file).pipe(res)
+}
+
+async function readBody(req) {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const text = Buffer.concat(chunks).toString('utf8')
+  if (!text) return {}
+  try {
+    return JSON.parse(text)
+  } catch {
+    return {}
+  }
+}
 const MAX_LOG_BYTES = 256 * 1024;
 /** The handshake is a diagnostic, not a hot path: cache it, and bound it. */
 const ENGINE_TTL_MS = 5 * 60 * 1000;
@@ -485,6 +544,16 @@ export function apply(ctx, config = {}) {
   // not a frozen snapshot any more.
   const planPath = resolve(config.roadmapPath ?? join(workspace, 'harness-private', 'roadmap.json'));
 
+  // The audit console: workspaces, engine calls, sessions. It keeps its state
+  // under the DSH home so a restart does not lose the workspace list.
+  const consoleApi = createConsoleApi({
+    bin: mcpCommandAbsolute ? mcpCommand : 'ctx-audit',
+    stateDir: resolve(config.consoleStateDir ?? join(dirname(fileURLToPath(import.meta.url)), '.state')),
+    timeoutMs: Number(config.consoleTimeoutMs ?? 120000),
+    cwd: workspace,
+    logger: { warn: (...args) => process.emitWarning(String(args[0])) },
+  });
+
   function planDocument() {
     const candidates = [planPath, fileURLToPath(new URL('./roadmap.json', import.meta.url))];
     for (const candidate of candidates) {
@@ -685,6 +754,32 @@ export function apply(ctx, config = {}) {
     return { ...result, cached: false, checkedAt: new Date().toISOString() };
   }
 
+
+  // ── Console: the SPA plus the API it talks to ────────────────────────
+  //
+  // The same build is served standalone from `console/`; here it is served
+  // under a prefix this plugin owns, so the pages live inside the DSH shell
+  // without claiming any path the host app might want.
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'prefix',
+      path: CONSOLE_PREFIX,
+      async handler(req, res) {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const route = url.pathname;
+        if (route.startsWith(CONSOLE_PREFIX + '/api')) {
+          const rest = route.slice((CONSOLE_PREFIX + '/api').length) || '/';
+          try {
+            await consoleApi.handle(req, res, rest, url, readBody, sendJson);
+          } catch (error) {
+            sendJson(res, 500, { ok: false, error: String(error && error.message ? error.message : error) });
+          }
+          return;
+        }
+        serveStatic(route, res, req);
+      },
+    }),
+  );
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'prefix',

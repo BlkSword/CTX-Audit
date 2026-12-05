@@ -286,6 +286,20 @@
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
 
+          # ── Engine tools ────────────────────────────────────────────────────
+          # The audit evidence comes from the engine through MCP. Binding the
+          # server inside the preset (rather than as a top-level row) is what
+          # keeps the 26 tools out of every other session: they mount only while
+          # this preset is selected.
+          - id: ctx-audit-mcp
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              serverName: ctxaudit
+              transport: stdio
+              command: !!js process.env.CTX_AUDIT_MCP_CMD || 'ctx-audit'
+              args: ['mcp', '--read-only']
+              failOnStartupError: false
+
           # Deliberately disabled. Preset rows are read-only to plugin management
           # anyway, and an auditor must not rewrite its own composition mid-run.
           - id: tool-plugin-manager

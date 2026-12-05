@@ -75,23 +75,7 @@ if ($AuditBin) { $env:CTX_AUDIT_BIN = $AuditBin }
 $env:CTX_CONSOLE_PORT = "$Port"
 $env:CTX_CONSOLE_HOST = $HostAddress
 
-# The agent runtime the console drives. Defaults to the repo's ctxh launcher,
-# but on Windows that launcher is a bash script and the bash on PATH is often
-# WSL -- which starts a Linux distro instead of running the script. Use the
-# .cmd shim, which finds Git Bash first.
-if (-not $env:CTX_CONSOLE_AGENT_RUNNER) {
-    $repoRoot = Split-Path -Parent $ConsoleDir
-    $shim = Join-Path $repoRoot 'harness\bin\ctxh.cmd'
-    $sh = Join-Path $repoRoot 'harness\bin\ctxh'
-    if ($IsWindows -and (Test-Path $shim)) {
-        $env:CTX_CONSOLE_AGENT_RUNNER = $shim
-    } elseif (Test-Path $sh) {
-        $env:CTX_CONSOLE_AGENT_RUNNER = $sh
-    }
-}
-if (-not $env:CTX_CONSOLE_DSH_HOME) {
-    $env:CTX_CONSOLE_DSH_HOME = Join-Path $HOME '.ctxh'
-}
+
 
 Write-Host "[ctx-console] starting on http://${HostAddress}:${Port}"
 Push-Location $ConsoleDir

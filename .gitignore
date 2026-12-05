@@ -76,6 +76,10 @@ secrets.env
 # audit console / CLI generated artifacts
 console/.state/
 console/dist/
+# The plugin's SPA is a build product: vite build --outDir ../harness/plugins/ctx-audit-web/dist
+# Its runtime state (workspaces, settings) must never be committed either.
+harness/plugins/ctx-audit-web/dist/
+harness/plugins/ctx-audit-web/.state/
 console/node_modules/
 report/
 

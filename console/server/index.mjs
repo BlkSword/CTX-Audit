@@ -6,7 +6,6 @@
  */
 import http from 'node:http'
 import { createReadStream, existsSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { extname, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createConsoleApi } from './api.mjs'
@@ -34,11 +33,7 @@ const api = createConsoleApi({
   stateDir: join(ROOT, '.state'),
   timeoutMs: Number(process.env['CTX_CONSOLE_CLI_TIMEOUT_MS'] ?? 90000),
   cwd: ROOT,
-  // Agent runtime the console drives: the ctxh launcher by default, with its
-  // own DSH home. Both are overridable from the Agent settings panel.
-  agentRunner: process.env['CTX_CONSOLE_AGENT_RUNNER'] ?? join(ROOT, '..', 'harness', 'bin', 'ctxh'),
-  repoRoot: join(ROOT, '..'),
-  dshHome: process.env['CTX_CONSOLE_DSH_HOME'] ?? join(homedir(), '.ctxh'),
+
   logger: console,
 })
 

@@ -23,8 +23,8 @@ export const router = createRouter({
         {
           path: 'overview',
           name: 'overview',
-          component: () => import('./views/OverviewView.vue'),
-          meta: { title: '总览' },
+          component: () => import('./views/GraphView.vue'),
+          meta: { title: '关系图谱' },
         },
         {
           path: 'sessions',
@@ -69,10 +69,10 @@ export const router = createRouter({
           meta: { title: '报告' },
         },
         {
-          path: 'agent',
-          name: 'agent',
-          component: () => import('./views/AgentView.vue'),
-          meta: { title: 'Agent 运行时' },
+          path: 'settings',
+          name: 'settings',
+          component: () => import('./views/SettingsView.vue'),
+          meta: { title: '设置' },
         },
         // The old '审计助手' page posted to endpoints that never existed and
         // duplicated what the Agent runtime page does for real; its job (send a

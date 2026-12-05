@@ -19,7 +19,7 @@ const nav = [
   {
     group: '审计',
     items: [
-      { name: 'overview', label: '总览', icon: 'DataBoard' },
+      { name: 'overview', label: '关系图谱', icon: 'Share' },
       { name: 'coverage', label: '覆盖与待审', icon: 'Aim' },
       { name: 'chains', label: '候选链', icon: 'Share', tabs: ['chains', 'payload'] },
       { name: 'sessions', label: '审计会话', icon: 'Tickets' },
@@ -32,7 +32,7 @@ const nav = [
   {
     group: '运行时',
     items: [
-      { name: 'agent', label: 'Agent 运行时', icon: 'Cpu' },
+      { name: 'settings', label: '设置', icon: 'Setting' },
       { name: 'actions', label: '能力动作', icon: 'SetUp' },
     ],
   },

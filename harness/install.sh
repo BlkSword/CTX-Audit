@@ -44,4 +44,4 @@ fi
 
 echo "DSH 公共模板安装完成：$HOME_DIR"
 echo "接下来把私有 provider 配置与 secrets.env 覆盖到对应目录。"
-echo "运行时：./harness/bin/ctxh-install.sh 安装最小审计运行时（ctxh）。"
+echo "审计预设：./harness/bin/install-dsh-preset.sh 把 ctx-audit 预设与 skill 装进你的 DSH。"

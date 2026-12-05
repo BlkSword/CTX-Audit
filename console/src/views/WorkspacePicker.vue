@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { api } from '../api'
 import { useWorkspaceStore } from '../store'
 
 const store = useWorkspaceStore()
@@ -10,6 +11,47 @@ const dialog = ref(false)
 const newPath = ref('')
 const newName = ref('')
 const busy = ref(false)
+
+// Directory browser: the console may run inside DSH where the person has no
+// terminal to paste a path into, so opening a project has to be clickable.
+const browsing = ref(false)
+const browsePath = ref("")
+const browseParent = ref<string | null>(null)
+const browseDirs = ref<string[]>([])
+const browseLoading = ref(false)
+
+async function browse(path?: string) {
+  browseLoading.value = true
+  try {
+    const r = await api.browse(path)
+    if (r.ok) {
+      browsePath.value = r.path
+      browseParent.value = r.parent
+      browseDirs.value = r.dirs
+      newPath.value = r.path
+    } else {
+      ElMessage.error(r.error ?? "无法读取目录")
+    }
+  } finally {
+    browseLoading.value = false
+  }
+}
+
+function openBrowser() {
+  browsing.value = true
+  void browse(newPath.value.trim() || undefined)
+}
+
+function enter(name: string) {
+  const sep = browsePath.value.includes("\\") ? "\\" : "/"
+  void browse(browsePath.value.replace(/[\\/]+$/, "") + sep + name)
+}
+
+async function useCurrent() {
+  newName.value = newName.value || browsePath.value.split(/[\\/]/).filter(Boolean).pop() || ""
+  browsing.value = false
+  dialog.value = true
+}
 
 onMounted(async () => {
   await store.loadWorkspaces()
@@ -56,13 +98,16 @@ function open(id: string) {
         <div class="picker-title">CTX-Audit 审计控制台</div>
         <div class="picker-sub">选择一个工作区开始审计，或添加新的项目目录。</div>
       </div>
-      <el-button type="primary" @click="dialog = true">添加工作区</el-button>
+      <div class="head-actions">
+        <el-button @click="openBrowser">打开目录</el-button>
+        <el-button type="primary" @click="dialog = true">手动输入路径</el-button>
+      </div>
     </header>
 
     <div v-if="store.workspaces.value.length === 0" class="empty">
       <div class="empty-title">还没有工作区</div>
       <div class="hint">添加一个本地项目目录，控制台会为它建立索引与审计记录。</div>
-      <el-button type="primary" style="margin-top: 12px" @click="dialog = true">添加工作区</el-button>
+      <el-button type="primary" style="margin-top: 12px" @click="openBrowser">打开目录</el-button>
     </div>
 
     <div v-else class="grid">
@@ -91,6 +136,24 @@ function open(id: string) {
       </div>
     </div>
 
+    <el-dialog v-model="browsing" title="打开目录" width="620px">
+      <div class="browse-bar">
+        <el-button size="small" :disabled="!browseParent" @click="browse(browseParent ?? undefined)">↑ 上一级</el-button>
+        <span class="browse-path mono">{{ browsePath }}</span>
+      </div>
+      <div class="browse-list" v-loading="browseLoading">
+        <button v-for="d in browseDirs" :key="d" class="browse-item" @click="enter(d)">
+          <span class="folder">📁</span>
+          <span class="browse-name">{{ d }}</span>
+        </button>
+        <div v-if="browseDirs.length === 0 && !browseLoading" class="browse-empty">没有子目录（可以在这里直接打开）</div>
+      </div>
+      <template #footer>
+        <el-button @click="browsing = false">取消</el-button>
+        <el-button type="primary" @click="useCurrent">就在这个目录审计</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="dialog" title="添加工作区" width="520px">
       <el-form label-position="top">
         <el-form-item label="项目路径（绝对路径）">
@@ -109,6 +172,15 @@ function open(id: string) {
 </template>
 
 <style scoped>
+.head-actions { display: flex; gap: 8px; }
+.browse-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.browse-path { font-size: 12px; color: #9aa7bd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browse-list { max-height: 360px; overflow: auto; border: 1px solid #232a34; border-radius: 6px; padding: 6px; }
+.browse-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: none; color: #c9d3e0; padding: 6px 8px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+.browse-item:hover { background: #17202c; }
+.folder { opacity: .7; }
+.browse-name { font-family: ui-monospace, monospace; }
+.browse-empty { padding: 16px; font-size: 12px; color: #6b7686; text-align: center; }
 .picker {
   max-width: 1080px;
   margin: 0 auto;

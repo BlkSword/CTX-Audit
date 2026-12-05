@@ -5,11 +5,11 @@
  * plugin (`dsh-host/index.js`), so the two surfaces cannot drift.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { actionCatalogue, findAction, validateActionArgs } from './actions.mjs'
 import { createSessionStore } from './sessions.mjs'
-import { createAgentBridge } from './agent.mjs'
+import { createSettingsStore, SECTIONS } from './settings.mjs'
 
 const DEFAULT_TIMEOUT_MS = 90000
 
@@ -37,11 +37,7 @@ export function createConsoleApi(options) {
 
   let workspaces = loadWorkspaces()
   const sessions = createSessionStore(stateDir)
-  const agent = createAgentBridge({
-    stateDir,
-    dshHome: options.dshHome,
-    runner: options.agentRunner,
-  })
+  const settings = createSettingsStore({ stateDir })
 
   const slug = (p) =>
     p
@@ -119,6 +115,7 @@ export function createConsoleApi(options) {
     mkdirSync(dir, { recursive: true })
     return dir
   }
+
 
   function runCli(cwd, args) {
     return new Promise((resolvePromise) => {
@@ -376,76 +373,60 @@ export function createConsoleApi(options) {
 
 
 
-    // ── Agent: configuration (global + per-workspace), traces, one turn ───
-    if (path === '/agent/config' && req.method === 'GET') {
-      const ws = url.searchParams.get('workspaceId')
-      return sendJson(res, 200, { ok: true, config: agent.readConfig(ws || undefined) })
-    }
-    if (path === '/agent/config' && req.method === 'PUT') {
-      const body = await readBody(req)
-      const ws = url.searchParams.get('workspaceId') || body.workspaceId || undefined
-      if (ws && !findWorkspace(ws)) return sendJson(res, 404, { ok: false, error: 'workspace not found' })
-      const patch = {}
-      for (const key of ['provider', 'model', 'reasoningEffort', 'dshHome', 'profile', 'runner', 'apiKeyEnv', 'apiKey']) {
-        if (body[key] !== undefined) patch[key] = String(body[key])
+
+
+    // ── Open a directory: browse the filesystem, then register it ───────
+    // The console is started by a plugin inside DSH, so the person has no
+    // terminal to paste a path into. This is the only place that reads
+    // directories, and it is bounded: children only, directories only.
+    if (path === '/fs/dirs' && req.method === 'GET') {
+      let dir = String(url.searchParams.get('path') || '').trim();
+      if (!dir) {
+        // Start where a person would: their home, then the usual roots.
+        dir = process.env.USERPROFILE || process.env.HOME || '/';
       }
       try {
-        const config = agent.writeConfig(patch, ws, Boolean(body.reset))
-        return sendJson(res, 200, { ok: true, config })
+        const abs = resolve(dir);
+        if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+          return sendJson(res, 400, { ok: false, error: 'not a directory: ' + abs })
+        }
+        const entries = readdirSync(abs, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+          .map((e) => e.name)
+          .sort()
+          .slice(0, 400);
+        const parent = resolve(abs, '..');
+        return sendJson(res, 200, {
+          ok: true,
+          path: abs,
+          parent: parent === abs ? null : parent,
+          dirs: entries,
+        });
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: String(e && e.message ? e.message : e) })
       }
     }
-    if (path === '/agent/sessions' && req.method === 'GET') {
+    // ── Settings: one document, global + per-workspace ──────────────────
+    if (path === '/settings' && req.method === 'GET') {
       const ws = url.searchParams.get('workspaceId')
-      const workspace = ws ? findWorkspace(ws) : null
-      // Attach the workspace each session belongs to. A session is named after
-      // the directory it ran in, so the slug is the join key -- and a session
-      // may belong to no registered workspace at all, which happens whenever
-      // an audit is driven from the command line against the same runtime.
-      // Those are shown with registeredWorkspaceId: null rather than hidden: a
-      // run you cannot see is worse than one you cannot place.
-      const bySlug = new Map()
-      for (const w of workspaces) bySlug.set(agent.workspaceSlug(w.path), w)
-      let sessions = agent.listSessions().map((s) => {
-        const owner = bySlug.get(s.workspace)
-        return {
-          ...s,
-          registeredWorkspaceId: owner ? owner.id : null,
-          registeredWorkspaceName: owner ? owner.name : null,
-          registeredWorkspacePath: owner ? owner.path : null,
-        }
-      })
-      if (workspace) {
-        const slug = agent.workspaceSlug(workspace.path)
-        sessions = sessions.filter((s) => s.workspace === slug)
-      }
-      return sendJson(res, 200, {
-        ok: true,
-        sessions: sessions.slice(0, 120),
-        unregistered: sessions.filter((s) => !s.registeredWorkspaceId).length,
-      })
+      const s = settings.effective(ws || undefined)
+      // The key never leaves the server; the form only needs to know it exists.
+      s.llm = { ...s.llm, apiKeyPresent: Boolean(s.llm.apiKey), apiKey: '' }
+      return sendJson(res, 200, { ok: true, settings: s, sections: Object.keys(SECTIONS) })
     }
-    const traceMatch = path.match(/^\/agent\/sessions\/([A-Za-z0-9-]+)\/trace$/)
-    if (traceMatch && req.method === 'GET') {
-      const trace = agent.readTrace(traceMatch[1], 400)
-      if (!trace) return sendJson(res, 404, { ok: false, error: 'session not found' })
-      return sendJson(res, 200, { ok: true, trace })
-    }
-    if (path === '/agent/run' && req.method === 'POST') {
+    if (path === '/settings' && req.method === 'PUT') {
       const body = await readBody(req)
-      const prompt = String(body.prompt ?? '').trim()
-      const sessionId = body.sessionId ? String(body.sessionId) : undefined
-      const workspaceId = body.workspaceId ? String(body.workspaceId) : undefined
-      if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt 不能为空' })
-      // The working directory is the workspace's own path, resolved here rather
-      // than trusted from the client: the agent must audit the selected project,
-      // not wherever the console happens to live.
-      let cwd = workspaceId ? findWorkspace(workspaceId)?.path : String(body.cwd ?? '')
-      if (!cwd) return sendJson(res, 400, { ok: false, error: 'workspaceId 或 cwd 必填' })
-      const result = await agent.run({ prompt, cwd, workspaceId, sessionId })
-      return sendJson(res, 200, { ...result, workspaceId, cwd })
+      const ws = url.searchParams.get('workspaceId') || body.workspaceId || undefined
+      if (ws && !findWorkspace(ws)) return sendJson(res, 404, { ok: false, error: 'workspace not found' })
+      try {
+        const next = settings.write(body.patch || body, ws, Boolean(body.reset))
+        next.llm = { ...next.llm, apiKeyPresent: Boolean(next.llm.apiKey), apiKey: '' }
+        return sendJson(res, 200, { ok: true, settings: next })
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: String(e && e.message ? e.message : e) })
+      }
     }
+
     // ── Workspace ledger (counts + latest sessions) ──────────────────────
     const ledgerMatch = path.match(/^\/workspaces\/([^/]+)\/ledger$/)
     if (ledgerMatch && req.method === 'GET') {

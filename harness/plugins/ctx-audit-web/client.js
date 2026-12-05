@@ -1003,9 +1003,27 @@ window.__ModuleLoader__.load({
 
         // The slot boundary sits above the panel: wrapping the entry here means a
         // crash anywhere inside the panel renders a failure line instead of a blank page.
+        // The panel hosts the real console: the SPA this bundle ships under
+        // /ctx-audit-console/. Rendering it in an iframe (rather than porting the
+        // views into slot components) keeps one implementation for two mounts —
+        // DSH and the standalone server serve the same build.
+        const ConsoleEntry = () =>
+          h('iframe', {
+            src: '/ctx-audit-console/',
+            title: 'CTX-Audit Console',
+            style: {
+              width: '100%',
+              height: '100%',
+              minHeight: '70vh',
+              border: '0',
+              background: '#0e1218',
+              borderRadius: '6px',
+            },
+          });
+
         const PanelEntry = (props) => h(CardBoundary, { label: 'CTX-Audit 面板' }, h(CtxAuditPanel, props));
         ctx.slots.inject('main', () =>
-          ctx.slots.register({ name: 'main', key: PANEL_ID }, PanelEntry),
+          ctx.slots.register({ name: 'main', key: PANEL_ID }, ConsoleEntry),
         );
 
         // One keyed entry per ctx-audit MCP tool: `tool.call.toolview` dispatches

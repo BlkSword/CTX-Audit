@@ -197,7 +197,21 @@ export interface GateReport {
  * API base: the console runs standalone at `/` (API at `/api`) and embedded in
  * the DSH web surface at `/console` (API at `/api/console`).
  */
-export const API_BASE = window.location.pathname.startsWith('/console') ? '/api/console' : '/api'
+/**
+ * Where the API lives depends on who is serving this page:
+ *   /console            the DSH host plugin's first mount
+ *   /ctx-audit-console  the same plugin, current mount
+ *   /                   the standalone server
+ * A page served under a prefix owns <prefix>/api; the root server owns /api.
+ */
+function detectApiBase(): string {
+  const path = window.location.pathname
+  if (path.startsWith('/ctx-audit-console')) return '/ctx-audit-console/api'
+  if (path.startsWith('/console')) return '/api/console'
+  return '/api'
+}
+
+export const API_BASE = detectApiBase()
 
 async function json<T>(res: Response): Promise<T> {
   const body = await res.json()
@@ -209,6 +223,12 @@ export const api = {
   health: () => fetch(`${API_BASE}/health`).then((r) => json<{ ok: boolean; binary: string; version: string; workspaces: number }>(r)),
 
   listWorkspaces: () => fetch(`${API_BASE}/workspaces`).then((r) => json<{ ok: boolean; workspaces: Workspace[] }>(r)),
+
+  /** Browse directories so a workspace can be opened without typing a path. */
+  browse: (path?: string) =>
+    fetch(`${API_BASE}/fs/dirs${path ? "?path=" + encodeURIComponent(path) : ""}`).then((r) =>
+      json<{ ok: boolean; path: string; parent: string | null; dirs: string[]; error?: string }>(r),
+    ),
 
   addWorkspace: (path: string, name?: string) =>
     fetch(`${API_BASE}/workspaces`, {
@@ -371,4 +391,26 @@ export const api = {
     es.onerror = () => onEvent('error', { message: 'stream disconnected' })
     return () => es.close()
   },
+}
+
+// ── Settings ─────────────────────────────────────────────────────────────
+
+export interface Settings {
+  engine: { readOnly: boolean; maxToolBytes: number; indexMaxFiles: number; verifyDir: string; binary: string }
+  console: { cacheTtlMs: number; runTimeoutMs: number; maxParallelRuns: number }
+  scope: string
+  overrides: string[]
+}
+
+export const settingsApi = {
+  get: (workspaceId?: string) =>
+    fetch(`${API_BASE}/settings${workspaceId ? "?workspaceId=" + encodeURIComponent(workspaceId) : ""}`).then((r) =>
+      json<{ ok: boolean; settings: Settings; sections: string[]; error?: string }>(r),
+    ),
+  save: (patch: Record<string, unknown>, workspaceId?: string, reset = false) =>
+    fetch(`${API_BASE}/settings${workspaceId ? "?workspaceId=" + encodeURIComponent(workspaceId) : ""}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...patch, reset }),
+    }).then((r) => json<{ ok: boolean; settings?: Settings; error?: string }>(r)),
 }
