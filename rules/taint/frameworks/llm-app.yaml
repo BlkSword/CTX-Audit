@@ -11,7 +11,7 @@ version: "1.0"
 # 明确不覆盖（引擎表达力边界，归 LLM 深审 + checklist）：
 #   - 纯 prompt 注入（语义/行为缺陷，非数据流）
 #   - 工具调用越权 / RAG 知识库越权（授权逻辑缺陷，非 source→sink 数据流）
-# 这两类由 docs/audit-rounds/llm-app-checklists.md 的三张 checklist 驱动深审。
+# 这两类由「LLM 应用安全审计 checklist」（私有方法论，不入库：prompt 注入 / 工具越权 / RAG 越权）驱动深审。
 
 sources:
   - id: "llm_output"
