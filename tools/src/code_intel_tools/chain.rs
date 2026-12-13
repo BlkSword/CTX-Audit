@@ -533,6 +533,13 @@ pub(crate) fn scan_sinks_with(
         // ── 表达式/脚本执行类汇（W3）──────────────────────────────────
         // 这几类必须排在 eval 之前：`ScriptEngineManager` 含子串 `ScriptEngine`、
         // `engine.eval(` 含子串 `eval(`，排在 eval 之后会被它的宽模式整条吞掉。
+        // 同理 ognl 必须排在 spel 之前：spel 的宽模式 `parseExpression(` 会把
+        // `Ognl.parseExpression(` 整条吞成 spel（Struts2 的 OGNL 汇因此全漏成 spel，
+        // ognl 永不成链）。ognl 用带 `Ognl.` 前缀的窄模式，前置不会误伤纯 SpEL。
+        (
+            "ognl",
+            &["Ognl.getValue(", "Ognl.parseExpression("],
+        ),
         (
             "spel",
             &[
@@ -551,11 +558,6 @@ pub(crate) fn scan_sinks_with(
                 "ScriptEngine",
                 "engine.eval(",
             ],
-        ),
-        // OGNL/Struts2 表达式注入的另一条主通道
-        (
-            "ognl",
-            &["Ognl.getValue(", "Ognl.parseExpression("],
         ),
         // Groovy：`evaluate(` 单独出现很宽，命中后还要同行 Groovy 语境判定（见循环内分支）
         (
@@ -600,6 +602,11 @@ pub(crate) fn scan_sinks_with(
                 "unserialize(",
                 "readValue(",
                 "parseObject(",
+                // fastjson autoType（CVE-2022-25845）：入口/JSON.parse 形态已由上面的
+                // parseObject(/JSON.parse( 覆盖，这里补 autoType 的全局配置入口与
+                // `@type` 触发的类加载汇，让 fastjson 回放能归因到 deserialize 汇。
+                "ParserConfig.getGlobalInstance(",
+                "TypeUtils.loadClass(",
                 "decodeReply(",
                 "decodeAction(",
             ],
@@ -1675,6 +1682,32 @@ mod tests {
         assert!(kinds.contains(&"xml_parse"), "{kinds:?}");
         assert!(kinds.contains(&"redirect"), "{kinds:?}");
         assert!(kinds.contains(&"header_injection"), "{kinds:?}");
+    }
+
+    #[test]
+    fn ognl_parse_expression_is_not_swallowed_by_spel() {
+        // ognl 必须排在 spel 之前，否则 `Ognl.parseExpression(` 会被 spel 的宽模式
+        // `parseExpression(` 吞掉：Struts2 S2-045 的 OGNL 汇会全部归成 spel。
+        let files = vec![(
+            "OgnlUtil.java".to_string(),
+            "SimpleNode tree = Ognl.parseExpression(expression);\nExpressionParser p = new SpelExpressionParser();\n".to_string(),
+        )];
+        let sinks = scan_sinks_with(&files, &[], true);
+        let kinds: Vec<&str> = sinks.iter().filter_map(|s| s["kind"].as_str()).collect();
+        assert_eq!(kinds, vec!["ognl", "spel"], "{kinds:?}");
+    }
+
+    #[test]
+    fn deserialize_covers_fastjson_autotype_sinks() {
+        // fastjson autoType（CVE-2022-25845）的三种形态：`@type` 解析入口、
+        // 全局 autoType 配置、以及真正做类加载的汇。都归到 deserialize，不新增 kind。
+        let files = vec![(
+            "FastJsonAutoType.java".to_string(),
+            "JSON.parseObject(payload, Feature.SupportAutoType);\nParserConfig.getGlobalInstance().setAutoTypeSupport(true);\nTypeUtils.loadClass(className, defaultClassLoader, cache);\n".to_string(),
+        )];
+        let sinks = scan_sinks_with(&files, &[], true);
+        let kinds: Vec<&str> = sinks.iter().filter_map(|s| s["kind"].as_str()).collect();
+        assert_eq!(kinds, vec!["deserialize", "deserialize", "deserialize"], "{kinds:?}");
     }
 
     use super::*;
