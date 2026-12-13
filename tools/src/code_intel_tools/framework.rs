@@ -549,7 +549,116 @@ pub(crate) fn middleware_guards(files: &[(String, String)]) -> Vec<MiddlewareGua
         }
     }
 
+    guards.extend(go_middleware_guards(files));
     guards
+}
+
+/// Go/gin 中间件：`r.Use(authMw)` 全局；`r.Group("/api", authMw)` 前缀。
+///
+/// 只在参数名含鉴权语义时认；无法解析前缀的 `g.Use(...)` 一律不认（避免假“已覆盖”）。
+fn go_middleware_guards(files: &[(String, String)]) -> Vec<MiddlewareGuard> {
+    const AUTHISH: [&str; 11] = [
+        "auth", "jwt", "session", "login", "permission", "guard", "require", "verify",
+        "token", "acl", "rbac",
+    ];
+    const GLOBAL_RECV: [&str; 8] = ["r", "router", "app", "engine", "e", "srv", "server", "g"];
+    let authish = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        AUTHISH.iter().any(|t| l.contains(t))
+    };
+    // 取开括号之后、配对闭括号之前的实参文本（跨行调用返回 None，宁可不认也不猜）。
+    fn call_args(line: &str, open: usize) -> Option<&str> {
+        let mut depth = 0i32;
+        for (i, c) in line[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&line[open + 1..open + i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn split_args(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let (mut depth, mut start) = (0i32, 0usize);
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&s[start..]);
+        out
+    }
+    let mut out = Vec::new();
+    for (path, content) in files.iter() {
+        // 测试代码不是策略来源：曾把测试里的 r.Group("") 误判成全局鉴权。
+        if !path.ends_with(".go") || path.ends_with("_test.go") {
+            continue;
+        }
+        for (idx, line) in content.lines().enumerate() {
+            let t = line.trim();
+            if let Some(pos) = t.find(".Use(") {
+                let recv: String = t[..pos]
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let recv = recv.trim().to_ascii_lowercase();
+                if GLOBAL_RECV.contains(&recv.as_str()) {
+                    if let Some(inner) = call_args(t, pos + 4) {
+                        if authish(inner) {
+                            out.push(MiddlewareGuard {
+                                framework: "gin",
+                                prefix: String::new(),
+                                name: inner.split(',').next().unwrap_or("").trim().chars().take(40).collect(),
+                                file: path.clone(),
+                                line: (idx + 1) as u32,
+                                excluded: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = t.find(".Group(") {
+                if let Some(inner) = call_args(t, pos + 6) {
+                    let args = split_args(inner);
+                    if args.len() >= 2 {
+                        let first = args[0].trim();
+                        if first.starts_with('"') {
+                            if let Some(endq) = first[1..].find('"') {
+                                let prefix = first[1..1 + endq].to_string();
+                                if authish(&args[1..].join(",")) {
+                                    out.push(MiddlewareGuard {
+                                        framework: "gin",
+                                        prefix,
+                                        name: "Group".to_string(),
+                                        file: path.clone(),
+                                        line: (idx + 1) as u32,
+                                        excluded: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_middleware_language(path: &str) -> bool {
@@ -593,7 +702,11 @@ fn dir_of(path: &str) -> String {
 }
 
 /// 全局中间件（无前缀）只覆盖"同一目录/子目录"下的路由文件，避免 monorepo 跨 app 误覆盖。
-fn middleware_scope_covers(guard_file: &str, route_file: &str, prefix: &str) -> bool {
+fn middleware_scope_covers(guard_file: &str, route_file: &str, prefix: &str, framework: &str) -> bool {
+    // Go/gin 的全局中间件通常注册在 main.go，路由分布在各目录：按项目级覆盖处理。
+    if framework == "gin" && prefix.is_empty() {
+        return true;
+    }
     if !prefix.is_empty() {
         return true;
     }
@@ -605,6 +718,7 @@ fn middleware_scope_covers(guard_file: &str, route_file: &str, prefix: &str) -> 
 fn middleware_language_matches(framework: &str, route_file: &str) -> bool {
     match framework {
         "flask" => route_file.ends_with(".py"),
+        "gin" => route_file.ends_with(".go"),
         "next" | "express" => {
             route_file.ends_with(".js")
                 || route_file.ends_with(".jsx")
@@ -665,7 +779,7 @@ pub(crate) fn annotate_middleware_coverage(routes: &mut [Value], files: &[(Strin
         };
         if let Some(g) = guards.iter().find(|g| {
             prefix_covers(&g.prefix, route)
-                && middleware_scope_covers(&g.file, file, &g.prefix)
+                && middleware_scope_covers(&g.file, file, &g.prefix, &g.framework)
                 && middleware_language_matches(g.framework, file)
                 && order_ok(g)
                 && !excluded(g)
@@ -683,6 +797,63 @@ pub(crate) fn annotate_middleware_coverage(routes: &mut [Value], files: &[(Strin
                         "order_note": "declared_order_not_verified",
                     }),
                 );
+            }
+        }
+    }
+}
+
+/// Go/gin：存在"分组变量 + 鉴权中间件"但前缀无法解析时，把未覆盖的 Go 路由标为
+/// `coverage_unknown`（带 caveat），而不是 `no_global_config_found`——后者会被读成"确定无鉴权"。
+pub(crate) fn annotate_unresolved_go_middleware(routes: &mut [Value], files: &[(String, String)]) {
+    const AUTHISH: [&str; 11] = [
+        "auth", "jwt", "session", "login", "permission", "guard", "require", "verify",
+        "token", "acl", "rbac",
+    ];
+    let mut unresolved = false;
+    for (path, content) in files.iter() {
+        if !path.ends_with(".go") || path.ends_with("_test.go") {
+            continue;
+        }
+        let lines_v: Vec<&str> = content.lines().collect();
+        for (i, l) in lines_v.iter().enumerate() {
+            let t = l.trim();
+            let Some(pos) = t.find(":= r.Group(") else { continue };
+            let var = t[..pos].trim();
+            if var.is_empty() || !var.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            for j in i..(i + 60).min(lines_v.len()) {
+                let tj = lines_v[j].trim();
+                let prefix = format!("{var}.Use(");
+                if let Some(rest) = tj.strip_prefix(prefix.as_str()) {
+                    let low = rest.to_ascii_lowercase();
+                    if AUTHISH.iter().any(|k| low.contains(k)) {
+                        unresolved = true;
+                        break;
+                    }
+                }
+            }
+            if unresolved {
+                break;
+            }
+        }
+        if unresolved {
+            break;
+        }
+    }
+    if !unresolved {
+        return;
+    }
+    for e in routes.iter_mut() {
+        let file = e.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        if !file.ends_with(".go") {
+            continue;
+        }
+        let v = e.get("global_coverage").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(v, "no_global_config_found" | "no_global_match_found") {
+            if let Some(o) = e.as_object_mut() {
+                o.insert("global_coverage".to_string(), json!("coverage_unknown"));
+                o.insert("coverage_caveat".to_string(), json!("middleware_prefix_unresolved"));
             }
         }
     }

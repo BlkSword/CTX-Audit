@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod payload;
 pub mod probe;
 pub mod report;
+pub mod ui;
 pub mod verify;
 pub mod rules;
 pub mod scan;

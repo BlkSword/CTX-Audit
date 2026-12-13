@@ -670,6 +670,23 @@ enum Commands {
         output: String,
     },
 
+    /// 模板/前端 sink 证据面（.vue / .html / .tsx 等）
+    ///
+    /// 引擎的 AST/污点管线不解析模板；这里按规则定位 sink，并按「是否变量绑定 + 是否有净化器」分层。
+    Ui {
+        /// 项目路径
+        #[arg(value_name = "PATH")]
+        path: String,
+
+        /// 条数上限（0=全部）
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+
+        /// 输出格式 (json, md)
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+
     /// 规则管理
     ///
     /// 列出、验证自定义检测规则
@@ -1116,6 +1133,8 @@ async fn async_main() -> Result<()> {
             )
             .await
         }
+
+        Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,
 
         Commands::Payload { cmd } => commands::payload::execute(cmd).await,
         Commands::Probe { cmd } => commands::probe::execute(cmd).await,
