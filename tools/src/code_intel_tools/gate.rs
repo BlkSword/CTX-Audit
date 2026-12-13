@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const GATE_SCHEMA: &str = "gate/v1";
-const SENSITIVE_KINDS: [&str; 17] = [
+const SENSITIVE_KINDS: [&str; 18] = [
     "exec",
     "eval",
     "deserialize",
@@ -43,6 +43,7 @@ const SENSITIVE_KINDS: [&str; 17] = [
     "script_engine",
     "ognl",
     "groovy",
+    "classloader",
 ];
 
 fn fnv64(s: &str) -> u64 {

@@ -314,7 +314,7 @@ autopilot(budget=3)                                             # 3.3KB
 **守卫类型 `guard.kind`**：`allowlist` `sanitize` `signature` `bounds` `path_check` `ssrf_check` `template_escape` `auth`
 → `guard.verdict` 为 `partial` 时要读 `evidence` 那一行原文，判断它到底挡了什么。
 
-**汇类型 `sink.kind`（17 类）**：`exec` `eval` `sql` `template` `deserialize` `jndi` `ssrf` `file_write` `module_access` `reflect` `xml_parse` `redirect` `header_injection` `spel` `script_engine` `ognl` `groovy`
+**汇类型 `sink.kind`（18 类）**：`exec` `eval` `sql` `template` `deserialize` `jndi` `ssrf` `file_write` `module_access` `reflect` `xml_parse` `redirect` `header_injection` `spel` `script_engine` `ognl` `groovy` `classloader`
 
 **载荷原型 `archetype`**：`sql` `path` `jndi` `template` `deser` `command` `ssrf` `xss` `xxe` `redirect` `header`
 
@@ -652,7 +652,7 @@ CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
 ### 16.2 `harness/bin/cve-replay.sh`
 
 - 输入：`harness/benchmarks/cve-replay/manifest.json`（repo + vuln/fixed ref）；
-- 每案跑 `audit/chain/scan/ui` + `drift-signals`，输出记分卡；
+- 每案跑 `audit/chain/scan/ui` + `drift-signals`，输出记分卡（单命令 600s 超时，大仓库不挂死）；
 - 判定档位（从强到弱）：`localized(kind)`（汇只出现在漏洞版）> `near_change(kind)`（汇 ±20 行被改）> `upstream_change(kind)`（调用链上游步骤文件改动）> `config_change(kind)`（配置类文件改动）> `file_change(kind)` > `present_both(kind)`；
-- 2026-12 基线 5 例：log4j2 `localized`、fastjson `near_change`、Shiro/SCF/Struts2 `config_change`（配置层修复，归因仍较弱）；
+- 2026-12 基线 7 例：log4j2 `localized`、fastjson/Nutch XXE `near_change`、Shiro/SCF/Struts2 `config_change`、Spring4Shell `present_both`；
 - 注意：`present_both` 说明修复不在汇附近，**不能**据此说“引擎没找到漏洞”。

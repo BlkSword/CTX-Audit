@@ -67,7 +67,14 @@ ctx-audit-tools = { path = "tools", default-features = false }
 ctx-audit-daemon = { path = "daemon" }
 
 [profile.release]
-lto = true
-codegen-units = 1
+# 日常构建用 thin LTO：比 fat LTO 快数倍，产物仍可运行/分发前的 smoke 验证。
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "abort"
+
+# 发布/最终产物用 fat LTO（CI release 或本地 --profile dist）。
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

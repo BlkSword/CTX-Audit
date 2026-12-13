@@ -2099,7 +2099,7 @@ fn injection_kind(kind: &str) -> bool {
     matches!(
         kind,
         "exec" | "eval" | "sql" | "template" | "ssrf" | "file_write" | "jndi"
-            | "redirect" | "header_injection" | "spel" | "script_engine" | "ognl" | "groovy"
+            | "redirect" | "header_injection" | "spel" | "script_engine" | "ognl" | "groovy" | "classloader"
     )
 }
 
@@ -2108,7 +2108,7 @@ fn sensitive(kind: &str) -> bool {
         kind,
         "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" | "sql"
             | "file_write" | "jndi" | "ssrf" | "xml_parse" | "redirect" | "header_injection"
-            | "spel" | "script_engine" | "ognl" | "groovy"
+            | "spel" | "script_engine" | "ognl" | "groovy" | "classloader"
     )
 }
 
@@ -2120,7 +2120,7 @@ fn chain_score(c: &Value) -> i32 {
     let kind = c["sink"]["kind"].as_str().unwrap_or("");
     s += match kind {
         "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" | "jndi"
-        | "spel" | "script_engine" | "ognl" | "groovy" => 30,
+        | "spel" | "script_engine" | "ognl" | "groovy" | "classloader" => 30,
         "sql" | "file_write" => 20,
         "xml_parse" => 25,
         "header_injection" => 12,

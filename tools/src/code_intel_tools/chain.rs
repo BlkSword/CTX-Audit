@@ -515,7 +515,7 @@ pub(crate) fn scan_sinks_with(
     extra: &[(String, String)],
     include_builtin: bool,
 ) -> Vec<Value> {
-    const PATTERNS: [(&str, &[&str]); 17] = [
+    const PATTERNS: [(&str, &[&str]); 18] = [
         (
             "exec",
             &[
@@ -609,6 +609,17 @@ pub(crate) fn scan_sinks_with(
                 "TypeUtils.loadClass(",
                 "decodeReply(",
                 "decodeAction(",
+            ],
+        ),
+        // 类加载/定义类汇：Spring4Shell（CVE-2022-22965）是经 Bean 属性绑定走到
+        // `Class.getClassLoader()`，再由自定义 ClassLoader/`defineClass(` 定义攻击者字节码。
+        // 与 reflect 区分：reflect 是"调用已知类的方法"，classloader 是"加载/定义类本身"。
+        (
+            "classloader",
+            &[
+                "getClass().getClassLoader()",
+                "defineClass(",
+                "new URLClassLoader(",
             ],
         ),
         (
@@ -1708,6 +1719,20 @@ mod tests {
         let sinks = scan_sinks_with(&files, &[], true);
         let kinds: Vec<&str> = sinks.iter().filter_map(|s| s["kind"].as_str()).collect();
         assert_eq!(kinds, vec!["deserialize", "deserialize", "deserialize"], "{kinds:?}");
+    }
+
+    #[test]
+    fn classloader_covers_spring4shell_sinks() {
+        // Spring4Shell（CVE-2022-22965）借道 Bean 属性绑定访问 ClassLoader：
+        // 属性描述符里的 `getClass().getClassLoader()`、以及自定义 ClassLoader 直接
+        // `defineClass(`/`new URLClassLoader(` 定义攻击者字节码，归到 classloader 汇。
+        let files = vec![(
+            "CachedIntrospectionResults.java".to_string(),
+            "ClassLoader cl = this.beanClass.getClass().getClassLoader();\nreturn defineClass(name, bytes, 0, bytes.length);\nClassLoader loader = new URLClassLoader(urls);\n".to_string(),
+        )];
+        let sinks = scan_sinks_with(&files, &[], true);
+        let kinds: Vec<&str> = sinks.iter().filter_map(|s| s["kind"].as_str()).collect();
+        assert_eq!(kinds, vec!["classloader", "classloader", "classloader"], "{kinds:?}");
     }
 
     use super::*;
