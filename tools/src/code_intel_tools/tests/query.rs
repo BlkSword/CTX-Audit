@@ -106,7 +106,7 @@ use super::super::*;
 
     /// 点名文件解析必须与**批量索引**上限解耦：索引受文件数/单文件大小上限约束，
     /// 但调用方点名一个文件时只该回答"能不能读"。此前两者共用同一上限，于是被索引跳过的
-    /// 文件被回答成"文件不存在"（实测 542KB 生成产物与超出 2000 文件上限的源码即此）。
+    /// 文件被回答成"文件不存在"（实测 542KB 生成产物与超出默认文件数上限的源码即此）。
     #[tokio::test]
     async fn test_file_skipped_by_index_is_read_on_demand() {
         let root = std::env::temp_dir().join("ctx-audit-code-intel-ondemand");

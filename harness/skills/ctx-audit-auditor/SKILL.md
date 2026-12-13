@@ -42,7 +42,7 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 |---|---|---|---|
 | **端点轴失明** | `method_routes == 0` | 目标用自研分发（PHP `$ACT`、Go `mux.HandleFunc` 包装、动态 `*Server`），或框架未被建模。`unmodelled_route_stacks` 非空说明引擎猜到了某个框架（**可能猜错**，实测把 DokuWiki 猜成 Laravel） | 放弃端点/鉴权驱动，转人工读码 + `scan_code` |
 | **鉴权链失明** | `chain_count == 0` 且 `reasons` 含 `no_security_chain_found` | 没有 Spring Security / Shiro / Sa-Token / Express-Flask-Next 中间件 | 鉴权结论只能靠读代码；`explain_route` 的 verdict 不可信 |
-| **索引残缺** | `index_truncated_at_limit == true` | 文件数触顶（默认 2000） | **一切"没找到"都不能当"不存在"**，必须在报告里声明 |
+| **索引残缺** | `index_truncated_at_limit == true` | 文件数触顶（默认 20000） | **一切"没找到"都不能当"不存在"**，必须在报告里声明 |
 
 补充：`confidence` 是**鉴权建模**的置信度，不是整体回答的可信度。`confidence: high` + `method_routes: 0` 是自相矛盾的组合，**以 method_routes 为准**。
 
@@ -58,7 +58,7 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 
 ---
 
-## 2. 工具面：26 个只读工具
+## 2. 工具面：29 个只读工具
 
 `ctx-audit mcp --read-only` 注册 26 个工具（完整 28 个里剔除 `report_finding` / `finish_analysis`）。
 **表外的工具名不存在**，不要照抄旧文档。
@@ -186,7 +186,7 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 | `ctx-audit drift-signals <BASE> <HEAD> -o json` | 两棵源码树候选链差异 | `removed/introduced/persisting`、按 kind 的 `proximity`（file/sink_line/context 变化） |
 | `harness/bin/pipeline.sh` | 一键流水线（见 §16） | `report.json/report.md` + 各阶段原始输出 |
 
-这些是 CLI 子命令，**不是 MCP 工具**；审计时与 MCP 面配合使用（MCP 26 个只读工具不变）。
+这些是 CLI 子命令，**不是 MCP 工具**；审计时与 MCP 面配合使用（MCP 29 个只读工具不变）。
 
 ## 3. 主流程：选档，不要一条路走到黑
 
@@ -463,7 +463,7 @@ autopilot(budget=3)                                             # 3.3KB
 | 索引缓存 | TTL 内复用；改代码后传 `refresh: true` |
 | 动态验证 | 需 `CTX_AUDIT_VERIFY_DIR` 指向白名单 fixture 目录；Java 额外可给 `CTX_AUDIT_VERIFY_CLASSPATH` |
 | 载荷预算 | `CTX_AUDIT_MAX_TOOL_BYTES`（默认 64KB） |
-| 索引上限 | `CTX_AUDIT_INDEX_MAX_FILES`（默认 2000） |
+| 索引上限 | `CTX_AUDIT_INDEX_MAX_FILES`（默认 20000） |
 
 ### 10.1 你怎么被启动的（决定了你看到什么）
 
@@ -653,6 +653,6 @@ CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
 
 - 输入：`harness/benchmarks/cve-replay/manifest.json`（repo + vuln/fixed ref）；
 - 每案跑 `audit/chain/scan/ui` + `drift-signals`，输出记分卡；
-- 判定档位（从强到弱）：`localized(kind)`（汇只出现在漏洞版）> `near_change(kind)`（汇 ±20 行被改）> `file_change(kind)` > `present_both(kind)`；
-- 2026-12 基线 5 例：log4j2 `localized`、fastjson `near_change`、SCF `file_change`、Shiro/Struts2 `present_both`；
+- 判定档位（从强到弱）：`localized(kind)`（汇只出现在漏洞版）> `near_change(kind)`（汇 ±20 行被改）> `upstream_change(kind)`（调用链上游步骤文件改动）> `config_change(kind)`（配置类文件改动）> `file_change(kind)` > `present_both(kind)`；
+- 2026-12 基线 5 例：log4j2 `localized`、fastjson `near_change`、Shiro/SCF/Struts2 `config_change`（配置层修复，归因仍较弱）；
 - 注意：`present_both` 说明修复不在汇附近，**不能**据此说“引擎没找到漏洞”。

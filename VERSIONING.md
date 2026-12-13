@@ -14,7 +14,7 @@
 | 维度 | 重置前的实际变化 |
 |---|---|
 | 顶层 CLI 命令 | 一次移除 7 个（`agent` / `run` / `sessions` / `round` / `pipeline` / `cron` / `feedback`） |
-| MCP 默认工具面 | 10 个高阶工具 → 25 个 |
+| MCP 默认工具面 | 10 个高阶工具 → 25 个 → 28 个（2026-12） |
 | 控制台 | React → Vue 3 重写 |
 
 SemVer 对 `0.y.z` 的定义正是这件事：

@@ -4963,7 +4963,7 @@ mod tests {
         }
     }
 
-    /// 默认工具面名单无重复，且为 21 个高阶工具 + 3 个基础工具。
+    /// 默认工具面名单无重复，且为 24 个高阶工具 + 3 个基础工具。
     #[test]
     fn test_default_surface_shape() {
         let mut names: Vec<&str> = ctx_audit_tools::CODE_INTEL_TOOL_SURFACE.to_vec();
@@ -4979,8 +4979,8 @@ mod tests {
         );
         assert_eq!(
             ctx_audit_tools::CODE_INTEL_TOOL_SURFACE.len(),
-            25,
-            "高阶工具面应为 25（21 个能力 + 3 个 SOP + 1 个规则扫描）"
+            28,
+            "高阶工具面应为 28（24 个能力 + 3 个 SOP + 1 个规则扫描）"
         );
     }
 

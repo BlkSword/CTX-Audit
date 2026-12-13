@@ -84,9 +84,9 @@ use super::super::*;
 
     #[test]
     fn test_tool_surface_shape() {
-        // 默认面 = 21 个能力工具 + 3 个 SOP 工具（工作流/自动驾驶/PoC 打包）
-        assert_eq!(CODE_INTEL_TOOL_SURFACE.len(), 25);
-        assert_eq!(IntelKind::all().len(), 31);
+        // 默认面 = 24 个能力工具 + 3 个 SOP 工具（工作流/自动驾驶/PoC 打包）+ 1 个新证据面
+        assert_eq!(CODE_INTEL_TOOL_SURFACE.len(), 28);
+        assert_eq!(IntelKind::all().len(), 34);
         assert_eq!(CODE_INTEL_LEGACY_SURFACE.len(), 7);
         assert!(CODE_INTEL_TOOL_SURFACE.contains(&"get_project_routes"));
         assert!(CODE_INTEL_TOOL_SURFACE.contains(&"coverage_summary"));

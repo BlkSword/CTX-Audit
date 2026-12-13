@@ -88,6 +88,12 @@ fi
 # 9) 汇总
 python3 - "$OUT_ABS" "$REPO" "$BASE" "$HEAD" <<'PY'
 import json, os, sys
+# Windows 控制台常见 GBK/CP936：报告里的 ⚠️ 不在编码集内，print 会抛 UnicodeEncodeError 把汇总整个搞挂。
+# 这里只放宽 stdout 的错误处理（report.md 始终按 UTF-8 写，字符原样保留），不动其他编码设置。
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
 out, repo, base, head = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def load(name):
@@ -117,11 +123,38 @@ for c in chains:
     t = (c.get("evidence") or {}).get("tier", "?")
     tiers[t] = tiers.get(t, 0) + 1
 cov = au.get("coverage") or {}
+# ── 索引预算：files / files_cap / 截断标记 ─────────────────────────────
+# 上限与 Rust 侧 index.rs 的 DEFAULT_MAX_FILES=20000 对齐；env CTX_AUDIT_INDEX_MAX_FILES
+# 可覆盖（0/非法值回落默认）。audit -o json 的 bundle 顶层带 files_indexed、coverage 里带
+# index_truncated_at_limit；任一缺失就退回 chains（同一次索引：顶层 files_indexed，
+# stats.index_truncated_at_limit），避免 coverage 阶段失败时报告里没有预算事实。
+DEFAULT_FILES_CAP = 20000
+files_indexed = au.get("files_indexed")
+if files_indexed is None:
+    files_indexed = ch.get("files_indexed")
+index_truncated = cov.get("index_truncated_at_limit")
+if index_truncated is None:
+    index_truncated = (ch.get("stats") or {}).get("index_truncated_at_limit")
+try:
+    _cap = int(str(os.environ.get("CTX_AUDIT_INDEX_MAX_FILES", "")).strip())
+except (TypeError, ValueError):
+    _cap = 0
+files_cap = _cap if _cap > 0 else DEFAULT_FILES_CAP
+# 触顶判定：显式 truncated，或已索引数已达上限（load_files 在 == 上限处停止遍历，
+# 目录恰好排空时可能 truncated=false 但计数已触顶）
+files_at_cap = isinstance(files_indexed, int) and files_indexed >= files_cap
+index_warn = bool(index_truncated) or files_at_cap
 summary = {
     "schema": "pipeline-report/v1",
     "repo": repo, "base": base or None, "head": head or None,
     "stages": {
-        "coverage": {"exit": rc("coverage"), "files": au.get("files_indexed"), "routes": cov.get("method_routes")},
+        "coverage": {
+            "exit": rc("coverage"),
+            "files": files_indexed,
+            "files_cap": files_cap,
+            "index_truncated": index_truncated,
+            "routes": cov.get("method_routes"),
+        },
         "chains": {"exit": rc("chains"), "candidates": len(chains), "tiers": tiers, "funnel": ch.get("funnel")},
         "ui": {"exit": rc("ui"), "candidates": ui.get("candidates"), "tiers": ui.get("by_tier")},
         "authz": {"exit": rc("authz"), "candidates": az.get("candidates")},
@@ -140,7 +173,7 @@ lines = ["# 审计流水线报告", "", "- 仓库: " + repo]
 if base: lines.append("- 对比: " + base + " .. " + head)
 lines += ["", "| 阶段 | 结果 |", "|---|---|"]
 s = summary["stages"]
-lines.append("| coverage | files=%s routes=%s |" % (s["coverage"]["files"], s["coverage"]["routes"]))
+lines.append("| coverage | files=%s/%s routes=%s truncated=%s |" % (s["coverage"]["files"], s["coverage"]["files_cap"], s["coverage"]["routes"], s["coverage"]["index_truncated"]))
 lines.append("| chains | %s (structural=%s) |" % (s["chains"]["candidates"], s["chains"]["tiers"].get("structural", 0)))
 lines.append("| ui | %s |" % s["ui"]["candidates"])
 lines.append("| authz | %s |" % s["authz"]["candidates"])
@@ -148,6 +181,12 @@ lines.append("| scan | %s hits |" % s["scan"]["hits"])
 if base:
     lines.append("| gate | exit=%s blocks=%s |" % (s["gate"]["exit"], s["gate"]["blocks"]))
     lines.append("| drift | removed=%s introduced=%s persisting=%s |" % (s["drift"]["counts"].get("removed"), s["drift"]["counts"].get("introduced"), s["drift"]["counts"].get("persisting")))
+# 索引触顶必须显式告警：被截断的文件没进索引，"没找到"不等于"不存在"（report.json 里同名字段保留）
+if index_warn:
+    lines.append("")
+    lines.append("> ⚠️ 索引触顶：files_indexed=%s / files_cap=%s（index_truncated=%s）—— 超出上限的文件未被索引，"
+                 "候选链/路由覆盖/规则扫描等依赖全量索引的结论可能漏检；"
+                 "用 `CTX_AUDIT_INDEX_MAX_FILES=<更大值>` 放宽后重跑。" % (files_indexed, files_cap, index_truncated))
 open(os.path.join(out, "report.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 PY

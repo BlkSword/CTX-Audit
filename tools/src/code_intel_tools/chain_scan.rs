@@ -1794,6 +1794,307 @@ fn guard_dominates_line(depths: &[i32], lines: &[&str], guard_idx: usize, sink_i
     false
 }
 
+// ── 块级支配（函数内 CFG 近似） ──────────────────────────────
+// 旧近似 `guard_dominates_line` 只看"行深度 + 守卫后 3 行有无退出"：
+// `if (a) { guard(); }` 与 `if (a) { guard(); return; }` 被当成同一类，
+// 兄弟分支（if/else）也会被当成顺序执行。这里在**同一文件内**把花括号解析成
+// 块区间 [open, close] 与块类型，按块嵌套关系判定"到汇的每条路径是否都经过
+// 守卫"；不建跨函数/跨文件 IR。缩进语言（.py 等无花括号块头）保留旧的
+// indent 深度逻辑兜底。
+
+/// 花括号块数量上限（防病态输入；超限按解析失败回退旧逻辑）。
+const MAX_BLOCK_SPANS: usize = 20_000;
+
+/// 块类型：只区分"顺序执行"与"条件/循环（可能不执行）"。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockKind {
+    /// if（含 else if）分支体
+    If,
+    /// else 分支体
+    Else,
+    For,
+    While,
+    Do,
+    Switch,
+    Try,
+    Catch,
+    /// finally 体：无论 try 如何结束都会执行
+    Finally,
+    /// 其他块（函数体/闭包体/对象字面量/match 体等）
+    Other,
+}
+
+impl BlockKind {
+    /// 条件/循环块：到达外层时其内容不保证执行（分支可绕开、循环可 0 次）。
+    fn conditional(self) -> bool {
+        !matches!(self, BlockKind::Finally)
+    }
+}
+
+/// 花括号块区间（行下标闭区间）。同行开闭的块不严格包含任何行，视为行内透明。
+#[derive(Clone, Copy, Debug)]
+struct BlockSpan {
+    open: usize,
+    close: usize,
+    kind: BlockKind,
+    parent: Option<usize>,
+    depth: usize,
+}
+
+/// 文件内块树：块区间 + 每行所属最内层块（块头行/块尾行归外层）。
+struct BlockTree {
+    spans: Vec<BlockSpan>,
+    line_block: Vec<Option<usize>>,
+}
+
+impl BlockTree {
+    /// 解析块区间并建立"行 → 最内层块"映射；无主 `}`（字符串/块注释干扰）视为解析失败。
+    fn build(lines: &[&str]) -> Result<BlockTree, ()> {
+        let spans = parse_block_spans(lines)?;
+        let mut line_block: Vec<Option<usize>> = vec![None; lines.len()];
+        for (i, span) in spans.iter().enumerate() {
+            // 严格包含：块头行（语句在上一层执行）与块尾行不计入本块。
+            let end = span.close.min(lines.len());
+            for k in (span.open + 1)..end {
+                let deeper = match line_block[k] {
+                    None => true,
+                    Some(cur) => span.depth > spans[cur].depth,
+                };
+                if deeper {
+                    line_block[k] = Some(i);
+                }
+            }
+        }
+        Ok(BlockTree { spans, line_block })
+    }
+}
+
+/// 扫描花括号：跳过行内字符串/字符字面量与 `//` 行注释；返回块区间（未闭合块收尾到末行）。
+fn parse_block_spans(lines: &[&str]) -> Result<Vec<BlockSpan>, ()> {
+    let mut spans: Vec<BlockSpan> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            let prev = if i == 0 { '\0' } else { bytes[i - 1] as char };
+            // 行注释：其后的花括号不参与块解析（与旧 line_brace_depths 的近似一致）
+            if !in_single && !in_double && c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            match c {
+                '"' if !in_single && prev != '\\' => in_double = !in_double,
+                '\'' if !in_double && prev != '\\' => in_single = !in_single,
+                '{' if !in_single && !in_double => {
+                    if spans.len() >= MAX_BLOCK_SPANS {
+                        return Err(());
+                    }
+                    let kind = block_kind_before(line, i);
+                    spans.push(BlockSpan {
+                        open: idx,
+                        close: idx,
+                        kind,
+                        parent: stack.last().copied(),
+                        depth: stack.len(),
+                    });
+                    stack.push(spans.len() - 1);
+                }
+                '}' if !in_single && !in_double => match stack.pop() {
+                    Some(id) => spans[id].close = idx,
+                    None => return Err(()),
+                },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    // 文件片段里未闭合的块：收尾到末行，保守视为仍在作用域内。
+    let last = lines.len().saturating_sub(1);
+    for id in stack {
+        spans[id].close = last;
+    }
+    Ok(spans)
+}
+
+/// `{` 所属块的类型：只看该 `{` 之前的块头（`} else {` 只看最后一个 `}` 之后）。
+fn block_kind_before(line: &str, brace_byte: usize) -> BlockKind {
+    let prefix = &line[..brace_byte];
+    let head = match prefix.rfind('}') {
+        Some(p) => &prefix[p + 1..],
+        None => prefix,
+    };
+    let head = head.trim();
+    let word = |w: &str| head.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|t| t == w);
+    if word("else") {
+        return if word("if") { BlockKind::If } else { BlockKind::Else };
+    }
+    if word("catch") || word("rescue") {
+        return BlockKind::Catch;
+    }
+    if word("finally") || word("ensure") {
+        return BlockKind::Finally;
+    }
+    if word("try") {
+        return BlockKind::Try;
+    }
+    if word("for") || word("foreach") {
+        return BlockKind::For;
+    }
+    if word("while") {
+        return BlockKind::While;
+    }
+    if word("do") {
+        return BlockKind::Do;
+    }
+    if word("switch") || word("match") {
+        return BlockKind::Switch;
+    }
+    if word("if") {
+        return BlockKind::If;
+    }
+    BlockKind::Other
+}
+
+/// 缩进语言探测（典型 .py）：无花括号块头，或 def/class/elif/except/pass 等特征
+/// 明显且花括号块头极少（dict/集合字面量）。命中的文件走旧的 indent 深度逻辑。
+fn looks_indent_language(lines: &[&str]) -> bool {
+    let mut brace_headers = 0usize;
+    let mut py_headers = 0usize;
+    let mut semi_lines = 0usize;
+    for line in lines.iter().take(600) {
+        let t = line.trim();
+        if t.ends_with('{') {
+            brace_headers += 1;
+        }
+        if t.ends_with(';') {
+            semi_lines += 1;
+        }
+        if t.starts_with("def ")
+            || t.starts_with("class ")
+            || t.starts_with("elif ")
+            || t.starts_with("except")
+            || t.starts_with("raise ")
+            || t == "pass"
+        {
+            py_headers += 1;
+        }
+    }
+    brace_headers == 0 || (py_headers >= 1 && semi_lines == 0 && brace_headers <= 2)
+}
+
+/// 行首是否为无条件退出语句（词边界匹配，避免 `returned` / `breakdown` 误命中）。
+fn line_is_exit(t: &str) -> bool {
+    let t = t.trim_start();
+    if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') {
+        return false;
+    }
+    for kw in ["return", "throw", "raise", "continue", "break", "next", "goto", "panic!", "unreachable!"] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            if kw.ends_with('!') {
+                return true;
+            }
+            let boundary = match rest.chars().next() {
+                None => true,
+                Some(c) => c.is_whitespace() || matches!(c, ';' | '(' | ')' | '{' | '}'),
+            };
+            if boundary {
+                return true;
+            }
+        }
+    }
+    for kw in ["exit(", "sys.exit(", "process::exit(", "os.Exit("] {
+        if t.starts_with(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 块"直接层级"（不含嵌套子块）是否存在无条件退出，且退出不早于守卫行。
+fn block_has_direct_exit(tree: &BlockTree, lines: &[&str], block: usize, guard_idx: usize) -> bool {
+    let span = &tree.spans[block];
+    let end = span.close.min(lines.len());
+    for k in (span.open + 1)..end {
+        if tree.line_block.get(k).copied().flatten() != Some(block) {
+            continue; // 嵌在子块里的退出是有条件的，不算
+        }
+        if k < guard_idx {
+            continue; // 早于守卫的退出：死代码，不据此判定
+        }
+        let t = lines.get(k).copied().unwrap_or("");
+        if line_is_exit(t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// sink 块是否在 guard 块内（含同块）。
+fn block_contains_block(tree: &BlockTree, outer: usize, inner: usize) -> bool {
+    let mut cur = Some(inner);
+    while let Some(i) = cur {
+        if i == outer {
+            return true;
+        }
+        cur = tree.spans[i].parent;
+    }
+    false
+}
+
+/// 块树上判定守卫支配：
+/// 1. guard 在根层 ⇒ 汇所在块只能开在 guard 之后（否则该块会严格包含 guard），已先执行；
+/// 2. 汇在 guard 块内/后代 ⇒ 顺序执行支配；
+/// 3. guard 块在汇前关闭 ⇒ 条件/循环块需块内直接层级存在无条件退出才支配；
+///    finally 体无条件执行，直接支配。
+fn guard_dominates_in_tree(tree: &BlockTree, lines: &[&str], guard_idx: usize, sink_idx: usize) -> bool {
+    let g = tree.line_block.get(guard_idx).copied().flatten();
+    let gi = match g {
+        None => return true,
+        Some(i) => i,
+    };
+    if let Some(si) = tree.line_block.get(sink_idx).copied().flatten() {
+        if block_contains_block(tree, gi, si) {
+            return true;
+        }
+    }
+    let span = &tree.spans[gi];
+    if span.close < sink_idx {
+        if !span.kind.conditional() {
+            return true;
+        }
+        return block_has_direct_exit(tree, lines, gi, guard_idx);
+    }
+    false
+}
+
+/// 块级守卫支配：guard 是否位于"到 sink 的所有路径"上（同一文件、函数内近似）。
+///
+/// 与旧的行近似不同，这里解析花括号块栈（if/else/for/while/try/catch/finally/
+/// switch/do 的 `{` 与 `}`），按块嵌套与关闭位置判定：
+/// - 同块顺序或汇在守卫块的后代块内 ⇒ 支配；
+/// - 守卫位于条件/循环块内且该块在汇前关闭 ⇒ 仅当块内直接层级有无条件退出
+///   （return/throw/raise/continue/break/next/panic!/exit）才支配；
+/// - else 分支同理（兄弟分支不互相支配）；
+/// - 缩进语言（.py）或花括号解析失败 ⇒ 回退旧 `guard_dominates_line`。
+///
+/// 结果确定、无墙钟依赖。
+fn guard_dominates_block(lines: &[&str], guard_idx: usize, sink_idx: usize) -> bool {
+    if lines.is_empty() || guard_idx >= sink_idx || sink_idx >= lines.len() {
+        return false;
+    }
+    if looks_indent_language(lines) {
+        return guard_dominates_line(&line_indent_depths(lines), lines, guard_idx, sink_idx);
+    }
+    match BlockTree::build(lines) {
+        Ok(tree) if !tree.spans.is_empty() => guard_dominates_in_tree(&tree, lines, guard_idx, sink_idx),
+        // 无花括号块头（纯缩进片段）或解析失败：回退旧的行近似
+        _ => guard_dominates_line(&line_brace_depths(lines), lines, guard_idx, sink_idx),
+    }
+}
+
 fn injection_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -2307,18 +2608,10 @@ pub(crate) fn candidates(
                 .filter(|t| t.len() >= 3)
                 .map(|t| t.to_string())
                 .collect();
-            // 守卫支配（近似）：同深度顺序执行，或提前退出（if (!ok) return）才算"必经"。
+            // 守卫支配（块级 CFG）：按花括号块嵌套判定"到汇的路径是否必经守卫"；
+            // 缩进语言（.py）与解析失败在 guard_dominates_block 内回退旧的行近似。
             let src_text = files.get(fi).map(|(_, c)| c.as_str()).unwrap_or("");
             let src_lines: Vec<&str> = src_text.lines().collect();
-            let depths = if files
-                .get(fi)
-                .map(|(p, _)| p.ends_with(".py"))
-                .unwrap_or(false)
-            {
-                line_indent_depths(&src_lines)
-            } else {
-                line_brace_depths(&src_lines)
-            };
             let mut direct_guards = 0usize;
             for g in guards.iter_mut() {
                 if let Some(obj) = g.as_object_mut() {
@@ -2331,8 +2624,7 @@ pub(crate) fn candidates(
                     let before = gl < line && gl >= sink_def_line;
                     let mentions = sink_ids.iter().any(|id| text.contains(id.as_str()));
                     let dominates = before
-                        && guard_dominates_line(
-                            &depths,
+                        && guard_dominates_block(
                             &src_lines,
                             (gl.saturating_sub(1)) as usize,
                             (line.saturating_sub(1)) as usize,
@@ -2610,4 +2902,42 @@ pub(crate) fn candidates(
     chains.truncate(take);
     stats.insert("chains_found".to_string(), chains.len());
     (chains, stats)
+}
+
+#[cfg(test)]
+mod guard_block_tests {
+    use super::*;
+
+    fn dominates(src: &str, guard_idx: usize, sink_idx: usize) -> bool {
+        let lines: Vec<&str> = src.lines().collect();
+        guard_dominates_block(&lines, guard_idx, sink_idx)
+    }
+
+    #[test]
+    fn same_block_sequential_guard_dominates() {
+        // 同一顺序块（函数体）内：守卫一定先于汇执行。
+        let src = "fn f() {\n    guard();\n    sink();\n}\n";
+        assert!(dominates(src, 1, 2));
+    }
+
+    #[test]
+    fn if_block_without_exit_does_not_dominate() {
+        // 守卫在 if 块内、块在汇前关闭但没有无条件退出 ⇒ 条件为假时绕过守卫。
+        let src = "fn f() {\n    if (a) {\n        guard();\n    }\n    sink();\n}\n";
+        assert!(!dominates(src, 2, 4));
+    }
+
+    #[test]
+    fn if_block_with_early_return_dominates() {
+        // 守卫块在汇前关闭且块内直接层级存在无条件提前退出（return）⇒ 提前终止守卫。
+        let src = "fn f() {\n    if (!ok) {\n        guard();\n        return;\n    }\n    sink();\n}\n";
+        assert!(dominates(src, 2, 5));
+    }
+
+    #[test]
+    fn else_branch_does_not_dominate() {
+        // 守卫在 else 分支、汇在 if/else 之后：if 为真时不经过守卫。
+        let src = "fn f() {\n    if (a) {\n        log();\n    } else {\n        guard();\n    }\n    sink();\n}\n";
+        assert!(!dominates(src, 4, 6));
+    }
 }

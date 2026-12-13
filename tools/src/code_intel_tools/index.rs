@@ -299,10 +299,11 @@ pub(crate) fn should_skip(dir_name: &str) -> bool {
     SKIP_DIRS.contains(&dir_name) || dir_name.starts_with('.')
 }
 
-/// 内容索引的文件数上限：`CTX_AUDIT_INDEX_MAX_FILES` 可覆盖（0/非法值回落默认）。
+/// 内容索引实际生效的文件数上限：`CTX_AUDIT_INDEX_MAX_FILES` 覆盖 ⇒ 默认 `super::MAX_FILES`（20000）。
 ///
-/// 默认 2000 是"把文件内容全部读进内存"时代的产物；调大只影响内存，
-/// 符号工具（`get_symbol_definition`/`references`）已不受该上限约束。
+/// 内存成本：常驻约等于文件内容总和（典型源码 3–8 KB/文件，单文件另受 `MAX_FILE_BYTES` 约束）；
+/// 2 万文件约 100–300 MB。内存紧的机器用 env 调小（如 5000）即可，无需重新编译。
+/// 读取实际生效的索引上限。
 pub(crate) fn max_index_files() -> usize {
     std::env::var("CTX_AUDIT_INDEX_MAX_FILES")
         .ok()
@@ -313,9 +314,9 @@ pub(crate) fn max_index_files() -> usize {
 
 /// 显式点名单文件时的读取上限（8MB）。
 ///
-/// `MAX_FILE_BYTES` 约束的是**批量索引**（把 2000 个文件读进内存的成本）。调用方点名一个
+/// `MAX_FILE_BYTES` 约束的是**批量索引**（默认最多把 2 万个文件读进内存的成本）。调用方点名一个
 /// 文件时只读这一个，成本 O(1)。此前两者共用同一上限，于是被索引跳过的文件会被回答成
-/// "文件不存在"——内容其实就在盘上（实测：542KB 的生成产物、以及超出 2000 文件上限的
+/// "文件不存在"——内容其实就在盘上（实测：542KB 的生成产物、以及超出默认文件数上限的
 /// 命中文件，都被误报为不存在）。批量上限与显式请求上限必须解耦。
 pub(crate) const MAX_EXPLICIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 

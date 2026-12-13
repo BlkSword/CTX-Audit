@@ -62,7 +62,7 @@ mod baseline;
 #[allow(unused_imports)]
 pub(crate) use baseline::*;
 
-const MAX_FILES: usize = 2000;
+const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_HITS: usize = 40;
 /// 引用/定义结果上限（40 条在真实仓库上会按文件顺序截断，导致 recall 虚低且用户看不到截断）
@@ -272,10 +272,16 @@ pub enum IntelKind {
     AuditBrief,
     /// SOP 级链路追踪：链档 + 载荷档位 + SSA + 最小切片 + 下一步动作
     TraceVulnerabilityChain,
+    /// 模板/前端 sink 证据面（.vue/.html/.tsx 等；模板感知轻量解析）
+    TemplateSinks,
+    /// 越权/IDOR 证据面（路径参数 + 按 id 取对象 + 未见归属/作用域线索）
+    AuthzCandidates,
+    /// 版本差异信号归因：对比 base/head 两棵源码树的候选链信号集合
+    DriftSignals,
 }
 
 impl IntelKind {
-    pub fn all() -> [IntelKind; 31] {
+    pub fn all() -> [IntelKind; 34] {
         [
             IntelKind::ProjectIndex,
             IntelKind::SymbolDefinition,
@@ -308,6 +314,9 @@ impl IntelKind {
             IntelKind::VerifyPayload,
             IntelKind::AuditBrief,
             IntelKind::TraceVulnerabilityChain,
+            IntelKind::TemplateSinks,
+            IntelKind::AuthzCandidates,
+            IntelKind::DriftSignals,
         ]
     }
 
@@ -344,6 +353,9 @@ impl IntelKind {
             IntelKind::Autopilot => "autopilot",
             IntelKind::PocPackage => "poc_package",
             IntelKind::Scan => "scan_code",
+            IntelKind::TemplateSinks => "template_sinks",
+            IntelKind::AuthzCandidates => "authz_candidates",
+            IntelKind::DriftSignals => "drift_signals",
         }
     }
 
@@ -380,6 +392,9 @@ impl IntelKind {
             IntelKind::Autopilot => "自动驾驶：按预算自主循环（工作流→排序→动态验证→PoC→结论），决策轨迹可查",
             IntelKind::PocPackage => "PoC 工件打包：Mermaid 拓扑 + 请求骨架 + Guard Gap + 修复建议 + 复现步骤",
             IntelKind::Scan => "规则/污点/跨文件扫描：产出传统 SAST 候选集（文件/行/规则/严重度/置信度），供后续链档与载荷判定收敛",
+            IntelKind::TemplateSinks => "模板/前端 sink 证据面：.vue/.html/.tsx 等的属性、mustache 插值与 script 区 sink，按证据分层输出（轻量模板解析，非完整 AST）",
+            IntelKind::AuthzCandidates => "越权/IDOR 证据面：路径参数 + 按 id 取对象 + 未见归属/作用域线索的 handler（启发式，只给证据不判决）",
+            IntelKind::DriftSignals => "版本差异信号归因：对比 base/head 两棵源码树，输出 removed/introduced/persisting 三类候选链信号差异与汇邻近性",
         }
     }
 }
@@ -611,6 +626,25 @@ impl CodeIntelTool {
                 str_param("mode", "扫描档位：rules（最快）| taint（+单文件污点）| deep（+跨文件）", false),
                 str_param("min_severity", "最低严重度：critical|high|medium|low|info（默认 medium）", false),
                 int_param("limit", "返回条数上限（默认 50，0=200，上限 500）", 50),
+            ],
+            IntelKind::TemplateSinks => vec![int_param(
+                "limit",
+                "返回条数上限（默认 400，0=全部，不静默截断）",
+                400,
+            )],
+            IntelKind::AuthzCandidates => vec![int_param(
+                "limit",
+                "返回条数上限（默认 400，0=全部，不静默截断）",
+                400,
+            )],
+            IntelKind::DriftSignals => vec![
+                str_param("base", "基线源码目录或 git ref（相对 project 根）", true),
+                str_param("head", "变更后源码目录或 git ref（相对 project 根）", true),
+                int_param(
+                    "limit",
+                    "每类差异（removed/introduced/persisting）样本条数上限（默认 20，0=用实现默认）",
+                    20,
+                ),
             ],
             IntelKind::SymbolDefinition | IntelKind::SymbolReferences => {
                 vec![str_param("symbol", "符号名", true)]
@@ -3293,6 +3327,76 @@ all_chains.extend(sa_token_security_chains(policy_files));
                     ),
                 }
             }
+            IntelKind::TemplateSinks => {
+                let limit = input["limit"].as_u64().unwrap_or(400) as usize;
+                let data = ui_sinks::ui_candidates_report(root, limit)
+                    .map_err(|e| ToolError::ExecutionFailed(format!("template_sinks: {e}")))?;
+                IntelEnvelope {
+                    data,
+                    provenance: vec![prov(".", 0, &id)],
+                    uncertainty: Uncertainty::new(
+                        "medium",
+                        &["template_light_parse", "heuristic_guard_detection"],
+                        0,
+                    ),
+                }
+            }
+            IntelKind::AuthzCandidates => {
+                let limit = input["limit"].as_u64().unwrap_or(400) as usize;
+                let data = authz::authz_candidates_report(root, limit)
+                    .map_err(|e| ToolError::ExecutionFailed(format!("authz_candidates: {e}")))?;
+                IntelEnvelope {
+                    data,
+                    provenance: vec![prov(".", 0, &id)],
+                    uncertainty: Uncertainty::new(
+                        "medium",
+                        &["ownership_not_modeled", "heuristic_candidates"],
+                        0,
+                    ),
+                }
+            }
+            IntelKind::DriftSignals => {
+                let base_in = input["base"].as_str().unwrap_or("");
+                let head_in = input["head"].as_str().unwrap_or("");
+                if base_in.is_empty() || head_in.is_empty() {
+                    return Err(ToolError::InvalidArgument(
+                        "drift_signals 需要 base 与 head 参数".to_string(),
+                    ));
+                }
+                // 与 pr_drift_gate 同口径：相对路径按 project 根解析，绝对路径原样使用
+                let resolve = |raw: &str| -> std::path::PathBuf {
+                    let p = std::path::PathBuf::from(raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        root.join(p)
+                    }
+                };
+                let base = resolve(base_in);
+                let head = resolve(head_in);
+                if !base.exists() || !head.exists() {
+                    return Err(ToolError::InvalidArgument(format!(
+                        "drift_signals base/head 不存在: {} / {}",
+                        base.display(),
+                        head.display()
+                    )));
+                }
+                let limit = input["limit"].as_u64().unwrap_or(20) as usize;
+                let data = drift::drift_signals_report(&base, &head, limit)
+                    .map_err(|e| ToolError::ExecutionFailed(format!("drift_signals: {e}")))?;
+                let base_disp = base.display().to_string();
+                let head_disp = head.display().to_string();
+                IntelEnvelope {
+                    data,
+                    // 差异归因依赖两棵树的来源，两侧路径都记账
+                    provenance: vec![prov(&base_disp, 0, &id), prov(&head_disp, 0, &id)],
+                    uncertainty: Uncertainty::new(
+                        "medium",
+                        &["name_level_chain_keys", "heuristic_guards", "static_only"],
+                        0,
+                    ),
+                }
+            }
             IntelKind::PrDriftGate => {
                 let base_in = input["base"].as_str().unwrap_or("");
                 let head_in = input["head"].as_str().unwrap_or("");
@@ -3429,12 +3533,12 @@ fn slim_slice_envelope(mut env: IntelEnvelope) -> IntelEnvelope {
     env
 }
 
-/// 审计加速器协议工具面（9 个）：LLM 默认只看到这一组，其余走 `--legacy-tools`。
+/// 审计加速器协议工具面（28 个）：LLM 默认只看到这一组，其余走 `--legacy-tools`。
 ///
 /// 依据 R257 方案：一个意图一个工具，先声明覆盖边界（coverage_summary）→ 取清单
 /// （coverage_triage）→ 单条判定（explain_route）→ 机械证伪（assert_verdict）→ 证据
 /// （slice_backward / get_sanitizer_guards / get_framework_context）→ 落库（report_finding）。
-pub const PROTOCOL_TOOL_SURFACE: [&str; 25] = CODE_INTEL_TOOL_SURFACE;
+pub const PROTOCOL_TOOL_SURFACE: [&str; 28] = CODE_INTEL_TOOL_SURFACE;
 
 /// 单次工具响应的载荷预算（`CTX_AUDIT_MAX_TOOL_BYTES` 可覆盖；默认 64KB）。
 fn max_tool_bytes() -> usize {
@@ -4731,10 +4835,10 @@ pub fn chain_dossier_markdown(project: &Path, chain_id: &str) -> Result<String, 
     Ok(chain::dossier_markdown(&d))
 }
 
-/// LLM 默认工具面（9 个）：审计协议所需的最小集合。
+/// LLM 默认工具面（28 个）：审计协议所需的最小集合。
 ///
 /// 依据 R257：一个意图一个工具；未在名单内的高阶工具走 `--legacy-tools` / `CTX_AUDIT_LEGACY_TOOLS=1`。
-pub const CODE_INTEL_TOOL_SURFACE: [&str; 25] = [
+pub const CODE_INTEL_TOOL_SURFACE: [&str; 28] = [
     "coverage_summary",
     "coverage_triage",
     "get_project_routes",
@@ -4760,6 +4864,10 @@ pub const CODE_INTEL_TOOL_SURFACE: [&str; 25] = [
     "autopilot",
     "poc_package",
     "scan_code",
+    // 证据面补齐：模板/前端 sink、越权/IDOR 候选、版本差异信号（复用 ui_sinks/authz/drift 实现）
+    "template_sinks",
+    "authz_candidates",
+    "drift_signals",
 ];
 
 /// 会改变外部状态的工具（写操作）。MCP 侧据此做只读/读写分级：

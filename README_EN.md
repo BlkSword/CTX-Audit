@@ -286,7 +286,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o md
 
 ## MCP surface
 
-25 high-level tools + 3 base tools (`read_file`, `list_files`, `finish_analysis`; 28 total); legacy fine-grained tools are opt-in via `--legacy-tools`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`.
+28 high-level tools + 3 base tools (`read_file`, `list_files`, `finish_analysis`; 31 total); legacy fine-grained tools are opt-in via `--legacy-tools`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`.
 
 `ctx-audit mcp --read-only` withholds the two write tools (`report_finding`, `finish_analysis`), so an unattended agent can gather evidence but cannot record findings or close an analysis.
 

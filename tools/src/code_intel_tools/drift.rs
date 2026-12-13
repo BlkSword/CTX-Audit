@@ -32,6 +32,21 @@
 //! 聚合邻近性计数 `{total, file_changed, sink_line_changed, context_changed}`，
 //! 用来区分"汇附近确实没改"与"改在附近的样本没进前 20 条"；键按字典序、口径与样本字段一致。
 //!
+//! 顶层 `upstream` 字段：对**全部** `persisting` 信号（同样不受样本条数截断）归因"上游是否
+//! 动过"，供回放区分"汇本身没改、但调用链上游/配置层改了"：
+//!
+//! - `step_file_changed`：步骤文件变更计数（`steps[*].file` 规范化后去掉汇所在文件，
+//!   取 base/head 两侧步骤文件并集去重；同一文件被多条信号共用时按信号各计一次）；
+//! - `signals_with_step_change`：至少有一个变更步骤文件的 `persisting` 信号数；
+//! - `config_files_changed` / `config_files_changed_count`：两侧"配置类文件"内容不同或
+//!   新增/删除的相对路径（字典序）与条数；判定为后缀 `.yml/.yaml/.properties/.xml/.conf`
+//!   且路径含 `config` / `security` / `web` / `middleware` 任一；
+//! - `by_kind`：按汇类型的步骤文件变更计数 `{kind: {step_changed}}`，Σ 等于
+//!   `step_file_changed`；`persisting` 出现过的 `kind` 全部列出（计数可为 0）；
+//! - 比较一律用规范化全文（CRLF→LF、逐行裁行尾空白），与邻近性字段同口径；一侧缺失
+//!   （新增/删除/读不到）保守算 changed；配置类文件遍历按目录项名字排序、广度优先，
+//!   候选数与目录数各有安全上限，超限置 `config_files_truncated = true`。
+//!
 //! 边界与确定性：
 //!
 //! - 只读：不写文件、不看墙钟、不用随机数；排序一律按键字典序（kind → file → symbol → expr），
@@ -43,8 +58,8 @@
 //! - 键只到"函数 + 表达式"粒度，不建模行号与参数流：同名同形的汇在不同分支被改动时
 //!   会合并成同一条 `persisting`，需要行级证据时再看 `ctx-audit chain` 的单链条目。
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -63,6 +78,15 @@ const MAX_SAMPLE_LIMIT: usize = 1000;
 /// 汇邻近性上下文窗口半径（行）：以汇行为中心比较前后各 20 行（越界裁剪）。
 const CONTEXT_RADIUS: usize = 20;
 
+/// 配置类文件候选的路径数上限：超出即置 `config_files_truncated = true`（按字典序收敛）。
+const MAX_CONFIG_FILES: usize = 1000;
+
+/// 配置类文件扫描遍历的目录数上限：防御符号链接环，超出同样标记截断。
+const MAX_SCAN_DIRS: usize = 20_000;
+
+/// 配置类文件的路径关键词：相对路径（小写）含任一即命中，需同时满足后缀判定。
+const CONFIG_PATH_KEYWORDS: [&str; 4] = ["config", "security", "web", "middleware"];
+
 /// 一条候选链的归并键。
 ///
 /// 字段声明顺序即字典序（kind → file → symbol → expr），由派生的 `Ord` 依序比较，
@@ -75,13 +99,16 @@ struct SignalKey {
     expr: String,
 }
 
-/// 归并键附带的样本信息（证据分层 + 入口路由 + 汇行号）。
+/// 归并键附带的样本信息（证据分层 + 入口路由 + 汇行号 + 调用链步骤文件）。
 #[derive(Clone, Debug)]
 struct ChainSignal {
     tier: String,
     entry_route: String,
     /// 汇行号（`sink.line`，缺失为 `None`）；只作邻近性证据，不参与归并键比较。
     line: Option<u64>,
+    /// 调用链步骤文件（`steps[*].file` 规范化后的相对路径，按链上顺序去重；无 steps 则为空）。
+    /// 只作上游归因，不参与归并键比较。
+    step_files: Vec<String>,
 }
 
 /// 一条待输出样本：同一信号键在 base / head 两侧各自的记录（一侧缺失即该类独有）。
@@ -107,7 +134,8 @@ impl<'a> SampleEntry<'a> {
 /// introduced / persisting），外加 `truncated` 与 `compare`（两侧候选链规模与生效上限）。
 /// 每条样本除信号键与证据分层外，还带汇邻近性字段（`base_line` / `head_line` /
 /// `file_changed` / `sink_line_changed` / `context_changed`，口径见模块文档）；
-/// 顶层 `proximity` 对全部 `persisting` 信号按 `kind` 聚合同一组计数（不受样本条数截断）。
+/// 顶层 `proximity` 对全部 `persisting` 信号按 `kind` 聚合同一组计数（不受样本条数截断）；
+/// 顶层 `upstream` 归因 persisting 信号的步骤文件与两侧配置类文件是否改动（同样不截断）。
 pub fn drift_signals_report(base: &Path, head: &Path, limit: usize) -> Result<Value, String> {
     // 每类样本条数上限：limit = 0 表示用默认值，过大时按 MAX_SAMPLE_LIMIT 收敛
     let sample_limit = if limit == 0 {
@@ -154,6 +182,14 @@ pub fn drift_signals_report(base: &Path, head: &Path, limit: usize) -> Result<Va
     let mut base_cache = FileCache::new(base);
     let mut head_cache = FileCache::new(head);
     let proximity = proximity_by_kind(&persisting, &mut base_cache, &mut head_cache);
+    // 上游/配置归因：persisting 信号的步骤文件与两侧配置类文件是否改动（供回放判定上游）
+    let upstream = upstream_summary(&persisting, base, head, &mut base_cache, &mut head_cache);
+    let upstream_by_kind: BTreeMap<String, Value> = upstream
+        .by_kind
+        .iter()
+        .map(|(kind, count)| (kind.clone(), json!({ "step_changed": count })))
+        .collect();
+    let config_files_changed_count = upstream.config_files_changed.len();
     let removed_samples = signal_samples(&removed, sample_limit, &mut base_cache, &mut head_cache);
     let introduced_samples =
         signal_samples(&introduced, sample_limit, &mut base_cache, &mut head_cache);
@@ -183,6 +219,15 @@ pub fn drift_signals_report(base: &Path, head: &Path, limit: usize) -> Result<Va
         },
         // 全部 persisting 信号（不受样本条数截断）按汇类型聚合的邻近性计数
         "proximity": proximity,
+        // 上游/配置归因：persisting 信号的步骤文件 + 两侧配置类文件是否改动（口径见模块文档）
+        "upstream": {
+            "step_file_changed": upstream.step_file_changed,
+            "signals_with_step_change": upstream.signals_with_step_change,
+            "config_files_changed_count": config_files_changed_count,
+            "config_files_changed": upstream.config_files_changed,
+            "config_files_truncated": upstream.config_files_truncated,
+            "by_kind": upstream_by_kind,
+        },
         "truncated": truncated,
         // 两侧规模与生效上限：用于判断 counts 是全集还是被截断的子集
         "compare": {
@@ -214,7 +259,9 @@ fn collect_side_signals(
     // 候选链已由 candidates 按证据分层/评分做过确定性排序，这里按原顺序取前 cap 条
     for chain in chains.iter().take(MAX_COMPARE_CHAINS) {
         let key = signal_key(chain, roots);
-        signals.entry(key).or_insert_with(|| chain_signal(chain));
+        signals
+            .entry(key)
+            .or_insert_with(|| chain_signal(chain, roots));
     }
     Ok((signals, chains.len()))
 }
@@ -247,8 +294,8 @@ fn signal_key(chain: &Value, roots: &[&Path]) -> SignalKey {
     }
 }
 
-/// 单条候选链 → 样本信息（证据分层 + 入口路由；`entry` 为 null 时路由为空串）。
-fn chain_signal(chain: &Value) -> ChainSignal {
+/// 单条候选链 → 样本信息（证据分层 + 入口路由 + 步骤文件；`entry` 为 null 时路由为空串）。
+fn chain_signal(chain: &Value, roots: &[&Path]) -> ChainSignal {
     let tier = chain
         .get("evidence")
         .and_then(|e| e.get("tier"))
@@ -272,6 +319,7 @@ fn chain_signal(chain: &Value) -> ChainSignal {
         tier,
         entry_route,
         line,
+        step_files: collect_step_files(chain, roots),
     }
 }
 
@@ -289,6 +337,28 @@ fn sink_symbol(chain: &Value) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+
+/// 调用链步骤文件：`steps[*].file` 规范化后的相对路径，按链上顺序去重（空路径跳过）。
+///
+/// 步骤数组来自候选链 JSON（每项 `file` / `line` / `symbol`），文件路径与 `sink.file`
+/// 同一套规范化口径，保证两侧同名文件落到同一键上。
+fn collect_step_files(chain: &Value, roots: &[&Path]) -> Vec<String> {
+    let Some(steps) = chain.get("steps").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for step in steps.iter() {
+        let rel = normalize_rel_path(
+            step.get("file").and_then(|v| v.as_str()).unwrap_or(""),
+            roots,
+        );
+        if rel.is_empty() || out.contains(&rel) {
+            continue;
+        }
+        out.push(rel);
+    }
+    out
 }
 
 /// 按汇类型统计条数（`BTreeMap` 保证输出键有序）。
@@ -418,6 +488,157 @@ fn proximity_by_kind(
             )
         })
         .collect()
+}
+
+/// `upstream` 聚合：persisting 信号的调用链上游（步骤文件）与配置类文件是否改动。
+struct UpstreamSummary {
+    /// 步骤文件变更计数（信号 × 去重文件；同一文件被多条信号共用时按信号各计一次）。
+    step_file_changed: usize,
+    /// 至少有一个变更步骤文件的 persisting 信号数（信号级计数，供回放直接判定）。
+    signals_with_step_change: usize,
+    /// 两侧配置类文件候选并集中内容不同/新增/删除的相对路径（字典序）。
+    config_files_changed: Vec<String>,
+    /// 配置类文件候选扫描是否因 `MAX_CONFIG_FILES` / `MAX_SCAN_DIRS` 截断。
+    config_files_truncated: bool,
+    /// 各汇类型的步骤文件变更数（键字典序；Σ = `step_file_changed`）。
+    by_kind: BTreeMap<String, usize>,
+}
+
+/// 计算 `upstream` 聚合：persisting 信号的步骤文件变更 + 两侧配置类文件变更。
+///
+/// 步骤文件取 base/head 两侧链上步骤文件的并集（去掉汇所在文件），按规范化全文比较；
+/// 配置类文件按目录遍历取两侧候选并集，比较口径相同。两侧读不到的路径一律保守算 changed。
+/// 文件读取复用调用方传入的缓存，因此本聚合不会重复读同一文件。
+fn upstream_summary(
+    entries: &[SampleEntry<'_>],
+    base: &Path,
+    head: &Path,
+    base_cache: &mut FileCache<'_>,
+    head_cache: &mut FileCache<'_>,
+) -> UpstreamSummary {
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut step_file_changed = 0usize;
+    let mut signals_with_step_change = 0usize;
+    for entry in entries.iter() {
+        let changed = changed_step_file_count(entry, base_cache, head_cache);
+        // 计数为 0 也要建键：by_kind 覆盖全部 persisting 汇类型（0 显式出现，便于回放判读）
+        *by_kind.entry(entry.key.kind.clone()).or_insert(0) += changed;
+        step_file_changed += changed;
+        if changed > 0 {
+            signals_with_step_change += 1;
+        }
+    }
+    // 配置类文件：两侧候选并集，规范化全文不同或一侧缺失（新增/删除/读不到）即算改动
+    let (base_config, base_truncated) = collect_config_files(base);
+    let (head_config, head_truncated) = collect_config_files(head);
+    let mut union: BTreeSet<String> = BTreeSet::new();
+    union.extend(base_config);
+    union.extend(head_config);
+    let mut config_files_changed: Vec<String> = Vec::new();
+    for rel in union.iter() {
+        let base_lines = base_cache.lines(rel);
+        let head_lines = head_cache.lines(rel);
+        if file_changed(base_lines, head_lines) {
+            config_files_changed.push(rel.clone());
+        }
+    }
+    UpstreamSummary {
+        step_file_changed,
+        signals_with_step_change,
+        config_files_changed,
+        config_files_truncated: base_truncated || head_truncated,
+        by_kind,
+    }
+}
+
+/// 一条 persisting 信号里"步骤文件在 base/head 内容不同"的数量。
+///
+/// 步骤文件取 base → head 两侧链上步骤的并集（去重、按链上顺序），去掉汇所在文件
+/// （`sink.file`）与空路径；一侧缺失文件（新增/删除/读不到）保守算 changed。
+fn changed_step_file_count(
+    entry: &SampleEntry<'_>,
+    base_cache: &mut FileCache<'_>,
+    head_cache: &mut FileCache<'_>,
+) -> usize {
+    let mut changed = 0usize;
+    let mut seen: Vec<&str> = Vec::new();
+    for sig in [entry.base, entry.head].into_iter().flatten() {
+        for file in sig.step_files.iter() {
+            let file = file.as_str();
+            if file.is_empty() || file == entry.key.file.as_str() || seen.contains(&file) {
+                continue;
+            }
+            seen.push(file);
+            let base_lines = base_cache.lines(file);
+            let head_lines = head_cache.lines(file);
+            if file_changed(base_lines, head_lines) {
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// 配置类文件判定：后缀 ∈ `.yml/.yaml/.properties/.xml/.conf`，且相对路径（小写）含
+/// `config` / `security` / `web` / `middleware` 任一。
+fn is_config_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "yml" | "yaml" | "properties" | "xml" | "conf")
+        && CONFIG_PATH_KEYWORDS.iter().any(|kw| lower.contains(*kw))
+}
+
+/// 遍历一侧文件树，挑出配置类文件候选的相对路径（字典序去重）。
+///
+/// 遍历口径与索引一致（`index::should_skip` 跳过依赖/构建/点号目录）：目录项按名字排序、
+/// 广度优先，保证同一棵树在任何机器上得到同样的候选集与截断点（确定性、不看墙钟）。
+/// 返回 (路径列表, 是否截断)：达到 `MAX_CONFIG_FILES` 或 `MAX_SCAN_DIRS` 即截断。
+fn collect_config_files(root: &Path) -> (Vec<String>, bool) {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    let mut dirs_seen = 0usize;
+    let mut queue: VecDeque<(PathBuf, String)> =
+        VecDeque::from([(root.to_path_buf(), String::new())]);
+    'walk: while let Some((dir, dir_rel)) = queue.pop_front() {
+        if dirs_seen >= MAX_SCAN_DIRS {
+            truncated = true;
+            break;
+        }
+        dirs_seen += 1;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let child_rel = if dir_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            if path.is_dir() {
+                if !super::index::should_skip(&name) {
+                    queue.push_back((path, child_rel));
+                }
+                continue;
+            }
+            if !is_config_file(&child_rel) {
+                continue;
+            }
+            if out.len() >= MAX_CONFIG_FILES {
+                truncated = true;
+                break 'walk;
+            }
+            out.insert(child_rel);
+        }
+    }
+    (out.into_iter().collect(), truncated)
 }
 
 /// 单侧文件内容缓存：键是规范化后的相对路径，值是可读时的规范化行文本（`None` = 读不到）。
@@ -681,7 +902,7 @@ mod tests {
         assert_eq!(key.file, "src/a.js");
         assert_eq!(key.symbol, "run");
         assert_eq!(key.expr, "exec( cmd )");
-        let sig = chain_signal(&chain);
+        let sig = chain_signal(&chain, &[]);
         assert_eq!(sig.tier, "structural");
         assert_eq!(sig.entry_route, "/run");
         assert_eq!(sig.line, Some(7));
@@ -698,8 +919,9 @@ mod tests {
         assert_eq!(bare_key.file, "b.py");
         assert_eq!(bare_key.symbol, "");
         assert_eq!(bare_key.expr, "");
-        assert_eq!(chain_signal(&bare).entry_route, "");
-        assert_eq!(chain_signal(&bare).line, None);
+        assert_eq!(chain_signal(&bare, &[]).entry_route, "");
+        assert_eq!(chain_signal(&bare, &[]).line, None);
+        assert!(chain_signal(&bare, &[]).step_files.is_empty());
     }
 
     #[test]
@@ -785,11 +1007,13 @@ mod tests {
             tier: "structural".to_string(),
             entry_route: "/run".to_string(),
             line: Some(7),
+            step_files: Vec::new(),
         };
         let head_sig = ChainSignal {
             tier: "structural".to_string(),
             entry_route: "/run".to_string(),
             line: Some(9),
+            step_files: Vec::new(),
         };
         let removed = SampleEntry {
             key: &key,
@@ -843,6 +1067,7 @@ mod tests {
             tier: "structural".to_string(),
             entry_route: "/run".to_string(),
             line: Some(3),
+            step_files: Vec::new(),
         };
         let e1 = SampleEntry {
             key: &exec_key,
@@ -881,5 +1106,229 @@ mod tests {
         assert!(read_norm_lines(Path::new("ctx-audit-root"), "C:/abs/x.js").is_none());
         assert!(read_norm_lines(Path::new("ctx-audit-root"), "/abs/x.js").is_none());
         assert!(read_norm_lines(Path::new("ctx-audit-root"), "no/such/file.js").is_none());
+    }
+
+    /// 测试用临时根目录（tag + 进程号隔离，先清空保证可重跑）。
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("ctx-drift-upstream-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// 写一个相对路径文件（自动创建父目录）。
+    fn write_file(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn chain_signal_collects_normalized_step_files() {
+        let roots = [Path::new("C:/repo/ctx")];
+        let chain = json!({
+            "sink": {"kind": "exec", "file": "C:/repo/ctx/src/a.js", "line": 9, "expr": "exec(x)"},
+            "steps": [
+                {"file": "C:\\repo\\ctx\\src\\route.js", "line": 1, "symbol": "handler"},
+                {"file": "C:/repo/ctx/src/a.js", "line": 5, "symbol": "run"},
+                {"file": "src/route.js", "line": 2, "symbol": "handler"},
+                {"line": 3, "symbol": "no_file"},
+            ],
+        });
+        let files = collect_step_files(&chain, &roots);
+        // 统一分隔符 + 剥根前缀 + 去重：route.js（两条同形写法）与 a.js
+        assert_eq!(
+            files,
+            vec!["src/route.js".to_string(), "src/a.js".to_string()]
+        );
+        let sig = chain_signal(&chain, &roots);
+        assert_eq!(sig.step_files, files);
+        // 无 steps：步骤文件为空（不影响既有信号键）
+        let bare = json!({"sink": {"kind": "eval", "file": "b.py"}});
+        assert!(collect_step_files(&bare, &roots).is_empty());
+    }
+
+    #[test]
+    fn config_file_predicate_needs_suffix_and_keyword() {
+        assert!(is_config_file("src/main/resources/config/application.yml"));
+        assert!(is_config_file("src/main/resources/config/application.yaml"));
+        assert!(is_config_file("web/WEB-INF/web.xml"));
+        assert!(is_config_file("a/security/auth.properties"));
+        assert!(is_config_file("middleware/route.conf"));
+        // 只有关键词、后缀不符
+        assert!(!is_config_file("src/config/app.json"));
+        // 只有后缀、路径不含关键词
+        assert!(!is_config_file("src/main/resources/application.yml"));
+        assert!(!is_config_file("src/app.properties"));
+        // 没有后缀
+        assert!(!is_config_file("src/config/app"));
+    }
+
+    #[test]
+    fn upstream_counts_changed_step_and_config_files() {
+        let base = tmp_root("changed");
+        let head = tmp_root("changed-head");
+        // 汇文件两侧相同；route.js 是上游步骤且被改；util.js 是上游步骤但未改
+        let sink_js = "function run(cmd) {\n  exec(cmd);\n}\n";
+        write_file(&base, "src/a.js", sink_js);
+        write_file(&head, "src/a.js", sink_js);
+        write_file(&base, "src/route.js", "function handler() { run(x); }\n");
+        write_file(&head, "src/route.js", "function handler() { run(y); }\n");
+        write_file(&base, "src/util.js", "function helper() {}\n");
+        write_file(&head, "src/util.js", "function helper() {}\n");
+        // 配置类：application.yml 改动、db.properties 只在 head 新增、web.xml 两侧相同
+        write_file(
+            &base,
+            "src/main/resources/config/application.yml",
+            "server:\n  port: 80\n",
+        );
+        write_file(
+            &head,
+            "src/main/resources/config/application.yml",
+            "server:\n  port: 81\n",
+        );
+        write_file(
+            &head,
+            "src/main/resources/config/db.properties",
+            "jdbc.url=x\n",
+        );
+        write_file(&base, "web/WEB-INF/web.xml", "<web-app/>\n");
+        write_file(&head, "web/WEB-INF/web.xml", "<web-app/>\n");
+        // 非配置类文件的改动不进入配置清单
+        write_file(&base, "src/main.js", "console.log(1);\n");
+        write_file(&head, "src/main.js", "console.log(2);\n");
+
+        let chain = json!({
+            "sink": {"kind": "exec", "file": "src/a.js", "line": 2, "expr": "exec(cmd)"},
+            "steps": [
+                {"file": "src/route.js", "line": 1, "symbol": "handler"},
+                {"file": "src/util.js", "line": 1, "symbol": "helper"},
+                {"file": "src/a.js", "line": 2, "symbol": "run"},
+            ],
+        });
+        let roots = [base.as_path(), head.as_path()];
+        let key = signal_key(&chain, &roots);
+        let base_sig = chain_signal(&chain, &roots);
+        let head_sig = base_sig.clone();
+        let entry = SampleEntry {
+            key: &key,
+            base: Some(&base_sig),
+            head: Some(&head_sig),
+        };
+        let mut base_cache = FileCache::new(base.as_path());
+        let mut head_cache = FileCache::new(head.as_path());
+        let up = upstream_summary(
+            &[entry],
+            base.as_path(),
+            head.as_path(),
+            &mut base_cache,
+            &mut head_cache,
+        );
+        // 步骤文件去掉汇文件后：route.js 变、util.js 未变 ⇒ 1
+        assert_eq!(up.step_file_changed, 1);
+        assert_eq!(up.signals_with_step_change, 1);
+        assert_eq!(up.by_kind.get("exec"), Some(&1));
+        // 配置类清单按字典序：yml 改 + properties 新增；web.xml 相同、main.js 非配置类
+        assert_eq!(
+            up.config_files_changed,
+            vec![
+                "src/main/resources/config/application.yml".to_string(),
+                "src/main/resources/config/db.properties".to_string(),
+            ]
+        );
+        assert!(!up.config_files_truncated);
+    }
+
+    #[test]
+    fn upstream_counts_missing_step_files_as_changed() {
+        // 根目录不存在：步骤文件读不到 ⇒ 保守算 changed；汇文件本身不参与比较
+        let key = SignalKey {
+            kind: "exec".to_string(),
+            file: "src/a.js".to_string(),
+            symbol: "run".to_string(),
+            expr: "exec(cmd)".to_string(),
+        };
+        let sig = ChainSignal {
+            tier: "structural".to_string(),
+            entry_route: "/run".to_string(),
+            line: Some(2),
+            step_files: vec!["src/route.js".to_string(), "src/a.js".to_string()],
+        };
+        let base = Path::new("ctx-audit-no-such-upstream-base");
+        let head = Path::new("ctx-audit-no-such-upstream-head");
+        let entry = SampleEntry {
+            key: &key,
+            base: Some(&sig),
+            head: Some(&sig),
+        };
+        let mut base_cache = FileCache::new(base);
+        let mut head_cache = FileCache::new(head);
+        let up = upstream_summary(&[entry], base, head, &mut base_cache, &mut head_cache);
+        assert_eq!(up.step_file_changed, 1);
+        assert_eq!(up.signals_with_step_change, 1);
+        assert_eq!(up.by_kind.get("exec"), Some(&1));
+        // 两侧都读不到配置类文件 ⇒ 候选并集为空
+        assert!(up.config_files_changed.is_empty());
+        assert!(!up.config_files_truncated);
+
+        // 步骤只含汇文件 ⇒ 计数 0，但该 kind 仍出现在 by_kind（回放可据此判读"上游没动"）
+        let sink_only = ChainSignal {
+            step_files: vec!["src/a.js".to_string()],
+            ..sig.clone()
+        };
+        let entry = SampleEntry {
+            key: &key,
+            base: Some(&sink_only),
+            head: Some(&sink_only),
+        };
+        let up = upstream_summary(&[entry], base, head, &mut base_cache, &mut head_cache);
+        assert_eq!(up.step_file_changed, 0);
+        assert_eq!(up.signals_with_step_change, 0);
+        assert_eq!(up.by_kind.get("exec"), Some(&0));
+    }
+
+    #[test]
+    fn report_exposes_upstream_section_without_touching_v1_keys() {
+        // 两棵极小树：上游段必须存在，配置类文件改动即使没有候选链也要报出来
+        let base = tmp_root("report");
+        let head = tmp_root("report-head");
+        write_file(&base, "src/main.js", "function a() {}\n");
+        write_file(&head, "src/main.js", "function a() {}\n");
+        write_file(&base, "config/security/app.yml", "auth: basic\n");
+        write_file(&head, "config/security/app.yml", "auth: none\n");
+        let report = drift_signals_report(&base, &head, 0).expect("报告应生成");
+        assert_eq!(report["schema"].as_str(), Some("drift-signals/v1"));
+        let changed: Vec<&str> = report["upstream"]["config_files_changed"]
+            .as_array()
+            .expect("配置类清单应为数组")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(changed, vec!["config/security/app.yml"]);
+        assert_eq!(
+            report["upstream"]["config_files_changed_count"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(report["upstream"]["step_file_changed"].as_u64(), Some(0));
+        assert_eq!(
+            report["upstream"]["signals_with_step_change"].as_u64(),
+            Some(0)
+        );
+        assert_eq!(
+            report["upstream"]["config_files_truncated"].as_bool(),
+            Some(false)
+        );
+        // 登记过的 kind 才会出现在 by_kind：无候选链 ⇒ 空对象
+        assert_eq!(
+            report["upstream"]["by_kind"].as_object().map(|m| m.len()),
+            Some(0)
+        );
+        // 既有字段不受影响（schema 兼容：只加字段）
+        assert_eq!(report["counts"]["persisting"].as_u64(), Some(0));
+        assert!(report["proximity"].is_object());
+        assert!(report["samples"]["persisting"].is_array());
     }
 }

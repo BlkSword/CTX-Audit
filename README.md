@@ -376,7 +376,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 
 ## MCP 工具面
 
-默认 **25 个高阶工具 + 3 个基础工具（read_file / list_files / finish_analysis，共 28 个）**；遗留细粒度工具面需 `--legacy-tools` 或 `CTX_AUDIT_LEGACY_TOOLS=1` 开启。所有响应使用统一 envelope：`data` + `provenance` + `uncertainty`。
+默认 **28 个高阶工具 + 3 个基础工具（read_file / list_files / finish_analysis，共 31 个）**；遗留细粒度工具面需 `--legacy-tools` 或 `CTX_AUDIT_LEGACY_TOOLS=1` 开启。所有响应使用统一 envelope：`data` + `provenance` + `uncertainty`。
 
 ### 只读模式
 
