@@ -18,6 +18,7 @@ pub mod payload;
 pub mod probe;
 pub mod report;
 pub mod authz;
+pub mod drift;
 pub mod ui;
 pub mod verify;
 pub mod rules;

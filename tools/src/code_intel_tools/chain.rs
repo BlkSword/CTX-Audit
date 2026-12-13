@@ -876,6 +876,24 @@ fn annotation_expression_name(line: &str) -> Option<&'static str> {
     None
 }
 
+/// 注解入口分级：(kind, priority)。
+///
+/// 用于给候选链入口降噪：`@Scheduled` / `@CacheEvict` 这类注解的执行面
+/// 偏框架内部调度或缓存维护，不直接等于"请求可控执行"，优先级记为 low；
+/// 鉴权注解（`@PreAuthorize` / `@PostAuthorize`）表达访问控制语境，属高优先级面；
+/// `@Value` SpEL 与 `@Cacheable` 介于两者之间。
+fn annotation_grade(ann: &str) -> (&'static str, &'static str) {
+    match ann {
+        "@PreAuthorize(" => ("preauthorize", "high"),
+        "@PostAuthorize(" => ("postauthorize", "high"),
+        "@Value" => ("value", "medium"),
+        "@Cacheable(" => ("cacheable", "medium"),
+        "@CacheEvict(" => ("cacheevict", "low"),
+        "@Scheduled(" => ("scheduled", "low"),
+        _ => ("value", "medium"),
+    }
+}
+
 pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for (path, content) in files.iter().take(max_index_files()) {
@@ -921,12 +939,15 @@ pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value
                     continue;
                 }
                 if let Some(ann) = annotation_expression_name(raw) {
+                    let (annotation_kind, annotation_priority) = annotation_grade(ann);
                     out.push(json!({
                         "file": path,
                         "line": (idx + 1) as u32,
                         "method": "ANN",
                         "route": ann,
                         "entry_kind": "annotation_expression",
+                        "annotation_kind": annotation_kind,
+                        "annotation_priority": annotation_priority,
                     }));
                 }
             }

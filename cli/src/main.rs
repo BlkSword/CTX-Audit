@@ -670,6 +670,25 @@ enum Commands {
         output: String,
     },
 
+    /// 两棵源码树的候选链信号差异（漏洞版独有 / 修复版新增 / 两边都有）
+    DriftSignals {
+        /// 基准树（漏洞版）
+        #[arg(value_name = "BASE")]
+        base: String,
+
+        /// 对比树（修复版）
+        #[arg(value_name = "HEAD")]
+        head: String,
+
+        /// 每条样本上限（0=默认 20）
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+
+        /// 输出格式 (json, md)
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+
     /// 越权/IDOR 证据面（路径参数 × 按 id 查询 × 缺归属校验）
     Authz {
         /// 项目路径
@@ -1151,6 +1170,9 @@ async fn async_main() -> Result<()> {
 
         Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,
         Commands::Authz { path, limit, output } => commands::authz::execute(path, limit, output).await,
+        Commands::DriftSignals { base, head, limit, output } => {
+            commands::drift::execute(base, head, limit, output).await
+        }
 
 
         Commands::Payload { cmd } => commands::payload::execute(cmd).await,

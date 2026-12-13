@@ -425,6 +425,9 @@ fn entry_index(pre: &Pre, entries: &[Value]) -> BTreeMap<(usize, u32), Value> {
             // 可调用单元名：HTTP 入口的 route 是路径，动态验证需要函数名
             "handler": lookup_name,
             "entry_kind": e.get("entry_kind").cloned().unwrap_or(Value::Null),
+            // 注解入口分级（由 collect_entries 写入）：透传到链档 entry，供 chain_score 降噪。
+            "annotation_kind": e.get("annotation_kind").cloned().unwrap_or(Value::Null),
+            "annotation_priority": e.get("annotation_priority").cloned().unwrap_or(Value::Null),
             "auth": auth_label,
         });
         out.insert((fi, dl), info);
@@ -1834,6 +1837,10 @@ fn chain_score(c: &Value) -> i32 {
     s += (12 - steps.min(12)).max(0);
     if c["breakpoints"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
         s += 5;
+    }
+    // 注解入口降噪：低优先级注解入口（@Scheduled / @CacheEvict）执行面弱，降权但不剔除。
+    if c["entry"]["annotation_priority"].as_str() == Some("low") {
+        s = s.saturating_sub(15);
     }
     s
 }
