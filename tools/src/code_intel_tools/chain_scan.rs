@@ -1119,6 +1119,73 @@ fn receiver_type_of(content: &str, def_start: u32, sink_line: u32, expr: &str) -
     String::new()
 }
 
+/// 行级花括号深度（粗略：忽略字符串/行注释内的括号），用于守卫支配的近似判定。
+fn line_brace_depths(lines: &[&str]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut depth = 0i32;
+    for line in lines {
+        out.push(depth);
+        let mut in_s = false;
+        let mut in_d = false;
+        let mut prev = '\0';
+        for c in line.chars() {
+            match c {
+                '"' if !in_s && prev != '\\' => in_d = !in_d,
+                '\'' if !in_d && prev != '\\' => in_s = !in_s,
+                '{' if !in_s && !in_d => depth += 1,
+                '}' if !in_s && !in_d => depth -= 1,
+                _ => {}
+            }
+            prev = c;
+        }
+        // 行尾 `//` 注释里的括号已计入；行首深度差通常仍可用（近似）
+    }
+    out
+}
+
+/// 朴素缩进深度（Python 等缩进语言）。
+fn line_indent_depths(lines: &[&str]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let n = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        out.push((n / 4) as i32);
+    }
+    out
+}
+
+/// 守卫是否"必然经过"：与汇同深度，或在守卫后 3 行内有无条件退出。
+fn guard_dominates_line(depths: &[i32], lines: &[&str], guard_idx: usize, sink_idx: usize) -> bool {
+    if guard_idx >= sink_idx {
+        return false;
+    }
+    let gd = depths.get(guard_idx).copied().unwrap_or(0);
+    let sd = depths.get(sink_idx).copied().unwrap_or(0);
+    if gd == sd {
+        return true;
+    }
+    if gd < sd {
+        return false;
+    }
+    // 更深的守卫：只有提前退出（if (...) return/throw/continue/break/next）才保证后续不执行
+    for k in guard_idx..(guard_idx + 4).min(lines.len()) {
+        let t = lines[k].trim();
+        if t.contains("return")
+            || t.contains("throw ")
+            || t.starts_with("continue")
+            || t.starts_with("break")
+            || t.starts_with("next")
+            || t.contains("raise ")
+            || t.contains("panic(")
+        {
+            return true;
+        }
+        if t.ends_with('}') || t.ends_with(");") {
+            break;
+        }
+    }
+    false
+}
+
 fn injection_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -1289,6 +1356,56 @@ pub(crate) fn candidates(
             }
         }
     }
+    // 动态派发：把注册进框架回调的函数也当作入口（注册/监听类 API）。
+    {
+        const REG: [&str; 8] = [
+            "register(", "addListener(", "addHandler(", "subscribe(", "setHandler(", "on(",
+            "addCallback(", "handler(",
+        ];
+        let mut added = 0usize;
+        for (path, content) in files.iter() {
+            if added >= 500 {
+                break;
+            }
+            for line_text in content.lines() {
+                let t = line_text.trim();
+                if !REG.iter().any(|r| t.contains(r)) {
+                    continue;
+                }
+                let mut hit: Option<(usize, u32, String)> = None;
+                for r in REG {
+                    let Some(pos) = t.find(r) else { continue };
+                    let after = t[pos + r.len()..].trim_start();
+                    let name: String = after
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                        .collect();
+                    let last = name.rsplit('.').next().unwrap_or("").to_string();
+                    if last.len() < 4 {
+                        continue;
+                    }
+                    if let Some((f, l)) = pre.name_defs.get(&last).and_then(|v| v.first()).copied() {
+                        hit = Some((f, l, last));
+                        break;
+                    }
+                }
+                if let Some((f, l, name)) = hit {
+                    all_entries.push(json!({
+                        "file": files[f].0.clone(),
+                        "line": l,
+                        "method": "CB",
+                        "route": format!("callback:{name}"),
+                        "entry_kind": "callback_registration",
+                    }));
+                    added += 1;
+                    if added >= 500 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let entry_idx = entry_index(&pre, &all_entries);
 
     let extra_sinks: Vec<(String, String)> = vocab
@@ -1576,17 +1693,48 @@ pub(crate) fn candidates(
                 .filter(|t| t.len() >= 3)
                 .map(|t| t.to_string())
                 .collect();
+            // 守卫支配（近似）：同深度顺序执行，或提前退出（if (!ok) return）才算"必经"。
+            let src_text = files.get(fi).map(|(_, c)| c.as_str()).unwrap_or("");
+            let src_lines: Vec<&str> = src_text.lines().collect();
+            let depths = if files
+                .get(fi)
+                .map(|(p, _)| p.ends_with(".py"))
+                .unwrap_or(false)
+            {
+                line_indent_depths(&src_lines)
+            } else {
+                line_brace_depths(&src_lines)
+            };
             let mut direct_guards = 0usize;
             for g in guards.iter_mut() {
                 if let Some(obj) = g.as_object_mut() {
                     let gl = obj.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let text = obj
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let before = gl < line && gl >= sink_def_line;
                     let mentions = sink_ids.iter().any(|id| text.contains(id.as_str()));
+                    let dominates = before
+                        && guard_dominates_line(
+                            &depths,
+                            &src_lines,
+                            (gl.saturating_sub(1)) as usize,
+                            (line.saturating_sub(1)) as usize,
+                        );
                     obj.insert("relative".to_string(), json!(if before { "before" } else { "after" }));
                     obj.insert("mentions_sink".to_string(), json!(mentions));
-                    if before && mentions {
+                    obj.insert("dominating".to_string(), json!(dominates));
+                    if before && mentions && dominates {
                         direct_guards += 1;
+                    } else if before && mentions {
+                        breakpoints.push(json!({
+                            "kind": "guard_may_bypass",
+                            "at": format!("{}:{}", file, gl),
+                            "candidates": [],
+                            "confidence": "low",
+                        }));
                     }
                 }
             }
