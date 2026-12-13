@@ -3,8 +3,9 @@ name: ctx-audit-auditor
 description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做安全审计、CVE 回放、漏洞判定或输出结构化 JSON 时使用。给出引擎能力边界、26 个 MCP 工具的成本与用法、取证主流程、判定与输出契约。
 ---
 
-# CTX-Audit 审计 skill（v2）
+# CTX-Audit 审计 skill（v3，2026-12-13）
 
+> v3 变化：新增 `ui` / `authz` / `drift-signals` 三个静态面命令与 `harness/bin/pipeline.sh` 一键流水线；候选链证据字段（tier/killed_at/guard_may_bypass）与汇本体（17 类）同步；CVE 回放基准 5 例。
 > 本文件是 agent 的**执行手册**，不是引擎说明书。它回答三件事：
 > **先做哪一步、每步花多少预算、什么证据才算数。**
 > 数据来自 2026-11 对 658 文件 Spring（mall）与 285 文件 Go（gokapi）的实测。
@@ -53,7 +54,7 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 | T2 | Python（FastAPI/Flask/Django） | 端点与守卫可用；候选链较弱 |
 | T3 | Go / PHP / .NET / Laravel | **只枚举端点与汇**，包装器/中间件常解析不了；候选基本不可用 |
 | — | C/C++/Rust | 只有规则与局部证据，无端点轴 |
-| **盲区** | `.tmpl` / `.html` / `.vue` / `.jsx` 模板文件 | **完全不解析**。模板里的泄露/注入必须人工读 |
+| **模板面** | `.vue` / `.html` / `.tsx` / `.jsx` / `.svelte` / `.hbs` 等 | 有 `ui` 轻量证据面（属性/插值/sanitizer/非逃逸判定，2026-12 起）；**仍非模板 AST**：组件作用域、运行时表达式、CSP 不解析，复杂模板仍需人工读 |
 
 ---
 
@@ -176,6 +177,17 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 
 ---
 
+### 2.4 CLI 新命令（不在 MCP 面，2026-12 起）
+
+| 命令 | 用途 | 输出要点 |
+|---|---|---|
+| `ctx-audit ui <proj> --limit 0 -o json` | 模板/前端 sink 证据面 | 每条 `kind`(xss/url_binding)、`sink`、`context`(script/template_attr/...)、`evidence.tier`、`guard.scope`；只对非逃逸插值报 XSS |
+| `ctx-audit authz <proj> --limit 0 -o json` | 越权/IDOR 证据 | 路径参数 × 按 id 查询 × 缺归属线索；`tier=heuristic`，只作人工排查线索 |
+| `ctx-audit drift-signals <BASE> <HEAD> -o json` | 两棵源码树候选链差异 | `removed/introduced/persisting`、按 kind 的 `proximity`（file/sink_line/context 变化） |
+| `harness/bin/pipeline.sh` | 一键流水线（见 §16） | `report.json/report.md` + 各阶段原始输出 |
+
+这些是 CLI 子命令，**不是 MCP 工具**；审计时与 MCP 面配合使用（MCP 26 个只读工具不变）。
+
 ## 3. 主流程：选档，不要一条路走到黑
 
 ### 档 A — 排面（目标 ≤5 分钟，任何项目都先做这个）
@@ -188,6 +200,8 @@ coverage_summary                       # 1–2KB，判断三种失明
 
 产出：一句话结论 + 失明声明 + 3–5 个待看点。**没有待看点就停，不要硬凑。**
 
+静态面顺带跑：`ui`（模板 sink）与 `authz`（越权证据）各一条命令；两者都是**证据面**，不是结论。
+
 ### 档 B0 — 没有点时，点从哪来
 
 引擎的候选轴弱，所以"第一个点"通常要靠这五条路（按性价比排序）：
@@ -199,6 +213,7 @@ coverage_summary                       # 1–2KB，判断三种失明
 | **危险面清单** | 人工列：上传/解析、导出/下载、URL 抓取、命令执行、模板渲染、反序列化入口 | 无端点轴的项目（Go/PHP/自研分发） |
 | **`scan_code` 分组** | `scan_code(mode: rules, min_severity: high, limit: 50)` → 按 `(vuln_type, file)` 分组，每组抽 1–2 个代表 | 不知道从哪看起时 |
 | **候选链按汇过滤** | `candidate_chains(sink: 'deserialize')` 等，按汇类型集中看 | 已建模的项目 |
+| **版本归因** | `drift-signals <base> <head>`：看修复版是否移除了期望的汇（`removed` = 最强信号） | 有 git tags/两棵树的项目，CVE/修复回放首选 |
 
 **不要**把 `scan_code` 的 findings 当发现清单——成熟项目实测近 100% FP，它的价值是"指出该读哪个文件/函数"。
 
@@ -299,7 +314,7 @@ autopilot(budget=3)                                             # 3.3KB
 **守卫类型 `guard.kind`**：`allowlist` `sanitize` `signature` `bounds` `path_check` `ssrf_check` `template_escape` `auth`
 → `guard.verdict` 为 `partial` 时要读 `evidence` 那一行原文，判断它到底挡了什么。
 
-**汇类型 `sink.kind`**：`exec` `eval` `sql` `template` `deserialize` `jndi` `ssrf` `file_write` `module_access` `reflect` `xml_parse` `redirect` `header_injection`
+**汇类型 `sink.kind`（17 类）**：`exec` `eval` `sql` `template` `deserialize` `jndi` `ssrf` `file_write` `module_access` `reflect` `xml_parse` `redirect` `header_injection` `spel` `script_engine` `ognl` `groovy`
 
 **载荷原型 `archetype`**：`sql` `path` `jndi` `template` `deser` `command` `ssrf` `xss` `xxe` `redirect` `header`
 
@@ -333,6 +348,18 @@ autopilot(budget=3)                                             # 3.3KB
 **超了怎么办**：不要硬扛。把已得结论写成 JSON 落盘（`write`），再开新一轮。这正是 `engine_blindness` 和 `fp_families` 要写进契约的原因——它是给下一轮复用的。
 
 ---
+
+### 4.7 候选链证据字段（`chain --list` 的 JSON，2026-12 起）
+
+| 字段 | 取值 | 读法 |
+|---|---|---|
+| `evidence.tier` | `confirmed` / `structural` / `heuristic` | 只有 `structural` 以上值得深审；`heuristic` 当线索 |
+| `evidence.killed_at` | `locus` `symbol` `reach` `guard` `control` `argument` `grammar` | 候选死在哪一问；`null` 表示六问都过 |
+| `evidence.symbol_resolution` | `library_api` / `local_wrapper` / `unknown` | `unknown` 多为无入口兜底档 |
+| `evidence.receiver_type` / `receiver_type_source` | 类型名 / `local_decl` `field` `param` `alias` `none` | 类型可解析到项目内定义 ⇒ `local_wrapper` |
+| `evidence.sink_grammar` / `grammar_safe` | `parameterized` / `concatenated` / `dynamic_template` / … | 参数化/纯字面量 ⇒ `grammar` 门淘汰 |
+| `breakpoints[].kind` | `guard_may_bypass` 等 | 守卫存在但不保证覆盖所有路径 |
+| `entry.annotation_kind/priority` | `value`/`preauthorize`/… ; `high/medium/low` | `low`（scheduled/cacheevict）的注解入口评分下调 |
 
 ## 5. 判定标准
 
@@ -471,12 +498,17 @@ Task:
 
 这些是**已知**的，不是你判断失误：
 
-1. **`.tmpl` / `.html` / `.vue` 模板文件不解析** —— 模板里的泄露/注入必须人工读。
+1. **模板面只有轻量证据** —— `.vue/.html/.tsx` 等由 `ui` 扫描（属性/插值/sanitizer），但无模板 AST/组件作用域；复杂模板仍须人工读，`ui` 无命中不等于安全。
 2. **Go 路由包装器不建模** —— `mux.HandleFunc` + 中间件链解析不了，鉴权结论不可信。
 3. **"路径/参数是否用户可控"判断弱** —— `controllability` 常为 `unknown`。
 4. **名级图无类型解析** —— `can_reach` 的 `reachable: true` 只代表拓扑可能。
 5. **候选轴对成熟项目近 100% FP** —— 候选当"排除清单"用。
 6. **第三方静态资产不过滤** —— min 化 JS 会进候选。
+
+7. **越权只到启发式** —— `authz` 只看“路径参数 + 按 id 查询 + 缺归属线索”，无角色矩阵/资源归属模型，0 命中不等于无越权。
+8. **`present_both` 类版本归因** —— 汇与文件都未变时（修复在上游/配置层），`drift-signals` 只能报 `present_both`，需要人工看上游 diff。
+9. **守卫支配是结构近似** —— 只看深度与提前退出，不是真 CFG/支配树；`guard_may_bypass` 表示“不保证覆盖”。
+10. **大仓默认索引上限 2000** —— 超过即 `index_truncated_at_limit=true`；用 `CTX_AUDIT_INDEX_MAX_FILES=200000` 放宽后重跑。
 
 遇到这些，**如实写进报告**，不要替引擎圆场，也不要因此否定整个结论。
 
@@ -494,7 +526,7 @@ Task:
 |---|---|
 | 引擎二进制绝对路径 | `C:\project\CTX-Audit\target\release\ctx-audit.exe`（Linux 用对应 release 路径） |
 | 项目根绝对路径 | 已克隆的目标仓库目录（**不要用 MCP 批量脚本**，本机实测会卡） |
-| 允许的命令白名单 | `explain-route` / `chain --list` / `scan --taint` / `audit` / `slice_backward`(MCP) |
+| 允许的命令白名单 | `explain-route` / `chain --list --min-tier` / `scan --taint` / `audit` / `ui` / `authz` / `drift-signals` / `pipeline.sh` |
 | 输出文件与 JSON 契约 | 见 12.2，字段名固定 |
 | 最低调用量 | **≥3 次真实调用**，且每次的 `key_result` 必须能对应到一条结论 |
 
@@ -513,6 +545,8 @@ Task:
   "engine_blindness": ["endpoint_axis_dynamic_registration", "template_not_parsed"]
 }
 ```
+
+可选追加字段（有静态面/版本对比时）：`"ui_findings": {"candidates": N, "structural": N}`、`"authz_findings": {"candidates": N}`、`"drift": {"removed": [...], "persisting": N}`；字段来源必须是实际调用。
 
 ### 12.3 复核子代理的三件事
 
@@ -587,7 +621,38 @@ CTX_AUDIT_BIN=/path/ctx-audit harness/bin/audit-history.sh <repo> \
 ctx-audit audit <proj> -o json --limit 5      # 看 coverage.blindness 与 worklist
 ctx-audit scan <proj> --taint | tail -5       # 规则/污点是否产出（0 命中 ≠ 干净）
 ctx-audit chain <proj> --list --limit 10      # 候选链是否只剩 reflect/header 噪声
+ctx-audit ui <proj> --limit 0 -o json | head -c 600   # 模板面是否有结构件（有 UI 代码时）
+ctx-audit authz <proj> --limit 0 -o json | head -c 600 # 越权证据面（有 id 路由时）
+# 一键流水线冒烟（可选，产物落 /tmp/pl）
+harness/bin/pipeline.sh <proj> --out /tmp/pl --skip-scan
+
 ```
 
 新字段 `coverage_summary.blindness`（2026-12 起）：`endpoint_axis_no_routes` / `endpoint_axis_dynamic_registration` /
 `auth_chain_missing` / `index_truncated`。**任一非空 ⇒ 对应轴不能做「没找到=不存在」的推理。**
+
+
+---
+
+## 16. 一键流水线与 CVE 回放（2026-12 起）
+
+### 16.1 `harness/bin/pipeline.sh`
+
+```bash
+CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
+  [--base REF --head REF] [--out DIR] [--min-tier structural] \
+  [--with-history] [--skip-scan] [--skip-ui] [--skip-authz] [--no-fail-on-block]
+```
+
+- 阶段：coverage → chains（分层）→ ui → authz → scan → gate（`--git` refs）→ history → drift-signals → report；
+- 产物：`<out>/report.json` / `report.md` + 各阶段原始输出（`coverage.out`、`chains.out`、`gate.json`、`drift.json`…）；
+- 退出码：`0` 完成；`2` gate 阻断；`3` 前置条件失败（如 ref 不存在）；
+- 实测基线：同一 Spring 项目干净窗口 exit 0（1427 文件/28 路由/4 structural 链/ui 63/scan 91/gate 0 block/drift 3-2-24）；阻断窗口 exit 2（1 block `new_unauthenticated_route` + 7 条 sink 提示）。
+
+### 16.2 `harness/bin/cve-replay.sh`
+
+- 输入：`harness/benchmarks/cve-replay/manifest.json`（repo + vuln/fixed ref）；
+- 每案跑 `audit/chain/scan/ui` + `drift-signals`，输出记分卡；
+- 判定档位（从强到弱）：`localized(kind)`（汇只出现在漏洞版）> `near_change(kind)`（汇 ±20 行被改）> `file_change(kind)` > `present_both(kind)`；
+- 2026-12 基线 5 例：log4j2 `localized`、fastjson `near_change`、SCF `file_change`、Shiro/Struts2 `present_both`；
+- 注意：`present_both` 说明修复不在汇附近，**不能**据此说“引擎没找到漏洞”。
