@@ -2996,6 +2996,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                         "guard": stats.get("funnel_killed_guard").copied().unwrap_or(0),
                         "control": stats.get("funnel_killed_control").copied().unwrap_or(0),
                         "argument": stats.get("funnel_killed_argument").copied().unwrap_or(0),
+                        "grammar": stats.get("funnel_killed_grammar").copied().unwrap_or(0),
                     },
                     "passed": {
                         "locus": stats.get("funnel_passed_locus").copied().unwrap_or(0),
@@ -4152,6 +4153,7 @@ pub fn chain_candidates_report(
             "guard": stats.get("funnel_killed_guard").copied().unwrap_or(0),
             "control": stats.get("funnel_killed_control").copied().unwrap_or(0),
             "argument": stats.get("funnel_killed_argument").copied().unwrap_or(0),
+            "grammar": stats.get("funnel_killed_grammar").copied().unwrap_or(0),
         },
         "passed": {
             "locus": stats.get("funnel_passed_locus").copied().unwrap_or(0),
@@ -4161,10 +4163,64 @@ pub fn chain_candidates_report(
             "control": stats.get("funnel_passed_control").copied().unwrap_or(0),
         },
     });
+    // 入口优先视图：审计通常从"入口"出发（先看未覆盖入口，再沿链看汇），
+    // 这里把候选按入口聚合，未覆盖/放行的入口排在前面。
+    let auth_rank = |a: &str| match a {
+        "permitted_by_global_config" | "no_global_config_found" | "no_global_match_found" => 0,
+        "excluded_from_interceptor" | "unknown" | "coverage_unknown" | "ambiguous_across_chains" => 1,
+        _ => 2,
+    };
+    let mut grouped: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    let mut no_entry = 0usize;
+    for c in chains.iter() {
+        let route = c["entry"]["route"].as_str().unwrap_or("");
+        if route.is_empty() {
+            no_entry += 1;
+            continue;
+        }
+        let method = c["entry"]["method"].as_str().unwrap_or("ANY");
+        let auth = c["entry"]["auth"].as_str().unwrap_or("unknown");
+        // 部分入口的 route 字段本身已带方法（如 "GET /page"），避免出现 "GET GET /page"
+        let key = if route.starts_with(method) {
+            route.to_string()
+        } else {
+            format!("{method} {route}")
+        };
+        grouped
+            .entry(key.clone())
+            .or_insert_with(|| (auth.to_string(), key.clone(), Vec::new()))
+            .2
+            .push(c["chain_id"].as_str().unwrap_or("").to_string());
+    }
+    let mut entry_first: Vec<Value> = grouped
+        .into_values()
+        .map(|(auth, key, ids)| json!({
+            "entry": key,
+            "auth": auth,
+            "chains": ids.len(),
+            "chain_ids": ids,
+        }))
+        .collect();
+    entry_first.sort_by(|a, b| {
+        let ra = auth_rank(a["auth"].as_str().unwrap_or("unknown"));
+        let rb = auth_rank(b["auth"].as_str().unwrap_or("unknown"));
+        ra.cmp(&rb).then_with(|| {
+            b["chains"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["chains"].as_u64().unwrap_or(0))
+        })
+    });
     Ok(json!({
         "schema": "chain-candidates/v1",
         "files_indexed": loaded.files.len(),
         "funnel": funnel,
+        "entry_first": {
+            "entries": entry_first,
+            "no_entry_chains": no_entry,
+            "note": "按入口聚合的候选视图；auth 为 permitted/no_global/unknown 的入口排在最前（优先人工看）",
+        },
         "stats": stats,
         "chains": chains,
     }))

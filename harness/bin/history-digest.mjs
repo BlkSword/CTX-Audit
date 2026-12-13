@@ -18,13 +18,20 @@ for (const f of listDir(path.join(outDir, 'windows'))) {
   windows.push({ file: f, base: rep.base && rep.base.id, head: rep.head && rep.head.id, blocks: bs, block_count: bs.length, exit_code: rep.summary && rep.summary.exit_code });
 }
 
-const losses = [];
+// 同一 (kind, route) 在多份"修复提交 → HEAD"报告里重复出现，去重后表示"HEAD 现存的漂移"，
+// 而不是"该修复被回退"——后者需要更精细的归因，报告里如实区分。
+const driftMap = new Map();
 for (const f of listDir(path.join(outDir, 'losses'))) {
   const rep = readJson(path.join(outDir, 'losses', f));
   if (!rep) continue;
-  const bs = blocksOf(rep).map(v => ({ kind: v.kind, route: v.route || v.pattern || v.file || '', evidence: v.evidence }));
-  if (bs.length) losses.push({ file: f, blocks: bs });
+  for (const v of blocksOf(rep)) {
+    const route = v.route || v.pattern || v.file || '';
+    const key = v.kind + '|' + route;
+    if (!driftMap.has(key)) driftMap.set(key, { kind: v.kind, route, evidence: v.evidence, commits: [] });
+    driftMap.get(key).commits.push(f.replace(/\.json$/, ''));
+  }
 }
+const losses = [...driftMap.values()];
 
 const fixes = [];
 for (const f of listDir(path.join(outDir, 'fixes'))) {
@@ -52,7 +59,7 @@ const report = {
   summary: {
     total_blocks: windows.reduce((s, w) => s + w.block_count, 0),
     flagged_routes: firstSeen.size,
-    loss_commits: losses.length
+    persisting_drift: losses.length
   },
   timeline: windows,
   first_seen: [...firstSeen.values()],
@@ -64,16 +71,17 @@ fs.writeFileSync(path.join(outDir, 'history-report.json'), JSON.stringify(report
 const md = [];
 md.push('# 历史差分挖掘报告', '');
 md.push('- 仓库：`' + (repo || '.') + '`');
-md.push('- 版本窗口：' + windows.length + '；修复提交：' + fixes.length + '；保护丢失：' + losses.length, '');
+md.push('- 版本窗口：' + windows.length + '；修复提交：' + fixes.length + '；HEAD 现存漂移：' + losses.length, '');
 md.push('## 首次出现的阻断型漂移（按窗口排序）', '');
 md.push('| # | 窗口 | kind | 路由/证据 |', '|---|---|---|---|');
 [...firstSeen.values()].slice(0, 40).forEach((v, i) => {
   md.push('| ' + (i + 1) + ' | ' + v.window + ' | `' + v.kind + '` | ' + (v.route || '').replace(/\|/g, '\\|') + ' |');
 });
 if (losses.length) {
-  md.push('', '## 修复提交之后仍存在的阻断（疑似回退/漏改）', '');
+  md.push('', '## 自各修复提交以来 HEAD 仍存在的漂移（按 kind+路由去重）', '');
+  md.push('| kind | 路由/证据 | 出现于修复数 |', '|---|---|---|');
   for (const l of losses.slice(0, 20)) {
-    md.push('- `' + l.file + '`：' + l.blocks.map(b => b.kind + ' ' + b.route).join('；'));
+    md.push('| `' + l.kind + '` | ' + (l.route || '').replace(/\|/g, '\\|') + ' | ' + l.commits.length + ' |');
   }
 }
 md.push('', '> 读法：本条只给"哪次版本窗口新增了未保护入口/回退"，**不是漏洞结论**；每条都要回到该窗口的 diff 人工确认。');

@@ -980,7 +980,17 @@ fn constant_sink_argument(kind: &str, expr: &str) -> bool {
 }
 
 /// 汇调用是否解析到"项目内自定义包装函数"（而非已知库 API）。
-fn sink_resolution(pre: &Pre, def_names: &BTreeSet<String>, fi: usize, expr: &str) -> &'static str {
+fn sink_resolution(
+    pre: &Pre,
+    def_names: &BTreeSet<String>,
+    fi: usize,
+    expr: &str,
+    recv_type: &str,
+) -> &'static str {
+    // 接收者类型能解析到项目内定义 ⇒ 视为自有类型上的包装调用
+    if !recv_type.is_empty() && def_names.contains(recv_type) {
+        return "local_wrapper";
+    }
     let Some(open) = expr.find('(') else { return "unknown" };
     let head = expr[..open].trim_end();
     let name: String = head
@@ -1003,6 +1013,114 @@ fn sink_resolution(pre: &Pre, def_names: &BTreeSet<String>, fi: usize, expr: &st
         return "local_wrapper";
     }
     "library_api"
+}
+
+/// 汇内文法判定：返回 (标签, 是否"可证明安全")。
+/// sql: 占位符参数化且无拼接 ⇒ 安全；显式拼接 ⇒ 动态。
+fn sink_grammar(kind: &str, expr: &str) -> (&'static str, bool) {
+    let has_plus = expr.split('+').count() > 1;
+    let has_interp = expr.contains("${");
+    match kind {
+        "sql" => {
+            let placeholder = expr.contains("?") || expr.contains("$1") || expr.matches(':').count() >= 1;
+            if placeholder && !has_plus {
+                ("parameterized", true)
+            } else if has_plus || has_interp {
+                ("concatenated", false)
+            } else {
+                ("literal_or_unknown", false)
+            }
+        }
+        "template" | "eval" => {
+            if has_plus || has_interp {
+                ("dynamic_template", false)
+            } else {
+                ("literal_template", true)
+            }
+        }
+        "path" | "file_write" => {
+            if expr.contains("..") || has_plus {
+                ("suspicious_concat", false)
+            } else {
+                ("unknown", false)
+            }
+        }
+        "exec" => {
+            if has_plus || has_interp {
+                ("shell_concat", false)
+            } else {
+                ("literal_or_unknown", false)
+            }
+        }
+        _ => ("n/a", false),
+    }
+}
+
+/// 轻量接收者类型推断：在函数内找 `Type foo =` / `let foo: Type` / `new Type(` 形态。
+fn receiver_type_of(content: &str, def_start: u32, sink_line: u32, expr: &str) -> String {
+    let Some(open) = expr.find('(') else { return String::new() };
+    let head = expr[..open].trim_end();
+    let recv: String = head
+        .trim_end_matches('.')
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$' || *c == '.')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let recv = recv.split('.').next().unwrap_or("").to_string();
+    if recv.is_empty() || recv.len() < 2 {
+        return String::new();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let lo = def_start.saturating_sub(1) as usize;
+    let hi = (sink_line as usize).min(lines.len());
+    for line in lines.iter().take(hi).skip(lo) {
+        let t = line.trim();
+        if !t.contains(recv.as_str()) {
+            continue;
+        }
+        // JS/TS: const foo = new Type( / let foo: Type / var foo: Type
+        if let Some(pos) = t.find("new ") {
+            let after_new = &t[pos + 4..];
+            let ty: String = after_new
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            if !ty.is_empty() {
+                return ty;
+            }
+        }
+        if let Some(pos) = t.find(&format!("{}:", recv)) {
+            let after = &t[pos + recv.len() + 1..];
+            let ty: String = after
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '<' || *c == '>')
+                .collect();
+            if !ty.is_empty() {
+                return ty;
+            }
+        }
+        // Java: Type foo =  /  Type foo;
+        if let Some(pos) = t.find(&format!("{} ", recv)) {
+            let before = &t[..pos];
+            let ty: String = before
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '<' || *c == '>')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if !ty.is_empty() && ty.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                return ty;
+            }
+        }
+    }
+    String::new()
 }
 
 fn injection_kind(kind: &str) -> bool {
@@ -1437,9 +1555,16 @@ pub(crate) fn candidates(
             let cid = fnv_chain_id(file, line, &steps);
             // ── 证据漏斗：locus → symbol → reach → guard → control → argument ──
             // 每个候选记录"在哪一级被淘汰"，供 agent/CI 按 tier 消费；confirmed 需全过且可控性为参数级 SSA。
-            let resolution = sink_resolution(&pre, &def_names, fi, sink_expr);
+            let recv_type = receiver_type_of(
+                files.get(fi).map(|(_, c)| c.as_str()).unwrap_or(""),
+                sink_def_line,
+                line,
+                sink_expr,
+            );
+            let resolution = sink_resolution(&pre, &def_names, fi, sink_expr, &recv_type);
             let symbol_ok = resolution != "unknown";
             let arg_constant = constant_sink_argument(kind, sink_expr);
+            let (grammar_label, grammar_safe) = sink_grammar(kind, sink_expr);
             let locus_ok = !sink_def_name.is_empty()
                 && (entry_info.get("route").is_some() || entry_handler_line > 0);
             let inferred_edges = steps
@@ -1472,7 +1597,7 @@ pub(crate) fn candidates(
                 }
             }
             let guard_ok = blocking_guards == 0 && direct_guards == 0;
-            let control_ok = controllable && !arg_constant;
+            let control_ok = controllable && !arg_constant && !grammar_safe;
             let strong_control = ctrl_basis == "param_def_use";
             let mut evidence_passed: Vec<&'static str> = Vec::new();
             if locus_ok {
@@ -1504,6 +1629,8 @@ pub(crate) fn candidates(
                 *stats.entry("funnel_passed_control".to_string()).or_default() += 1;
             } else if locus_ok && symbol_ok && reach_ok && guard_ok && arg_constant {
                 *stats.entry("funnel_killed_argument".to_string()).or_default() += 1;
+            } else if locus_ok && symbol_ok && reach_ok && guard_ok && grammar_safe {
+                *stats.entry("funnel_killed_grammar".to_string()).or_default() += 1;
             } else if locus_ok && symbol_ok && reach_ok && guard_ok {
                 *stats.entry("funnel_killed_control".to_string()).or_default() += 1;
             }
@@ -1516,7 +1643,13 @@ pub(crate) fn candidates(
             } else if !guard_ok {
                 "guard"
             } else if !control_ok {
-                if arg_constant { "argument" } else { "control" }
+                if arg_constant {
+                    "argument"
+                } else if grammar_safe {
+                    "grammar"
+                } else {
+                    "control"
+                }
             } else {
                 ""
             };
@@ -1572,6 +1705,9 @@ pub(crate) fn candidates(
                     "direct_guards": direct_guards,
                     "symbol_resolution": resolution,
                     "argument_constant": arg_constant,
+                    "sink_grammar": grammar_label,
+                    "grammar_safe": grammar_safe,
+                    "receiver_type": recv_type,
                     "meaning": "locus=能定位函数/入口；symbol=汇可解析；reach=链条边有调用证据；guard=无阻断/相关守卫；control=外部可控；argument=非常量目标；tier=confirmed|structural|heuristic",
                 },
             }));

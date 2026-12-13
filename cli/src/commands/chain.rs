@@ -101,7 +101,7 @@ pub async fn execute(
             );
             if let Some(f) = data.get("funnel") {
                 println!(
-                    "- 证据分层: confirmed {} / structural {} / heuristic {} · 淘汰: locus {} symbol {} reach {} guard {} control {} argument {}",
+                    "- 证据分层: confirmed {} / structural {} / heuristic {} · 淘汰: locus {} symbol {} reach {} guard {} control {} argument {} grammar {}",
                     f["by_tier"]["confirmed"].as_u64().unwrap_or(0),
                     f["by_tier"]["structural"].as_u64().unwrap_or(0),
                     f["by_tier"]["heuristic"].as_u64().unwrap_or(0),
@@ -111,6 +111,7 @@ pub async fn execute(
                     f["killed_at"]["guard"].as_u64().unwrap_or(0),
                     f["killed_at"]["control"].as_u64().unwrap_or(0),
                     f["killed_at"]["argument"].as_u64().unwrap_or(0),
+                    f["killed_at"]["grammar"].as_u64().unwrap_or(0),
                 );
             }
         }
