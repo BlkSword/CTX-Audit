@@ -190,3 +190,20 @@ node harness/scripts/verify-ctx-audit-web.mjs --dsh <path to @deepseek-ai/dsh>
 - **私有**：本地 `harness-private/`、`~/.ctx-audit/private/`、`secrets.env`、方法论、台账。
 - 私有内容通过环境变量 / Pipeline 配置 / DSH_HOME overlay 注入，不进入公开仓库。
 - 详细接入方式见 [PRIVATE-USE.md](./PRIVATE-USE.md)。
+
+## 流水线脚本（pipeline.sh）
+
+把引擎能力串成一次可重复的审计流水线：
+
+```bash
+CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
+  [--base REF --head REF] [--out DIR] [--min-tier structural] \
+  [--with-history] [--skip-scan] [--skip-ui] [--skip-authz] [--no-fail-on-block]
+```
+
+- 不传 refs：coverage / chains（分层）/ ui / authz / scan；
+- 传 `--base/--head`：额外跑 `gate --git` 与 `drift-signals`；`--with-history` 再跑历史窗口；
+- 产物在 `--out`（默认 `.ctx-audit/pipeline`）：各阶段原始输出 + `report.json` / `report.md`；
+- 退出码：`0` 完成；`2` gate 阻断；`3` 前置条件失败（如 ref 不存在）。
+
+同目录其他脚本：`cve-replay.sh`（CVE 回放记分卡）、`audit-history.sh` + `history-digest.mjs`（历史窗口）、`audit-metric.sh`（修复回放基线）。
