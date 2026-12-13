@@ -43,6 +43,7 @@ mod chain_vocab;
 pub(crate) mod file_cache;
 pub mod gate;
 pub mod ui_sinks;
+pub mod authz;
 pub mod harness;
 pub mod probe;
 pub mod ssa;

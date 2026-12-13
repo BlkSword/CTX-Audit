@@ -52,6 +52,7 @@ pub use code_intel_tools::audit_brief_report;
 pub use code_intel_tools::trace_vulnerability_chain_report;
 pub use code_intel_tools::ssa::{summary_report, summaries_for};
 pub use code_intel_tools::gate::suggest_waivers;
+pub use code_intel_tools::authz::authz_candidates_report;
 pub use code_intel_tools::ui_sinks::ui_candidates_report;
 pub use code_intel_tools::workflow::{audit_workflow_report, WorkflowOptions};
 pub use code_intel_tools::poc::poc_package_report;

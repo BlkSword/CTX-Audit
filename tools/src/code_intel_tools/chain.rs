@@ -515,7 +515,7 @@ pub(crate) fn scan_sinks_with(
     extra: &[(String, String)],
     include_builtin: bool,
 ) -> Vec<Value> {
-    const PATTERNS: [(&str, &[&str]); 13] = [
+    const PATTERNS: [(&str, &[&str]); 17] = [
         (
             "exec",
             &[
@@ -529,6 +529,38 @@ pub(crate) fn scan_sinks_with(
                 "os.system(",
                 "subprocess.",
             ],
+        ),
+        // ── 表达式/脚本执行类汇（W3）──────────────────────────────────
+        // 这几类必须排在 eval 之前：`ScriptEngineManager` 含子串 `ScriptEngine`、
+        // `engine.eval(` 含子串 `eval(`，排在 eval 之后会被它的宽模式整条吞掉。
+        (
+            "spel",
+            &[
+                "SpelExpressionParser",
+                "parseExpression(",
+                "ExpressionParser",
+                "SpelExpression",
+            ],
+        ),
+        // 脚本引擎：Java 里把字符串当脚本执行的主通道（Nashorn/Groovy/Jython 都走它）
+        (
+            "script_engine",
+            &[
+                "ScriptEngineManager",
+                "new ScriptEngineManager(",
+                "ScriptEngine",
+                "engine.eval(",
+            ],
+        ),
+        // OGNL/Struts2 表达式注入的另一条主通道
+        (
+            "ognl",
+            &["Ognl.getValue(", "Ognl.parseExpression("],
+        ),
+        // Groovy：`evaluate(` 单独出现很宽，命中后还要同行 Groovy 语境判定（见循环内分支）
+        (
+            "groovy",
+            &["GroovyShell(", "GroovyClassLoader", "evaluate("],
         ),
         (
             "eval",
@@ -630,7 +662,9 @@ pub(crate) fn scan_sinks_with(
         ),
         (
             "jndi",
-            &["InitialContext(", "new InitialDirContext(", "InitialDirContext("],
+            // `.lookup(` 是 JNDI 汇最常出现的形态，但它本身过宽（注册表/缓存/容器都有 lookup），
+            // 命中后还要做同行上下文判定，见循环里的 kind == "jndi" 分支。
+            &["InitialContext(", "new InitialDirContext(", "InitialDirContext(", ".lookup("],
         ),
         (
             "redirect",
@@ -702,6 +736,30 @@ pub(crate) fn scan_sinks_with(
                                     .map(|pos| raw[..pos].contains('=') && !raw[..pos].contains("=="))
                                     .unwrap_or(false);
                                 if is_const || assign_before {
+                                    continue;
+                                }
+                            }
+                            // jndi：`.lookup(` 单独出现过宽（注册表/缓存/容器都有 lookup），
+                            // 只有模式本身点名 InitialContext/InitialDirContext，
+                            // 或同行同时出现 JNDI 上下文词时才算 JNDI 汇。
+                            if *kind == "jndi" {
+                                let named = raw.contains("InitialContext(")
+                                    || raw.contains("InitialDirContext(");
+                                let ctx = raw.contains("Jndi")
+                                    || raw.contains("jndi")
+                                    || raw.contains("Context")
+                                    || raw.contains("javax.naming");
+                                if !named && !(raw.contains(".lookup(") && ctx) {
+                                    continue;
+                                }
+                            }
+                            // groovy：`evaluate(`/`GroovyShell` 只在 Groovy 语境下算代码执行汇
+                            // （同行含 Groovy，或文件本身是 .groovy）。
+                            if *kind == "groovy" {
+                                let groovy_ctx = raw.contains("Groovy")
+                                    || raw.contains("groovy")
+                                    || path.ends_with(".groovy");
+                                if !groovy_ctx {
                                     continue;
                                 }
                             }
@@ -795,6 +853,29 @@ pub(crate) fn is_test_or_example_path(path: &str) -> bool {
         || name.ends_with("_test.py")
 }
 
+/// 注解里的表达式入口名（SpEL/脚本语境）。
+///
+/// `@Value` 只有带 `#{`（SpEL）才算：`@Value("${...}")` 只是配置占位符取值，
+/// 不执行表达式；其余注解的参数本身就是由框架解析执行的表达式/脚本语境。
+fn annotation_expression_name(line: &str) -> Option<&'static str> {
+    if line.contains("@Value(") && line.contains("#{") {
+        return Some("@Value");
+    }
+    const EXPR_ANNOTATIONS: [&str; 5] = [
+        "@PreAuthorize(",
+        "@PostAuthorize(",
+        "@Cacheable(",
+        "@CacheEvict(",
+        "@Scheduled(",
+    ];
+    for ann in EXPR_ANNOTATIONS.iter() {
+        if line.contains(*ann) {
+            return Some(*ann);
+        }
+    }
+    None
+}
+
 pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for (path, content) in files.iter().take(max_index_files()) {
@@ -829,6 +910,25 @@ pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value
                     "route": name,
                     "entry_kind": "library_entry",
                 }));
+            }
+        }
+        // 注解表达式入口：Spring 等把 SpEL 写在注解字符串里（`@Value("#{...}")`、
+        // `@PreAuthorize(...)`），表达式由框架解析执行——它不经过方法体，但也同样是
+        // "请求/配置 → 表达式求值"的可达面，单独记为 annotation_expression。
+        if path.ends_with(".java") {
+            for (idx, raw) in content.lines().enumerate() {
+                if !is_code_line(raw) {
+                    continue;
+                }
+                if let Some(ann) = annotation_expression_name(raw) {
+                    out.push(json!({
+                        "file": path,
+                        "line": (idx + 1) as u32,
+                        "method": "ANN",
+                        "route": ann,
+                        "entry_kind": "annotation_expression",
+                    }));
+                }
             }
         }
     }

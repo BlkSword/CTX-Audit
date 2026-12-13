@@ -1027,7 +1027,7 @@ fn sink_grammar(kind: &str, expr: &str) -> (&'static str, bool) {
                 ("literal_or_unknown", false)
             }
         }
-        "template" | "eval" => {
+        "template" | "eval" | "spel" | "script_engine" | "ognl" | "groovy" => {
             if has_plus || has_interp {
                 ("dynamic_template", false)
             } else {
@@ -1052,8 +1052,28 @@ fn sink_grammar(kind: &str, expr: &str) -> (&'static str, bool) {
     }
 }
 
-/// 轻量接收者类型推断：在函数内找 `Type foo =` / `let foo: Type` / `new Type(` 形态。
-fn receiver_type_of(content: &str, def_start: u32, sink_line: u32, expr: &str) -> String {
+// ── 接收者类型推断 v2：局部声明 / 参数 / 字段 / 别名链 ──────────────────────
+// 纯文本确定性推断：不读时钟、不用随机数；同一输入必得同一结果。
+// 返回值第二项是类型来源，供 evidence.receiver_type_source 消费。
+
+/// 已知容器/包裹型泛型外层：取内层元素类型作为接收者类型。
+const CONTAINER_GENERICS: &[&str] = &[
+    "list", "arraylist", "linkedlist", "vector", "stack", "set", "hashset", "treeset",
+    "linkedhashset", "sortedset", "collection", "iterable", "queue", "deque", "arraydeque",
+    "optional", "vec", "box", "rc", "arc", "refcell", "cell", "mutex", "rwlock", "future",
+    "promise", "observable", "flux", "mono", "publisher",
+];
+
+/// map 型泛型外层：第二个类型参数（值类型）才是有用类型。
+const MAP_GENERICS: &[&str] = &[
+    "map", "hashmap", "treemap", "linkedhashmap", "concurrentmap", "concurrenthashmap",
+];
+
+/// 字段回溯窗口上限（行）：只扫方法定义行上方，避免整文件线性扫描。
+const FIELD_SCAN_LINES: usize = 800;
+
+/// 调用链最左端标识符（a.b().c() 取 a）。
+fn receiver_base_of(expr: &str) -> String {
     let Some(open) = expr.find('(') else { return String::new() };
     let head = expr[..open].trim_end();
     let recv: String = head
@@ -1065,58 +1085,643 @@ fn receiver_type_of(content: &str, def_start: u32, sink_line: u32, expr: &str) -
         .into_iter()
         .rev()
         .collect();
-    let recv = recv.split('.').next().unwrap_or("").to_string();
-    if recv.is_empty() || recv.len() < 2 {
+    let mut segs = recv.split('.');
+    let first = segs.next().unwrap_or("");
+    // this.foo.bar() / self.foo.bar()：接收者类型属于 foo（字段/属性），不是关键字本身。
+    if first == "this" || first == "self" {
+        return segs.next().unwrap_or("").to_string();
+    }
+    first.to_string()
+}
+
+/// 去掉左侧声明关键字前缀（let/const/var/final），供别名提取。
+fn strip_decl_keyword(t: &str) -> Option<&str> {
+    const KWS: [&str; 5] = ["let ", "const ", "var ", "final ", "readonly "];
+    KWS.iter()
+        .find_map(|kw| t.strip_prefix(*kw).map(|rest| rest.trim_start()))
+}
+
+/// 简单标识符（允许 this./self. 前缀、声明关键字与行尾分号）。
+fn simple_ident_of(s: &str) -> Option<String> {
+    let mut t = s.trim().trim_end_matches(';').trim();
+    if let Some(rest) = t.strip_prefix("this.") {
+        t = rest;
+    } else if let Some(rest) = t.strip_prefix("self.") {
+        t = rest;
+    }
+    let mut guard = 0usize;
+    while guard < 4 {
+        let Some(rest) = strip_decl_keyword(t) else { break };
+        t = rest;
+        guard += 1;
+    }
+    if t.is_empty() || t.len() > 64 {
+        return None;
+    }
+    let first = t.chars().next()?;
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return None;
+    }
+    if !t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "return" | "new" | "this" | "self" | "super" | "null" | "none" | "true" | "false"
+    ) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// 去注解/可空/数组后缀，保留限定名与泛型主体。
+fn strip_type_suffixes(ty: &str) -> &str {
+    let mut t = ty.trim();
+    let mut guard = 0usize;
+    while guard < 8 {
+        guard += 1;
+        if t.ends_with("[]") {
+            t = t[..t.len() - 2].trim_end();
+        } else if t.ends_with("...") {
+            t = t[..t.len() - 3].trim_end();
+        } else if t.ends_with('?') {
+            t = t[..t.len() - 1].trim_end();
+        } else if t.starts_with('@') || t.starts_with('?') || t.starts_with('!') {
+            t = t[1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    t
+}
+
+/// 类型外层名（List<Foo> 取 List，pkg.Foo 保留原样）。
+fn base_type_name(ty: &str) -> String {
+    let t = strip_type_suffixes(ty);
+    let body = match t.find('<') {
+        Some(p) => t[..p].trim_end(),
+        None => t,
+    };
+    body.trim().to_string()
+}
+
+/// 声明的接收者类型归一：泛型容器取内层、自有泛型取外层。
+fn refine_receiver_type(ty: &str) -> String {
+    refine_type_inner(ty, 0)
+}
+
+fn refine_type_inner(ty: &str, depth: usize) -> String {
+    let t = strip_type_suffixes(ty);
+    if t.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = content.lines().collect();
-    let lo = def_start.saturating_sub(1) as usize;
-    let hi = (sink_line as usize).min(lines.len());
-    for line in lines.iter().take(hi).skip(lo) {
-        let t = line.trim();
-        if !t.contains(recv.as_str()) {
+    let outer = base_type_name(t);
+    if depth >= 3 {
+        return outer;
+    }
+    let Some(open) = t.find('<') else { return outer };
+    let Some(close) = t.rfind('>') else { return outer };
+    if close <= open {
+        return outer;
+    }
+    let parts = split_generic_args(&t[open + 1..close]);
+    let outer_l = outer.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let pick = if MAP_GENERICS.contains(&outer_l.as_str()) {
+        parts.last().copied()
+    } else if CONTAINER_GENERICS.contains(&outer_l.as_str()) {
+        parts.first().copied()
+    } else {
+        None
+    };
+    match pick {
+        Some(p) if !p.trim().is_empty() => refine_type_inner(p, depth + 1),
+        _ => outer,
+    }
+}
+
+/// 泛型实参按顶层逗号切分（只跟踪尖括号）。
+fn split_generic_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 读取一个类型记号（Foo / pkg.Foo[] / List<Foo> / Map<String, List<Foo>>）。
+fn take_type_token(s: &str) -> String {
+    // 跳过 Rust/C++ 形态的类型限定前缀：&mut / & / * / readonly
+    let mut rest = s.trim_start();
+    let mut guard = 0usize;
+    while guard < 6 {
+        guard += 1;
+        if rest.starts_with('&') || rest.starts_with('*') {
+            rest = rest[1..].trim_start();
+        } else if let Some(r) = rest.strip_prefix("mut ") {
+            rest = r.trim_start();
+        } else if let Some(r) = rest.strip_prefix("readonly ") {
+            rest = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    let s = rest;
+    let mut out = String::new();
+    let mut angle = 0i32;
+    for c in s.chars() {
+        if angle > 0 {
+            match c {
+                '<' => {
+                    angle += 1;
+                    out.push(c);
+                }
+                '>' => {
+                    angle -= 1;
+                    out.push(c);
+                }
+                ',' => out.push(c),
+                '[' | ']' => out.push(c),
+                _ if c.is_whitespace() => {}
+                _ if c.is_alphanumeric()
+                    || c == '_'
+                    || c == '.'
+                    || c == '$'
+                    || c == '?'
+                    || c == '@' =>
+                {
+                    out.push(c);
+                }
+                _ => break,
+            }
             continue;
         }
-        // JS/TS: const foo = new Type( / let foo: Type / var foo: Type
-        if let Some(pos) = t.find("new ") {
-            let after_new = &t[pos + 4..];
-            let ty: String = after_new
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
-                .collect();
-            if !ty.is_empty() {
-                return ty;
+        match c {
+            '<' => {
+                angle += 1;
+                out.push(c);
             }
-        }
-        if let Some(pos) = t.find(&format!("{}:", recv)) {
-            let after = &t[pos + recv.len() + 1..];
-            let ty: String = after
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '<' || *c == '>')
-                .collect();
-            if !ty.is_empty() {
-                return ty;
+            '[' => out.push(c),
+            ']' => {
+                out.push(c);
+                break;
             }
+            _ if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' => out.push(c),
+            _ => break,
         }
-        // Java: Type foo =  /  Type foo;
-        if let Some(pos) = t.find(&format!("{} ", recv)) {
-            let before = &t[..pos];
-            let ty: String = before
-                .trim_end()
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '<' || *c == '>')
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if !ty.is_empty() && ty.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                return ty;
+    }
+    out.trim().to_string()
+}
+
+/// 标识符前紧邻的类型记号（反向扫描，支持泛型与数组）。
+fn trailing_type_before(before: &str) -> String {
+    let chars: Vec<char> = before.chars().collect();
+    let mut i = chars.len();
+    let mut angle = 0i32;
+    let mut bracket = 0i32;
+    while i > 0 {
+        let c = chars[i - 1];
+        if c == '>' {
+            angle += 1;
+            i -= 1;
+            continue;
+        }
+        if c == '<' {
+            if angle == 0 {
+                break;
+            }
+            angle -= 1;
+            i -= 1;
+            continue;
+        }
+        if c == ']' {
+            bracket += 1;
+            i -= 1;
+            continue;
+        }
+        if c == '[' {
+            if bracket == 0 {
+                break;
+            }
+            bracket -= 1;
+            i -= 1;
+            continue;
+        }
+        if angle > 0 || bracket > 0 {
+            i -= 1;
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '@' || c == '?' {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    chars[i..].iter().collect::<String>().trim().to_string()
+}
+
+/// 窗口内单行声明形态（保持原分支顺序：new → ident: → Type ident）。
+fn decl_type_on_line(t: &str, ident: &str) -> Option<String> {
+    // 1) new Type(：构造类型即实例类型（取外层）
+    if let Some(pos) = t.find("new ") {
+        let ty = take_type_token(&t[pos + 4..]);
+        if !ty.is_empty() {
+            return Some(base_type_name(&ty));
+        }
+    }
+    // 2) ident: Type（TS/Python/Kotlin 标注）
+    if let Some(pos) = t.find(&format!("{}:", ident)) {
+        let ty = take_type_token(t[pos + ident.len() + 1..].trim_start());
+        if !ty.is_empty() {
+            return Some(refine_receiver_type(&ty));
+        }
+    }
+    // 3) Type ident（Java/C#/Go，类型需大写开头）
+    if let Some(pos) = t.find(&format!("{} ", ident)) {
+        let ty = trailing_type_before(t[..pos].trim_end());
+        if !ty.is_empty() {
+            let base = base_type_name(&ty);
+            if base.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                return Some(refine_receiver_type(&ty));
             }
         }
     }
-    String::new()
+    None
+}
+
+/// ident: 的位置（带前边界校验，避免 myfoo: 命中 foo:）。
+fn ident_annotation_pos(t: &str, ident: &str) -> Option<usize> {
+    let needle = format!("{}:", ident);
+    let mut from = 0usize;
+    while let Some(rel) = t[from..].find(&needle) {
+        let pos = from + rel;
+        from = pos + needle.len().max(1);
+        let prev = t[..pos].chars().next_back();
+        let ok = match prev {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || c == ',' || c == '(' || c == '{' || c == ';' || c == '<'
+            }
+        };
+        if ok {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// 函数签名区参数声明：Foo foo / foo: Foo。
+fn param_type_on_line(t: &str, ident: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(rel) = t[from..].find(ident) {
+        let pos = from + rel;
+        from = pos + ident.len();
+        let next = t[pos + ident.len()..].chars().next();
+        let ok_next = match next {
+            None => true,
+            Some(c) => c == ',' || c == ')' || c == ':' || c.is_whitespace(),
+        };
+        if !ok_next {
+            continue;
+        }
+        let prev = t[..pos].chars().next_back();
+        let ok_prev = match prev {
+            None => false,
+            Some(c) => c.is_whitespace() || c == ',' || c == '(',
+        };
+        if !ok_prev {
+            continue;
+        }
+        let ty = trailing_type_before(t[..pos].trim_end());
+        if ty.is_empty() {
+            continue;
+        }
+        let base = base_type_name(&ty);
+        if !base.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+            continue;
+        }
+        return Some(refine_receiver_type(&ty));
+    }
+    if let Some(pos) = ident_annotation_pos(t, ident) {
+        let ty = take_type_token(t[pos + ident.len() + 1..].trim_start());
+        if !ty.is_empty() {
+            return Some(refine_receiver_type(&ty));
+        }
+    }
+    None
+}
+
+/// 行首空白宽度（制表符按 1 计）：成员声明与方法签名同缩进。
+fn leading_ws(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// 函数签名区结束行（0 基）：定义行起括号平衡回到 0 的那一行。
+fn signature_end_index(lines: &[&str], start: usize) -> usize {
+    if start >= lines.len() {
+        return start;
+    }
+    let mut depth = 0i32;
+    let mut seen = false;
+    let mut idx = start;
+    let end = (start + 40).min(lines.len());
+    while idx < end {
+        for c in lines[idx].chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    seen = true;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if seen && depth <= 0 {
+            return idx;
+        }
+        idx += 1;
+    }
+    start
+}
+
+/// 窗口内声明推断：签名区 → param，函数体 → local_decl。
+fn receiver_type_in_window(
+    lines: &[&str],
+    lo: usize,
+    hi: usize,
+    ident: &str,
+    sig_end: usize,
+) -> Option<(String, &'static str)> {
+    let end = hi.min(lines.len());
+    for idx in lo..end {
+        let t = lines[idx].trim();
+        if t.is_empty() || !t.contains(ident) {
+            continue;
+        }
+        let in_sig = idx <= sig_end;
+        if in_sig {
+            if let Some(ty) = param_type_on_line(t, ident) {
+                if !ty.is_empty() {
+                    return Some((ty, "param"));
+                }
+            }
+        }
+        if let Some(ty) = decl_type_on_line(t, ident) {
+            if !ty.is_empty() {
+                return Some((ty, if in_sig { "param" } else { "local_decl" }));
+            }
+        }
+    }
+    None
+}
+
+/// 容器（类/结构体）声明行：向上回溯字段时遇到即停，避免跨类。
+fn is_container_header(t: &str) -> bool {
+    if !t.ends_with('{') {
+        return false;
+    }
+    const HEADERS: [&str; 7] = [
+        "class", "interface", "enum", "struct", "impl", "namespace", "module",
+    ];
+    t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| HEADERS.contains(&tok))
+}
+
+/// 成员字段声明行 → 类型（private Foo foo; / protected Foo foo = / Foo foo; / foo: Foo;）。
+fn field_decl_line(t: &str, ident: &str) -> Option<String> {
+    if ident.is_empty() || t.contains("->") || t.contains('{') {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    for kw in [
+        "return ", "import ", "package ", "using ", "use ", "fn ", "func ", "def ", "function ",
+        "let ", "const ", "var ", "throw ",
+    ] {
+        if lower.contains(kw) {
+            return None;
+        }
+    }
+    // A) foo: Type（TS/C# 字段标注）
+    if let Some(pos) = ident_annotation_pos(t, ident) {
+        let ty = take_type_token(t[pos + ident.len() + 1..].trim_start());
+        if !ty.is_empty() {
+            return Some(refine_receiver_type(&ty));
+        }
+    }
+    // B) [修饰符] Type foo 后接 ; = , 或行尾
+    let mut from = 0usize;
+    while let Some(rel) = t[from..].find(ident) {
+        let pos = from + rel;
+        from = pos + ident.len();
+        let next = t[pos + ident.len()..].chars().next();
+        let ok_next = match next {
+            None => true,
+            Some(c) => c == ';' || c == '=' || c == ',' || c.is_whitespace(),
+        };
+        if !ok_next {
+            continue;
+        }
+        let prev = t[..pos].chars().next_back();
+        let ok_prev = match prev {
+            None => false,
+            Some(c) => c.is_whitespace() || c == ',' || c == '(' || c == ';',
+        };
+        if !ok_prev {
+            continue;
+        }
+        let ty = trailing_type_before(t[..pos].trim_end());
+        if ty.is_empty() {
+            continue;
+        }
+        let base = base_type_name(&ty);
+        if !base.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+            continue;
+        }
+        return Some(refine_receiver_type(&ty));
+    }
+    None
+}
+
+/// 函数定义行上方的成员声明（主流约定：字段先于方法）。
+fn field_type_above(lines: &[&str], def_idx: usize, ident: &str) -> Option<String> {
+    if def_idx == 0 || def_idx >= lines.len() || ident.is_empty() {
+        return None;
+    }
+    let def_indent = leading_ws(lines[def_idx]);
+    let limit = def_idx.saturating_sub(FIELD_SCAN_LINES);
+    let mut open_up = 0i32;
+    let mut idx = def_idx;
+    while idx > limit {
+        idx -= 1;
+        let raw = lines[idx];
+        let t = raw.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with('*')
+            || t.starts_with("/*")
+            || t.starts_with('#')
+        {
+            continue;
+        }
+        if is_container_header(t) {
+            break;
+        }
+        let opens = t.matches('(').count() as i32;
+        let closes = t.matches(')').count() as i32;
+        let d = closes - opens;
+        if open_up > 0 || d != 0 {
+            open_up += d;
+            if open_up < 0 {
+                open_up = 0;
+            }
+            continue;
+        }
+        if t.ends_with('{') || t.ends_with('}') {
+            continue;
+        }
+        if leading_ws(raw) != def_indent {
+            continue;
+        }
+        if !t.contains(ident) {
+            continue;
+        }
+        if let Some(ty) = field_decl_line(t, ident) {
+            return Some(ty);
+        }
+    }
+    None
+}
+
+/// 单赋值位置：排除 == != <= >= => 与多赋值行。
+fn assign_pos(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut found: Option<usize> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'=' {
+            let prev = if i > 0 { b[i - 1] } else { 0 };
+            let next = if i + 1 < b.len() { b[i + 1] } else { 0 };
+            let prev_bad = matches!(
+                prev,
+                b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|'
+                    | b'^' | b':'
+            );
+            let next_bad = next == b'=' || next == b'>';
+            if !prev_bad && !next_bad {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// 别名回溯：ident = other / other = ident（双向类型等价边），近处优先。
+fn alias_source_in_window(lines: &[&str], lo: usize, hi: usize, ident: &str) -> Option<String> {
+    let mut idx = hi.min(lines.len());
+    let floor = lo.min(idx);
+    while idx > floor {
+        idx -= 1;
+        let t = lines[idx].trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with('*')
+            || t.starts_with("/*")
+            || t.starts_with('#')
+        {
+            continue;
+        }
+        if !t.contains(ident) {
+            continue;
+        }
+        let Some(eq) = assign_pos(t) else { continue };
+        let lhs = simple_ident_of(&t[..eq]);
+        let rhs = simple_ident_of(&t[eq + 1..]);
+        let (Some(lhs), Some(rhs)) = (lhs, rhs) else { continue };
+        if lhs == rhs {
+            continue;
+        }
+        if lhs == ident {
+            return Some(rhs);
+        }
+        if rhs == ident {
+            return Some(lhs);
+        }
+    }
+    None
+}
+
+/// 解析接收者类型：局部/参数 → 字段 → 别名链（深度 ≤ 3）。
+fn resolve_receiver_type(
+    lines: &[&str],
+    def_idx: usize,
+    lo: usize,
+    hi: usize,
+    ident: &str,
+    depth: usize,
+) -> (String, &'static str) {
+    if ident.len() < 2 || depth > 3 {
+        return (String::new(), "none");
+    }
+    let sig_end = signature_end_index(lines, def_idx);
+    if let Some((ty, src)) = receiver_type_in_window(lines, lo, hi, ident, sig_end) {
+        return (ty, src);
+    }
+    if let Some(ty) = field_type_above(lines, def_idx, ident) {
+        return (ty, "field");
+    }
+    if depth >= 3 {
+        return (String::new(), "none");
+    }
+    if let Some(src_ident) = alias_source_in_window(lines, lo, hi, ident) {
+        let (ty, _) = resolve_receiver_type(lines, def_idx, lo, hi, &src_ident, depth + 1);
+        if !ty.is_empty() {
+            return (ty, "alias");
+        }
+    }
+    (String::new(), "none")
+}
+
+/// 接收者类型 + 来源（local_decl|field|param|alias|none）。
+fn receiver_type_rich(
+    content: &str,
+    def_start: u32,
+    sink_line: u32,
+    expr: &str,
+) -> (String, &'static str) {
+    let recv = receiver_base_of(expr);
+    if recv.is_empty() || recv.len() < 2 {
+        return (String::new(), "none");
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let def_idx = def_start.saturating_sub(1) as usize;
+    let lo = def_idx.min(lines.len());
+    let hi = (sink_line as usize).min(lines.len());
+    if lo >= hi {
+        return (String::new(), "none");
+    }
+    resolve_receiver_type(&lines, def_idx, lo, hi, &recv, 0)
+}
+
+/// 兼容旧签名：只返回类型名（来源见 receiver_type_rich）。
+#[allow(dead_code)]
+fn receiver_type_of(content: &str, def_start: u32, sink_line: u32, expr: &str) -> String {
+    receiver_type_rich(content, def_start, sink_line, expr).0
 }
 
 /// 行级花括号深度（粗略：忽略字符串/行注释内的括号），用于守卫支配的近似判定。
@@ -1190,7 +1795,7 @@ fn injection_kind(kind: &str) -> bool {
     matches!(
         kind,
         "exec" | "eval" | "sql" | "template" | "ssrf" | "file_write" | "jndi"
-            | "redirect" | "header_injection"
+            | "redirect" | "header_injection" | "spel" | "script_engine" | "ognl" | "groovy"
     )
 }
 
@@ -1199,6 +1804,7 @@ fn sensitive(kind: &str) -> bool {
         kind,
         "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" | "sql"
             | "file_write" | "jndi" | "ssrf" | "xml_parse" | "redirect" | "header_injection"
+            | "spel" | "script_engine" | "ognl" | "groovy"
     )
 }
 
@@ -1209,7 +1815,8 @@ fn chain_score(c: &Value) -> i32 {
     }
     let kind = c["sink"]["kind"].as_str().unwrap_or("");
     s += match kind {
-        "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" => 30,
+        "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" | "jndi"
+        | "spel" | "script_engine" | "ognl" | "groovy" => 30,
         "sql" | "file_write" => 20,
         "xml_parse" => 25,
         "header_injection" => 12,
@@ -1666,7 +2273,7 @@ pub(crate) fn candidates(
             let cid = fnv_chain_id(file, line, &steps);
             // ── 证据漏斗：locus → symbol → reach → guard → control → argument ──
             // 每个候选记录"在哪一级被淘汰"，供 agent/CI 按 tier 消费；confirmed 需全过且可控性为参数级 SSA。
-            let recv_type = receiver_type_of(
+            let (recv_type, recv_type_source) = receiver_type_rich(
                 files.get(fi).map(|(_, c)| c.as_str()).unwrap_or(""),
                 sink_def_line,
                 line,
@@ -1850,6 +2457,7 @@ pub(crate) fn candidates(
                     "sink_grammar": grammar_label,
                     "grammar_safe": grammar_safe,
                     "receiver_type": recv_type,
+                    "receiver_type_source": recv_type_source,
                     "meaning": "locus=能定位函数/入口；symbol=汇可解析；reach=链条边有调用证据；guard=无阻断/相关守卫；control=外部可控；argument=非常量目标；tier=confirmed|structural|heuristic",
                 },
             }));

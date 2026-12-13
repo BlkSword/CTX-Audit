@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const GATE_SCHEMA: &str = "gate/v1";
-const SENSITIVE_KINDS: [&str; 13] = [
+const SENSITIVE_KINDS: [&str; 17] = [
     "exec",
     "eval",
     "deserialize",
@@ -37,6 +37,12 @@ const SENSITIVE_KINDS: [&str; 13] = [
     "xml_parse",
     "redirect",
     "header_injection",
+    // W3 表达式/脚本执行类汇：SpEL、脚本引擎、OGNL、Groovy 与 jndi 同属"代码执行"面，
+    // 漏认会让新增的表达式注入汇在闸门里静默通过。
+    "spel",
+    "script_engine",
+    "ognl",
+    "groovy",
 ];
 
 fn fnv64(s: &str) -> u64 {
