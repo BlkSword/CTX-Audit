@@ -479,3 +479,115 @@ Task:
 6. **第三方静态资产不过滤** —— min 化 JS 会进候选。
 
 遇到这些，**如实写进报告**，不要替引擎圆场，也不要因此否定整个结论。
+
+---
+
+## 12. 子代理协作契约（强制：子代理必须自己用引擎）
+
+> 2026-12 教训：把「路由面 / 出站请求面 / 前端 sink 面」分给子代理时，如果只给文件路径不给引擎，
+> 子代理会纯读码交付——**结论可能对，但不可复核、不满足审计证据标准**。
+> 因此：**派子代理时，引擎调用是交付物的一部分**，没有引擎调用的子代理输出一律按「未完成」退回。
+
+### 12.1 派发时必须给的东西
+
+| 必给项 | 例子 |
+|---|---|
+| 引擎二进制绝对路径 | `C:\project\CTX-Audit\target\release\ctx-audit.exe`（Linux 用对应 release 路径） |
+| 项目根绝对路径 | 已克隆的目标仓库目录（**不要用 MCP 批量脚本**，本机实测会卡） |
+| 允许的命令白名单 | `explain-route` / `chain --list` / `scan --taint` / `audit` / `slice_backward`(MCP) |
+| 输出文件与 JSON 契约 | 见 12.2，字段名固定 |
+| 最低调用量 | **≥3 次真实调用**，且每次的 `key_result` 必须能对应到一条结论 |
+
+### 12.2 子代理输出契约（追加进它自己的 JSON）
+
+```json
+{
+  "area": "路由面 / 出站面 / 前端 sink 面",
+  "tp": [], "fp": [], "hardening": [],
+  "engine": [
+    { "tool": "explain-route", "args": {"route":"/instances"},
+      "key_result": "verdict=ambiguous_across_chains, not_an_endpoint=true",
+      "agrees_with_manual": false,
+      "note": "引擎端点轴失明：controller 运行时注册" }
+  ],
+  "engine_blindness": ["endpoint_axis_dynamic_registration", "template_not_parsed"]
+}
+```
+
+### 12.3 复核子代理的三件事
+
+1. `engine` 是否 ≥3 条、每条是否带 `agrees_with_manual`（**全 true 很可疑**：成熟项目上引擎多半与手工结论冲突）；
+2. `engine_blindness` 是否与 `coverage_summary.blindness` 对得上；
+3. 它报的 TP 里，凡涉及「框架未建模 / 模板 / 动态注册」的，**引擎沉默不能当反证**。
+
+### 12.4 派发模板（复制即用）
+
+```text
+你在做只读安全审计。项目根：<abs>。引擎：<abs ctx-audit>（0.2.1）。
+硬规则：只读；每条结论给 相对路径:行号 + ≤5 行原文；分类只许 tp/fp/hardening；
+必须实际执行 ≥3 次引擎调用（explain-route / chain --list / scan --taint），
+把结果写进 JSON 的 engine 字段（tool/args/key_result/agrees_with_manual/note），
+并写 engine_blindness；不做引擎调用的输出视为未完成。
+范围：<area>。输出：<abs>/parts/<area>.json。
+```
+
+---
+
+## 13. 历史差分挖掘（从最初版本到最新）
+
+> 目的：把「全仓审计」变成「看若干个提交」。gate 的差分语义天然适合做攻击面时间线。
+> 脚本：`harness/bin/audit-history.sh` + `harness/bin/history-digest.mjs`（无需 jq，node 聚合）。
+
+```bash
+CTX_AUDIT_BIN=/path/ctx-audit harness/bin/audit-history.sh <repo> \
+  --max-windows 30 --out .ctx-audit/history
+# 产出 windows/*.json（相邻 tag 窗口）、fixes/*.json（修复自身）、losses/*.json（修复→HEAD）
+# 聚合：history-report.json + history-summary.md
+```
+
+三种读法：
+
+1. **首版→最新（累积）**：`gate --git . --base $(git rev-list --max-parents=0 HEAD) --head HEAD --light`
+   → 报出「历史上后来新增、且至今未鉴权覆盖」的入口，再 `git log -S` 定位那一个提交。
+2. **相邻窗口（时间线）**：按 tag 逐对跑 → 每条路由第一次「变成未保护」的版本 = 定级依据。
+3. **修复丢失哨兵**：对每个安全修复提交跑 `base=c^ head=c`（学到修复形态）与 `base=c head=HEAD`（是否被回退/漏改）——
+   这正是"修复改了若干处、却漏掉同族一处"这类问题的自动化检查方式。
+
+**读法红线**：
+
+- 路由改名会被当成「新增未保护入口」——必须人工看 diff；
+- 累积对比是净差异，漏掉「加了又删」，要配相邻窗口；
+- 动态注册端点 / 未建模框架 / `.vue` / C·C++ 照旧失明，历史窗口也要人工补；
+- gate 的 `dangerous_sink_added` 依赖链层连通性，小仓库/无链时可能不触发。
+
+---
+
+## 14. 动态验证（用目标自身功能，不造外部靶场）
+
+> 2026-12 实测：一类存储型 XSS 用目标自带的 `insecure` profile + 未认证注册接口 + headless Chrome `--dump-dom`，拿到三条独立 DOM 断言。
+
+| 步骤 | 做法 |
+|---|---|
+| 构建 | 用目标自己的构建（`./mvnw` / `npm ci` / `pip install -e .`），不修改源码 |
+| 启动 | 找**目标自带的演示/开发配置**（如 `--spring.profiles.active=insecure`、`DEBUG=1`、`FLASK_ENV=development`） |
+| 注入 | 只用目标自己的 API（本例 `POST /instances`），负载写进目标的数据模型 |
+| 断言 | headless 浏览器渲染 + 三条互不依赖的 DOM 证据（`<title>`、根属性、注入节点原文） |
+| 落盘 | `poc-evidence.md`：环境、命令、输出原文、代码依据；报告里 `verified: true` 只在有这套证据时写 |
+
+工具兜底：snap chromium 在部分环境报 `cannot create temporary directory for the root file system` 时，
+用 `npx @puppeteer/browsers install chrome-headless-shell@stable` 装一个独立 headless shell，`--dump-dom` 直接可用。
+
+---
+
+## 15. 引擎自检（每次审计前 1 分钟）
+
+对目标项目依次跑，确认「结论可依赖」而不是「引擎没报」：
+
+```bash
+ctx-audit audit <proj> -o json --limit 5      # 看 coverage.blindness 与 worklist
+ctx-audit scan <proj> --taint | tail -5       # 规则/污点是否产出（0 命中 ≠ 干净）
+ctx-audit chain <proj> --list --limit 10      # 候选链是否只剩 reflect/header 噪声
+```
+
+新字段 `coverage_summary.blindness`（2026-12 起）：`endpoint_axis_no_routes` / `endpoint_axis_dynamic_registration` /
+`auth_chain_missing` / `index_truncated`。**任一非空 ⇒ 对应轴不能做「没找到=不存在」的推理。**

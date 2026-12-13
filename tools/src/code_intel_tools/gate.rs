@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const GATE_SCHEMA: &str = "gate/v1";
-const SENSITIVE_KINDS: [&str; 10] = [
+const SENSITIVE_KINDS: [&str; 13] = [
     "exec",
     "eval",
     "deserialize",
@@ -33,6 +33,10 @@ const SENSITIVE_KINDS: [&str; 10] = [
     "file_write",
     "jndi",
     "ssrf",
+    // W2 链层新增的三类汇：此前闸门不认 ⇒ 新增 XXE/重定向/头注入汇不会被拦
+    "xml_parse",
+    "redirect",
+    "header_injection",
 ];
 
 fn fnv64(s: &str) -> u64 {
@@ -230,6 +234,13 @@ fn extract_auth_patterns(files: &[(String, String)]) -> BTreeMap<String, AuthPat
     const EXCLUDE: [&str; 3] = ["excludepathpatterns", "addexclude", "permitall"];
     let mut out: BTreeMap<String, AuthPatterns> = BTreeMap::new();
     for (path, content) in files.iter() {
+        // 策略只能来自生产源码/配置：文档里的示例（如 security docs 的 `permitAll` 代码块）、
+        // 测试夹具与构建脚本都不是项目策略。实测：文档里的示例代码会被当作策略、导致误报成
+        // `auth_config_regression`（"移除覆盖模式 /instances/**"）。
+        let role = super::framework::policy_file_role(path);
+        if matches!(role, "documentation" | "test" | "vendor" | "build" | "fixture") {
+            continue;
+        }
         if !content.contains("addPathPatterns")
             && !content.contains("addInclude")
             && !content.contains("SaRouter")

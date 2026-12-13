@@ -398,6 +398,10 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
 
+        /// 证据分层下限：只输出该档及以上（heuristic|structural|confirmed）
+        #[arg(long)]
+        min_tier: Option<String>,
+
         /// 输出格式 (json, md)
         #[arg(short = 'o', long = "output", default_value = "json")]
         output: String,
@@ -1090,6 +1094,7 @@ async fn async_main() -> Result<()> {
             no_builtin_vocab,
             compare,
             limit,
+            min_tier,
             output,
         } => {
             commands::chain::execute(
@@ -1106,6 +1111,7 @@ async fn async_main() -> Result<()> {
                 no_builtin_vocab,
                 compare,
                 limit,
+                min_tier,
                 output,
             )
             .await

@@ -173,6 +173,12 @@ fn parse_js_imports(content: &str) -> Vec<(String, String, String)> {
             cursor = start + 7;
             continue;
         };
+        // 部分写法是 `import from "x"`（无绑定标识符）：此时 " from " 的起点是 6，
+        // 直接切 window[7..fp] 会因 begin > end 而 panic。
+        if fp < 7 {
+            cursor = start + 7;
+            continue;
+        }
         let head = &window[7..fp].trim();
         let after = &window[fp + 6..];
         let mut chars = after.chars();
@@ -848,6 +854,157 @@ fn request_sourced(sink_expr: &str, sink_def_sig: &str, context: &str, steps: &[
     false
 }
 
+/// 去掉字符串字面量（双引号/单引号），用于判断实参是否"纯字面量"。
+fn strip_string_literals(s: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 顶层实参切分（考虑括号/方括号/花括号与字符串）。
+fn split_top_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 取表达式里第一个调用括号内的实参串。
+fn first_call_args(expr: &str) -> Option<&str> {
+    let open = expr.find('(')?;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in expr[open..].char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&expr[open + 1..open + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 实参是否为常量形态：纯字面量/数字/布尔，或单个全大写标识符（项目常量约定）。
+fn arg_is_constant(arg: &str) -> bool {
+    let t = arg.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t == "true" || t == "false" || t == "null" || t == "undefined" || t == "None" {
+        return true;
+    }
+    let stripped = strip_string_literals(t);
+    let has_ident = stripped.chars().any(|c| c.is_alphabetic());
+    if !has_ident {
+        return true;
+    }
+    t.chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.')
+}
+
+/// 汇实参是否"常量目标"：整体不可控（例如 redirect 到固定路径）。
+fn constant_sink_argument(kind: &str, expr: &str) -> bool {
+    let Some(args) = first_call_args(expr) else { return false };
+    let parts = split_top_args(args);
+    let non_empty: Vec<&str> = parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    if non_empty.iter().all(|a| arg_is_constant(a)) {
+        return true;
+    }
+    if kind == "redirect" {
+        let first = non_empty[0];
+        if arg_is_constant(first) {
+            return true;
+        }
+        if let Some(inner) = first.find("new URL(") {
+            let rest = first[inner + "new URL(".len()..].trim_start();
+            if rest.starts_with('"') || rest.starts_with('\'') {
+                return true;
+            }
+            let after = rest.split(',').next().unwrap_or("").trim();
+            if arg_is_constant(after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 汇调用是否解析到"项目内自定义包装函数"（而非已知库 API）。
+fn sink_resolution(pre: &Pre, def_names: &BTreeSet<String>, fi: usize, expr: &str) -> &'static str {
+    let Some(open) = expr.find('(') else { return "unknown" };
+    let head = expr[..open].trim_end();
+    let name: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if name.is_empty() {
+        return "unknown";
+    }
+    let defined_here = pre
+        .defs
+        .get(fi)
+        .map(|d| d.iter().any(|(n, _)| n == &name))
+        .unwrap_or(false);
+    if def_names.contains(&name) && !defined_here {
+        return "local_wrapper";
+    }
+    "library_api"
+}
+
 fn injection_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -966,6 +1123,12 @@ pub(crate) fn candidates(
 
     let t0 = Instant::now();
     let pre = build_pre(files);
+    // 项目内定义名集合：用于"汇是否包装在自有函数里"的符号解析
+    let def_names: BTreeSet<String> = pre
+        .defs
+        .iter()
+        .flat_map(|d| d.iter().map(|(n, _)| n.clone()))
+        .collect();
     let t_extract = t0.elapsed().as_millis() as u64;
 
     // 库级入口补充：无 HTTP 路由的库代码（如 log4j2/React）按"请求/载荷入口"函数名收集，
@@ -1272,6 +1435,114 @@ pub(crate) fn candidates(
             let ctrl_label = if param_mapped { "parameter_mapped" } else { "request_sourced" };
             let ctrl_basis = if param_mapped { "param_def_use" } else { "name_heuristic" };
             let cid = fnv_chain_id(file, line, &steps);
+            // ── 证据漏斗：locus → symbol → reach → guard → control → argument ──
+            // 每个候选记录"在哪一级被淘汰"，供 agent/CI 按 tier 消费；confirmed 需全过且可控性为参数级 SSA。
+            let resolution = sink_resolution(&pre, &def_names, fi, sink_expr);
+            let symbol_ok = resolution != "unknown";
+            let arg_constant = constant_sink_argument(kind, sink_expr);
+            let locus_ok = !sink_def_name.is_empty()
+                && (entry_info.get("route").is_some() || entry_handler_line > 0);
+            let inferred_edges = steps
+                .iter()
+                .filter(|s| s.get("certainty").and_then(|v| v.as_str()) == Some("inferred"))
+                .count();
+            let reach_ok = steps_total >= 2 && inferred_edges * 2 <= steps_total;
+            let blocking_guards = guards
+                .iter()
+                .filter(|g| g.get("verdict").and_then(|v| v.as_str()) == Some("blocking"))
+                .count();
+            // 守卫相关性：位于汇之前、且提到汇表达式标识符 ⇒ 保守视为可能真的挡住
+            let sink_ids: Vec<String> = sink_expr
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|t| t.len() >= 3)
+                .map(|t| t.to_string())
+                .collect();
+            let mut direct_guards = 0usize;
+            for g in guards.iter_mut() {
+                if let Some(obj) = g.as_object_mut() {
+                    let gl = obj.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let before = gl < line && gl >= sink_def_line;
+                    let mentions = sink_ids.iter().any(|id| text.contains(id.as_str()));
+                    obj.insert("relative".to_string(), json!(if before { "before" } else { "after" }));
+                    obj.insert("mentions_sink".to_string(), json!(mentions));
+                    if before && mentions {
+                        direct_guards += 1;
+                    }
+                }
+            }
+            let guard_ok = blocking_guards == 0 && direct_guards == 0;
+            let control_ok = controllable && !arg_constant;
+            let strong_control = ctrl_basis == "param_def_use";
+            let mut evidence_passed: Vec<&'static str> = Vec::new();
+            if locus_ok {
+                evidence_passed.push("locus");
+                *stats.entry("funnel_passed_locus".to_string()).or_default() += 1;
+            } else {
+                *stats.entry("funnel_killed_locus".to_string()).or_default() += 1;
+            }
+            if locus_ok && symbol_ok {
+                evidence_passed.push("symbol");
+                *stats.entry("funnel_passed_symbol".to_string()).or_default() += 1;
+            } else if locus_ok {
+                *stats.entry("funnel_killed_symbol".to_string()).or_default() += 1;
+            }
+            if locus_ok && symbol_ok && reach_ok {
+                evidence_passed.push("reach");
+                *stats.entry("funnel_passed_reach".to_string()).or_default() += 1;
+            } else if locus_ok && symbol_ok {
+                *stats.entry("funnel_killed_reach".to_string()).or_default() += 1;
+            }
+            if locus_ok && symbol_ok && reach_ok && guard_ok {
+                evidence_passed.push("guard");
+                *stats.entry("funnel_passed_guard".to_string()).or_default() += 1;
+            } else if locus_ok && symbol_ok && reach_ok {
+                *stats.entry("funnel_killed_guard".to_string()).or_default() += 1;
+            }
+            if locus_ok && symbol_ok && reach_ok && guard_ok && control_ok {
+                evidence_passed.push("control");
+                *stats.entry("funnel_passed_control".to_string()).or_default() += 1;
+            } else if locus_ok && symbol_ok && reach_ok && guard_ok && arg_constant {
+                *stats.entry("funnel_killed_argument".to_string()).or_default() += 1;
+            } else if locus_ok && symbol_ok && reach_ok && guard_ok {
+                *stats.entry("funnel_killed_control".to_string()).or_default() += 1;
+            }
+            let killed_at = if !locus_ok {
+                "locus"
+            } else if !symbol_ok {
+                "symbol"
+            } else if !reach_ok {
+                "reach"
+            } else if !guard_ok {
+                "guard"
+            } else if !control_ok {
+                if arg_constant { "argument" } else { "control" }
+            } else {
+                ""
+            };
+            let tier = if control_ok
+                && strong_control
+                && locus_ok
+                && symbol_ok
+                && reach_ok
+                && guard_ok
+                && resolution != "local_wrapper"
+            {
+                "confirmed"
+            } else if guard_ok && reach_ok && symbol_ok {
+                "structural"
+            } else {
+                "heuristic"
+            };
+            let tier_basis = if tier == "confirmed" {
+                "param_def_use"
+            } else if tier == "structural" && control_ok {
+                "name_heuristic_control"
+            } else if tier == "structural" {
+                "no_control"
+            } else {
+                "weak_evidence"
+            };
             chains.push(json!({
                 "schema": DOSSIER_SCHEMA,
                 "chain_id": cid,
@@ -1291,6 +1562,18 @@ pub(crate) fn candidates(
                 "verdict_candidates": ["reachable_unauthenticated", "reachable_authenticated", "unreachable"],
                 "falsify": [format!("ctx-audit chain <ROOT> --id {cid}")],
                 "steps_total": steps_total,
+                "evidence": {
+                    "passed": evidence_passed,
+                    "killed_at": if killed_at.is_empty() { Value::Null } else { json!(killed_at) },
+                    "tier": tier,
+                    "tier_basis": tier_basis,
+                    "inferred_edges": inferred_edges,
+                    "blocking_guards": blocking_guards,
+                    "direct_guards": direct_guards,
+                    "symbol_resolution": resolution,
+                    "argument_constant": arg_constant,
+                    "meaning": "locus=能定位函数/入口；symbol=汇可解析；reach=链条边有调用证据；guard=无阻断/相关守卫；control=外部可控；argument=非常量目标；tier=confirmed|structural|heuristic",
+                },
             }));
         } else {
             // 死代码过滤：无人 import 且无路由/框架入口指向的文件，不产出兜底档
@@ -1316,6 +1599,7 @@ pub(crate) fn candidates(
             if let Some((p, c)) = files.get(fi) {
                 guards.extend(guards_in(c, line, p));
             }
+            *stats.entry("funnel_killed_locus".to_string()).or_default() += 1;
             let cid_fb = fnv_chain_id(file, line, &[]);
             chains.push(json!({
                 "schema": DOSSIER_SCHEMA,
@@ -1343,6 +1627,18 @@ pub(crate) fn candidates(
                 "verdict_candidates": ["reachable_unauthenticated", "reachable_authenticated", "unreachable"],
                 "falsify": [format!("ctx-audit chain <ROOT> --id {cid_fb}")],
                 "steps_total": 1,
+                // 汇级兜底档（无入口）：漏斗第一级 locus 即淘汰，仅作为"有汇无入口"的线索
+                "evidence": {
+                    "passed": [],
+                    "killed_at": "locus",
+                    "tier": "heuristic",
+                    "tier_basis": "no_entry",
+                    "inferred_edges": 0,
+                    "blocking_guards": 0,
+                    "direct_guards": 0,
+                    "symbol_resolution": "unknown",
+                    "argument_constant": false,
+                },
             }));
         }
     }

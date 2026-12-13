@@ -2049,8 +2049,9 @@ impl Tool for CodeIntelTool {
                 let line = input["line"].as_i64().unwrap_or(0).max(0);
                 let markers = [
                     "if ", "guard", "match ", "switch ", "check", "validate", "sanitize",
-                    "allow", "deny", "filter", "is_private", "is_loopback", "is_safe",
-                    "allowlist", "whitelist", "blocked", "forbid",
+                    "allow", "deny", "is_private", "is_loopback", "is_safe",
+                    "allowlist", "whitelist", "blocked", "forbid", "throw ", "reject",
+                    "unauthorized", "forbidden", "permission", "hasRole", "isAuthenticated",
                 ];
                 let mut guards: Vec<Value> = Vec::new();
                 let mut guards_total = 0usize;
@@ -2879,16 +2880,34 @@ all_chains.extend(sa_token_security_chains(policy_files));
             }
             IntelKind::CoverageSummary => {
                 let (data, level, reasons) = match audit_bundle(root) {
-                    Ok(bundle) => (
-                        json!({
-                            "project": bundle["project"].clone(),
-                            "files_indexed": bundle["files_indexed"].clone(),
-                            "coverage": bundle["coverage"].clone(),
-                            "worklist_size": bundle["worklist"].as_array().map(|a| a.len()).unwrap_or(0),
-                        }),
-                        "medium",
-                        Vec::new(),
-                    ),
+                    Ok(bundle) => {
+                        let cov = &bundle["coverage"];
+                        let mut blindness: Vec<&str> = Vec::new();
+                        if cov["method_routes"].as_u64().unwrap_or(0) == 0 {
+                            blindness.push("endpoint_axis_no_routes");
+                        }
+                        if cov["dynamic_endpoint_registrations"].as_u64().unwrap_or(0) > 0 {
+                            blindness.push("endpoint_axis_dynamic_registration");
+                        }
+                        if cov["chain_count"].as_u64().unwrap_or(0) == 0 {
+                            blindness.push("auth_chain_missing");
+                        }
+                        if cov["index_truncated_at_limit"].as_bool().unwrap_or(false) {
+                            blindness.push("index_truncated");
+                        }
+                        (
+                            json!({
+                                "project": bundle["project"].clone(),
+                                "files_indexed": bundle["files_indexed"].clone(),
+                                "coverage": bundle["coverage"].clone(),
+                                "worklist_size": bundle["worklist"].as_array().map(|a| a.len()).unwrap_or(0),
+                                "blindness": blindness,
+                                "blindness_meaning": "任一非空 ⇒ 对应轴不能用于『没找到=不存在』；endpoint_axis_dynamic_registration 表示存在运行时注册的 controller，端点表不完整",
+                            }),
+                            "medium",
+                            Vec::new(),
+                        )
+                    }
                     Err(e) => (
                         json!({"error": e}),
                         "high",
@@ -2941,11 +2960,53 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let limit = input["limit"].as_u64().unwrap_or(20) as usize;
                 let sink = input["sink"].as_str();
                 let entry = input["entry"].as_str();
+                // 证据漏斗 P1：调用方可按 tier 直接过滤（confirmed > structural > heuristic）。
+                // 默认返回全部，但 data 里带 funnel 计数，便于 CI/agent 判断"这批候选值不值得读"。
+                let min_tier = input["min_tier"].as_str().unwrap_or("");
                 let auth = chain::auth_map(root, files, &id);
                 let entries = chain::collect_entries(files, &id);
-                let (chains, stats) = chain_scan::candidates(files, &entries, &auth, sink, entry, None, true, limit, None);
+                let (mut chains, stats) = chain_scan::candidates(files, &entries, &auth, sink, entry, None, true, limit, None);
+                let rank = |t: &str| match t {
+                    "confirmed" => 3,
+                    "structural" => 2,
+                    "heuristic" => 1,
+                    _ => 0,
+                };
+                if !min_tier.is_empty() {
+                    let want = rank(min_tier);
+                    chains.retain(|c| {
+                        rank(
+                            c["evidence"]["tier"]
+                                .as_str()
+                                .unwrap_or("heuristic"),
+                        ) >= want
+                    });
+                }
+                let funnel = json!({
+                    "returned": chains.len(),
+                    "by_tier": {
+                        "confirmed": chains.iter().filter(|c| c["evidence"]["tier"] == "confirmed").count(),
+                        "structural": chains.iter().filter(|c| c["evidence"]["tier"] == "structural").count(),
+                        "heuristic": chains.iter().filter(|c| c["evidence"]["tier"] == "heuristic").count(),
+                    },
+                    "killed_at": {
+                        "locus": stats.get("funnel_killed_locus").copied().unwrap_or(0),
+                        "symbol": stats.get("funnel_killed_symbol").copied().unwrap_or(0),
+                        "reach": stats.get("funnel_killed_reach").copied().unwrap_or(0),
+                        "guard": stats.get("funnel_killed_guard").copied().unwrap_or(0),
+                        "control": stats.get("funnel_killed_control").copied().unwrap_or(0),
+                        "argument": stats.get("funnel_killed_argument").copied().unwrap_or(0),
+                    },
+                    "passed": {
+                        "locus": stats.get("funnel_passed_locus").copied().unwrap_or(0),
+                        "symbol": stats.get("funnel_passed_symbol").copied().unwrap_or(0),
+                        "reach": stats.get("funnel_passed_reach").copied().unwrap_or(0),
+                        "guard": stats.get("funnel_passed_guard").copied().unwrap_or(0),
+                        "control": stats.get("funnel_passed_control").copied().unwrap_or(0),
+                    },
+                });
                 IntelEnvelope {
-                    data: json!({"schema": "chain-candidates/v1", "stats": stats, "chains": chains}),
+                    data: json!({"schema": "chain-candidates/v1", "funnel": funnel, "stats": stats, "chains": chains}),
                     provenance: vec![prov(".", 0, &id)],
                     uncertainty: Uncertainty::new("medium", &["call_graph_reachability"], 0),
                 }
@@ -3807,11 +3868,27 @@ pub fn audit_bundle(project: &Path) -> Result<Value, String> {
 /// `coverage_summary`（MCP/CLI 共用）：只给覆盖率摘要，强制作为审计流程第一步。
 pub fn coverage_summary_report(project: &Path) -> Result<Value, String> {
     let bundle = audit_bundle(project)?;
+    let cov = &bundle["coverage"];
+    let mut blindness: Vec<&str> = Vec::new();
+    if cov["method_routes"].as_u64().unwrap_or(0) == 0 {
+        blindness.push("endpoint_axis_no_routes");
+    }
+    if cov["dynamic_endpoint_registrations"].as_u64().unwrap_or(0) > 0 {
+        blindness.push("endpoint_axis_dynamic_registration");
+    }
+    if cov["chain_count"].as_u64().unwrap_or(0) == 0 {
+        blindness.push("auth_chain_missing");
+    }
+    if cov["index_truncated_at_limit"].as_bool().unwrap_or(false) {
+        blindness.push("index_truncated");
+    }
     Ok(json!({
         "project": bundle["project"].clone(),
         "files_indexed": bundle["files_indexed"].clone(),
         "coverage": bundle["coverage"].clone(),
         "worklist_size": bundle["worklist"].as_array().map(|a| a.len()).unwrap_or(0),
+        "blindness": blindness,
+        "blindness_meaning": "任一非空 ⇒ 对应轴不能用于『没找到=不存在』；endpoint_axis_dynamic_registration 表示存在运行时注册的 controller，端点表不完整",
     }))
 }
 
@@ -4019,6 +4096,7 @@ pub fn chain_candidates_report(
     entry: Option<&str>,
     vocab_path: Option<&str>,
     include_builtin_sinks: bool,
+    min_tier: Option<&str>,
 ) -> Result<Value, String> {
     let loaded = index::load_files(project);
     let id = index::build_id(&loaded.files);
@@ -4036,7 +4114,7 @@ pub fn chain_candidates_report(
         None => chain_vocab::load_vocab(project),
     };
     let vocab = vocab_owned.as_ref();
-    let (chains, stats) = chain_scan::candidates(
+    let (mut chains, stats) = chain_scan::candidates(
         &loaded.files,
         &entries,
         &auth,
@@ -4047,9 +4125,46 @@ pub fn chain_candidates_report(
         limit,
         Some(project),
     );
+    // 证据分层过滤（confirmed > structural > heuristic）；默认返回全部但附带 funnel 计数
+    let rank = |t: &str| match t {
+        "confirmed" => 3,
+        "structural" => 2,
+        "heuristic" => 1,
+        _ => 0,
+    };
+    if let Some(mt) = min_tier {
+        if !mt.is_empty() {
+            let want = rank(mt);
+            chains.retain(|c| rank(c["evidence"]["tier"].as_str().unwrap_or("heuristic")) >= want);
+        }
+    }
+    let funnel = json!({
+        "returned": chains.len(),
+        "by_tier": {
+            "confirmed": chains.iter().filter(|c| c["evidence"]["tier"] == "confirmed").count(),
+            "structural": chains.iter().filter(|c| c["evidence"]["tier"] == "structural").count(),
+            "heuristic": chains.iter().filter(|c| c["evidence"]["tier"] == "heuristic").count(),
+        },
+        "killed_at": {
+            "locus": stats.get("funnel_killed_locus").copied().unwrap_or(0),
+            "symbol": stats.get("funnel_killed_symbol").copied().unwrap_or(0),
+            "reach": stats.get("funnel_killed_reach").copied().unwrap_or(0),
+            "guard": stats.get("funnel_killed_guard").copied().unwrap_or(0),
+            "control": stats.get("funnel_killed_control").copied().unwrap_or(0),
+            "argument": stats.get("funnel_killed_argument").copied().unwrap_or(0),
+        },
+        "passed": {
+            "locus": stats.get("funnel_passed_locus").copied().unwrap_or(0),
+            "symbol": stats.get("funnel_passed_symbol").copied().unwrap_or(0),
+            "reach": stats.get("funnel_passed_reach").copied().unwrap_or(0),
+            "guard": stats.get("funnel_passed_guard").copied().unwrap_or(0),
+            "control": stats.get("funnel_passed_control").copied().unwrap_or(0),
+        },
+    });
     Ok(json!({
         "schema": "chain-candidates/v1",
         "files_indexed": loaded.files.len(),
+        "funnel": funnel,
         "stats": stats,
         "chains": chains,
     }))

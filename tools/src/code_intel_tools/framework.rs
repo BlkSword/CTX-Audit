@@ -2693,8 +2693,10 @@ pub(crate) fn jaxrs_http_method(content: &str, line: u32) -> Option<&'static str
 }
 
 /// 判定要素里"看起来像检查"的标记（与 `get_sanitizer_guards` 同族，但这里只用于**命中计数**）。
-pub(crate) const LOCUS_CHECK_TOKENS: [&str; 12] = [
-    "if ", "if(", ">=", "<=", "==", "!=", "sizeof", "assert", "return", "break", "continue", "switch",
+pub(crate) const LOCUS_CHECK_TOKENS: [&str; 22] = [
+    "if ", "if(", ">=", "<=", "==", "!=", "sizeof", "assert", "throw", "guard", "check", "validate",
+    "sanitiz", "allow", "deny", "forbid", "reject", "unauthorized", "forbidden", "permission",
+    "hasRole", "isAuthenticated",
 ];
 
 // ── 策略来源与路由声明的共用判定 ──────────────────────────────────────────────

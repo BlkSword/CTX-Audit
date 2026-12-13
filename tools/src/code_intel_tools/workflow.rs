@@ -161,6 +161,7 @@ pub fn audit_workflow_report(project: &Path, opts: &WorkflowOptions) -> Result<V
         None,
         None,
         true,
+        None,
     )?;
     let chains = chain_report["chains"].as_array().cloned().unwrap_or_default();
     // 只保留语义统计：`t_*_ms` 是耗时测量，会破坏同输入逐字节一致的确定性红线。

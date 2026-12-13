@@ -577,7 +577,7 @@ pub(crate) fn scan_sinks_with(
             &[
                 "Class.forName(",
                 "getDeclaredMethod(",
-                "getMethod(",
+                "getDeclaredMethods(",
                 "newInstance(",
                 "Module._load(",
                 "process.binding(",
@@ -651,7 +651,6 @@ pub(crate) fn scan_sinks_with(
             &[
                 "setHeader(",
                 "addHeader(",
-                "setContentType(",
                 "addCookie(",
                 "headers.set(",
                 "headers.append(",

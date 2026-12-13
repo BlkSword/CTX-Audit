@@ -21,6 +21,7 @@ pub async fn execute(
     no_builtin_vocab: bool,
     compare: Option<String>,
     limit: usize,
+    min_tier: Option<String>,
     output: String,
 ) -> Result<()> {
     let root = PathBuf::from(&path);
@@ -86,6 +87,7 @@ pub async fn execute(
         entry.as_deref(),
         vocab.as_deref(),
         !no_builtin_vocab,
+        min_tier.as_deref(),
     )
         .map_err(|e| miette!("{}", e))?;
     if output.eq_ignore_ascii_case("md") {
@@ -97,6 +99,20 @@ pub async fn execute(
                 stats.get("chains_found").and_then(|v| v.as_u64()).unwrap_or(0),
                 stats.get("sinks_reached").and_then(|v| v.as_u64()).unwrap_or(0),
             );
+            if let Some(f) = data.get("funnel") {
+                println!(
+                    "- 证据分层: confirmed {} / structural {} / heuristic {} · 淘汰: locus {} symbol {} reach {} guard {} control {} argument {}",
+                    f["by_tier"]["confirmed"].as_u64().unwrap_or(0),
+                    f["by_tier"]["structural"].as_u64().unwrap_or(0),
+                    f["by_tier"]["heuristic"].as_u64().unwrap_or(0),
+                    f["killed_at"]["locus"].as_u64().unwrap_or(0),
+                    f["killed_at"]["symbol"].as_u64().unwrap_or(0),
+                    f["killed_at"]["reach"].as_u64().unwrap_or(0),
+                    f["killed_at"]["guard"].as_u64().unwrap_or(0),
+                    f["killed_at"]["control"].as_u64().unwrap_or(0),
+                    f["killed_at"]["argument"].as_u64().unwrap_or(0),
+                );
+            }
         }
         println!("\n| ID | 入口 | auth | 汇 | 步数 | 不确定度 |");
         println!("|---|---|---|---|---|---|");
