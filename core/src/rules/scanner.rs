@@ -3038,6 +3038,38 @@ $upsql = Input::postStrVar('upsql', '');
         assert!(invalid.is_empty(), "以下规则 pattern 无法编译:\n{}", invalid.join("\n"));
     }
 
+    /// unsafe-redirect 规则语义回归：此前 YAML 双反斜杠导致 pattern 无法编译（规则静默失效）。
+    #[test]
+    fn test_unsafe_redirect_rule_patterns_match_and_guard() {
+        let rules = crate::rules::embedded::load_embedded_pattern_rules();
+        let rule = rules
+            .iter()
+            .find(|r| r.id == "unsafe-redirect")
+            .expect("embedded unsafe-redirect rule");
+        let patterns = rule.patterns.as_ref().expect("patterns");
+        for lp in patterns {
+            let re = compile_rule_regex(&lp.pattern)
+                .unwrap_or_else(|e| panic!("{} pattern 编译失败: {e}", lp.language));
+            let (pos, neg) = match lp.language.as_str() {
+                "java" => (
+                    "response.sendRedirect(request.getParameter(\"next\"));",
+                    "response.sendRedirect(\"/home\");",
+                ),
+                "javascript" => (
+                    "res.redirect(req.query.next);",
+                    "res.redirect(\"/home\");",
+                ),
+                "python" => (
+                    "return redirect(request.args.get(\"next\"))",
+                    "return redirect(\"/home\")",
+                ),
+                _ => continue,
+            };
+            assert!(re.is_match(pos), "{} 应命中: {pos}", lp.language);
+            assert!(!re.is_match(neg), "{} 不应命中: {neg}", lp.language);
+        }
+    }
+
     /// ReDoS 家族：**锚定的无限量词**（`\s*$`、` +$`、`[ \t]+$`、`^\n+|\n+$`）。
     ///
     /// 真实漏报驱动（漏洞版命中、修复版豁免）：

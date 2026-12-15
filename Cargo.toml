@@ -78,3 +78,9 @@ panic = "abort"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# 本地快速验证构建：无 LTO，产物在 target/fast/（不用于发布）。
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16

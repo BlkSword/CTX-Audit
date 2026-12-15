@@ -10,6 +10,20 @@ use crate::output::OutputFormat;
 use crate::terminal::TerminalRenderer;
 use miette::Result;
 
+/// 打开默认数据库并确保 schema 已初始化（幂等：CREATE TABLE IF NOT EXISTS + 迁移）。
+///
+/// 修复：此前 findings 命令直接连库但不建表，全新配置目录下 `findings list` 会报
+/// `no such table: findings`；initialize 幂等，可安全在每次命令入口调用。
+async fn open_db() -> Result<Database> {
+    let db = Database::with_default_path()
+        .await
+        .map_err(|e| miette::miette!("{}", e))?;
+    db.initialize()
+        .await
+        .map_err(|e| miette::miette!("{}", e))?;
+    Ok(db)
+}
+
 /// 列出漏洞
 pub async fn list(
     severity: Option<String>,
@@ -19,9 +33,7 @@ pub async fn list(
     output_format: &str,
 ) -> Result<()> {
     let mut renderer = TerminalRenderer::new();
-    let db = Database::with_default_path()
-        .await
-        .map_err(|e| miette::miette!("{}", e))?;
+    let db = open_db().await?;
 
     let findings = FindingQueries::list(
         db.pool(),
@@ -56,9 +68,7 @@ pub async fn list(
 /// 查看漏洞详情
 pub async fn view(id: String, output_format: &str) -> Result<()> {
     let mut renderer = TerminalRenderer::new();
-    let db = Database::with_default_path()
-        .await
-        .map_err(|e| miette::miette!("{}", e))?;
+    let db = open_db().await?;
 
     // 尝试按 ID 或 finding_id 查找
     let finding = if let Ok(id_num) = id.parse::<i64>() {
@@ -86,9 +96,7 @@ pub async fn view(id: String, output_format: &str) -> Result<()> {
 /// 更新漏洞状态
 pub async fn update(id: String, status: String, note: Option<String>) -> Result<()> {
     let mut renderer = TerminalRenderer::new();
-    let db = Database::with_default_path()
-        .await
-        .map_err(|e| miette::miette!("{}", e))?;
+    let db = open_db().await?;
 
     let finding_id = if let Ok(id_num) = id.parse::<i64>() {
         id_num
@@ -123,9 +131,7 @@ pub async fn update(id: String, status: String, note: Option<String>) -> Result<
 /// 删除漏洞
 pub async fn delete(id: String, confirm: bool) -> Result<()> {
     let mut renderer = TerminalRenderer::new();
-    let db = Database::with_default_path()
-        .await
-        .map_err(|e| miette::miette!("{}", e))?;
+    let db = open_db().await?;
 
     if !confirm {
         renderer.warning("请使用 --confirm 确认删除");
@@ -154,9 +160,7 @@ pub async fn delete(id: String, confirm: bool) -> Result<()> {
 /// 导出漏洞报告
 pub async fn export(output: String, format: String) -> Result<()> {
     let mut renderer = TerminalRenderer::new();
-    let db = Database::with_default_path()
-        .await
-        .map_err(|e| miette::miette!("{}", e))?;
+    let db = open_db().await?;
 
     let findings = FindingQueries::list(db.pool(), None, None, None, None)
         .await

@@ -92,3 +92,23 @@ fn test_scan_sarif_output() {
         assert!(content.contains("sarif") || content.contains("runs"));
     }
 }
+
+/// 测试 findings 在全新配置目录下可直接使用（首次运行自动建表）
+#[test]
+fn test_findings_fresh_db() {
+    let dir = std::env::temp_dir().join(format!("ctx-audit-findings-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = Command::new(cli_bin())
+        .args(["findings", "list"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("HOME", &dir)
+        .env("APPDATA", &dir)
+        .output()
+        .expect("Failed to run findings list");
+    let _ = std::fs::remove_dir_all(&dir);
+    if !output.status.success() {
+        eprintln!("stderr: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(output.status.success(), "findings list 在全新配置目录下应成功");
+}

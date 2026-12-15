@@ -206,4 +206,25 @@ CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
 - 产物在 `--out`（默认 `.ctx-audit/pipeline`）：各阶段原始输出 + `report.json` / `report.md`；
 - 退出码：`0` 完成；`2` gate 阻断；`3` 前置条件失败（如 ref 不存在）。
 
-同目录其他脚本：`cve-replay.sh`（CVE 回放记分卡）、`audit-history.sh` + `history-digest.mjs`（历史窗口）、`audit-metric.sh`（修复回放基线）。
+同目录其他脚本：`cve-replay.sh`（CVE 回放记分卡）、`audit-history.sh` + `history-digest.mjs`（历史窗口）、`audit-metric.sh`（修复回放基线）、`build-fast.sh`（本地快速构建，见下）。
+
+## 本地快速构建（build-fast.sh）
+
+`harness/bin/build-fast.sh` 是 `cargo` 的薄包装：从仓库任意目录调用都会先切到仓库根，参数原样透传给 `cargo`；检测到系统 sqlite3 开发库时跳过 bundled SQLite 的 C 编译。
+
+```bash
+# 本地快速验证：无 LTO，产物在 target/fast/（不用于发布）
+harness/bin/build-fast.sh build --profile fast
+
+# 常规 release 构建（thin LTO）
+harness/bin/build-fast.sh build --release
+
+# 运行全部测试
+harness/bin/build-fast.sh test --workspace
+
+# 发布/最终产物（fat LTO）
+harness/bin/build-fast.sh build --profile dist
+```
+
+- **检测逻辑**：`pkg-config --exists sqlite3` 成功（已安装 `pkg-config` 与系统 sqlite3 开发库，如 Debian/Ubuntu 的 `libsqlite3-dev`）时导出 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`，让 `libsqlite3-sys` 链接系统 SQLite、跳过 bundled SQLite 的 C 编译（即使 bundled feature 开启也优先走 pkg-config）；否则不设置该变量，回落 bundled 编译，保持可移植。
+- **profile 分工**：`[profile.fast]` 继承 `release` 但关闭 LTO，仅用于本地验证；`--release`（thin LTO）用于日常构建与分发前的 smoke 验证；`--profile dist`（fat LTO）用于发布/最终产物。Cargo 中 `--release` 与 `--profile` 互斥，`--profile fast` 已继承 `release`，不要叠加 `--release`。

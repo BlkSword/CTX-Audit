@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,8 +20,8 @@ use crate::scanning::ScanResult;
 /// 缓存文件常量
 pub const SCAN_CACHE_FILE: &str = "scan_cache.bin";
 pub const SCAN_CACHE_MANIFEST: &str = "scan_cache_manifest.json";
-/// 缓存格式版本：2 = bincode 序列化 + zstd 压缩
-pub const SCAN_CACHE_FORMAT_VERSION: u32 = 2;
+/// 缓存格式版本：3 = bincode 序列化 + gzip(flate2) 压缩
+pub const SCAN_CACHE_FORMAT_VERSION: u32 = 3;
 
 /// 单个文件在缓存清单中的元数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,13 +95,11 @@ pub fn load_scan_result(
     }
 
     let compressed = fs::read(&cache_path).ok()?;
-    let data = match zstd::decode_all(compressed.as_slice()) {
-        Ok(d) => d,
-        Err(e) => {
-            log::warn!("[ScanCache] 解压缓存失败：{}，将重新扫描", e);
-            return None;
-        }
-    };
+    let mut data = Vec::new();
+    if let Err(e) = flate2::read::GzDecoder::new(compressed.as_slice()).read_to_end(&mut data) {
+        log::warn!("[ScanCache] 解压缓存失败：{}，将重新扫描", e);
+        return None;
+    }
     match bincode::deserialize::<ScanResult>(&data) {
         Ok(result) => {
             log::info!("[ScanCache] 命中缓存：{} 个 finding", result.findings.len());
@@ -144,8 +143,13 @@ pub fn save_scan_result(
 
     let bytes = bincode::serialize(scan_result)
         .map_err(|e| format!("序列化扫描结果失败: {}", e))?;
-    let compressed =
-        zstd::encode_all(bytes.as_slice(), 0).map_err(|e| format!("压缩缓存失败: {}", e))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(bytes.as_slice())
+        .map_err(|e| format!("压缩缓存失败: {}", e))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("压缩缓存失败: {}", e))?;
     fs::write(&cache_path, compressed).map_err(|e| format!("写入缓存文件失败: {}", e))?;
 
     log::info!(
@@ -355,6 +359,14 @@ mod cache_roundtrip_tests {
         let cache_dir = tmp.join("cache");
         let result = sample_result();
         save_scan_result(&cache_dir, &project, &result, "rules-hash", "opts-hash").unwrap();
+
+        // 校验缓存文件为 gzip 格式（魔数 0x1f 0x8b），确认由 flate2 压缩
+        let raw = fs::read(cache_dir.join(SCAN_CACHE_FILE)).unwrap();
+        assert_eq!(
+            &raw[..2],
+            &[0x1f, 0x8b],
+            "cache file should be gzip-compressed"
+        );
 
         let loaded = load_scan_result(&cache_dir, &project, "rules-hash", "opts-hash");
         assert!(loaded.is_some(), "bincode cache should roundtrip");

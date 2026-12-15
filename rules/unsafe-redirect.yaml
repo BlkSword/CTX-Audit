@@ -11,9 +11,9 @@ language: all
 name: Unsafe Redirect Detection
 patterns:
   - language: java
-    pattern: (?i)(sendRedirect\\s*\\(|\\.forward\\s*\\()).*\\b(?:request|param|input)\\b
+    pattern: (?i)(sendRedirect\s*\(|\.forward\s*\().*\b(?:request|param|input)\b
   - language: javascript
-    pattern: (?i)(location\\.href\\s*=|window\\.location\\s*=|response\\.redirect\\s*\\()).*(?:req\\.|\\brequest\\b|\\bparam\\b|\\binput\\b)
+    pattern: (?i)(location\.href\s*=|window\.location\s*=|(?:res|response)\.redirect\s*\().*(?:req\.|\brequest\b|\bparam\b|\binput\b)
   - language: python
-    pattern: (?i)(redirect\\s*\\(|HttpResponseRedirect\\s*\\()).*\\b(?:request|param|input)\\b
+    pattern: (?i)(redirect\s*\(|HttpResponseRedirect\s*\().*\b(?:request|param|input)\b
 severity: high
