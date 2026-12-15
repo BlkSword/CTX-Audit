@@ -1259,15 +1259,55 @@ impl AttackSurfaceMapper {
     }
 
     /// 检测项目是否有全局认证中间件（Flask before_request / Express app.use(auth) / Django MIDDLEWARE）
+/// Java 全局鉴权门：Shiro 过滤链把 `/**` 交给 user/authc，或 Spring Security
+/// `anyRequest().authenticated()`。 这类 Shiro 项目此前不识别 → 全部端点被误报
+/// UnauthenticatedEndpoint（实测 306 路由 → 328 条误报）。
+fn java_has_global_auth_gate(content: &str) -> bool {
+    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    let lower = compact.to_ascii_lowercase();
+    // Shiro: filterChainDefinitionMap.put("/**", "user,...")（anon 不算）
+    if lower.contains("filterchaindefinitionmap") || lower.contains("shirofilterfactorybean") {
+        if let Some(idx) = lower.find("put(\"/**\"") {
+            let rest = &lower[idx + "put(\"/**\"".len()..];
+            let rest = rest.trim_start_matches(',');
+            if let Some(after) = rest.strip_prefix('"') {
+                let filter: String = after.chars().take_while(|c| *c != '"').collect();
+                let has_auth = filter.split(',').any(|f| {
+                    let t = f.trim();
+                    t == "user"
+                        || t == "authc"
+                        || t == "auth"
+                        || t == "authenticated"
+                        || t.starts_with("authc")
+                        || t.starts_with("auth")
+                        || t.contains("jwt")
+                        || t.contains("token")
+                });
+                if has_auth {
+                    return true;
+                }
+            }
+        }
+    }
+    // Spring Security: anyRequest().authenticated() / hasRole / access
+    lower.contains("anyrequest().authenticated()")
+        || lower.contains("anyrequest().hasrole(")
+        || lower.contains("anyrequest().hasanyauthority(")
+        || lower.contains("anyrequest().access(")
+}
+
     pub fn has_global_auth_middleware(project_path: &Path) -> bool {
         if let Ok(entries) = walk_project(project_path) {
             for file_path in entries {
                 let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
                 // 只检查 Python、JS 和 Go 文件
-                if !matches!(ext, "py" | "js" | "ts" | "jsx" | "tsx" | "go") {
+                if !matches!(ext, "py" | "js" | "ts" | "jsx" | "tsx" | "go" | "java") {
                     continue;
                 }
                 if let Ok(content) = std::fs::read_to_string(&file_path) {
+                    if ext == "java" && Self::java_has_global_auth_gate(&content) {
+                        return true;
+                    }
                     let lower = content.to_lowercase();
                     // Flask: before_request + login_required / authenticate
                     if ext == "py" && lower.contains("before_request") {

@@ -11,16 +11,40 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 /// 需要识别的属性/调用形式：(needle, kind, context_hint)
-const ATTR_SINKS: [(&str, &str, &str); 8] = [
+const ATTR_SINKS: [(&str, &str, &str); 11] = [
     ("v-html", "xss", "template_attr"),
     (":href", "url_binding", "template_attr"),
     (":src", "url_binding", "template_attr"),
     ("v-bind:href", "url_binding", "template_attr"),
+    ("th:utext", "xss", "template_attr"),
+    ("th:href", "url_binding", "template_attr"),
+    ("th:src", "url_binding", "template_attr"),
     ("dangerouslySetInnerHTML", "xss", "jsx_attr"),
     ("innerHTML", "xss", "script"),
     ("document.write(", "xss", "script"),
     ("insertAdjacentHTML", "xss", "script"),
 ];
+
+/// 查找属性名，跳过 Thymeleaf 的 th:href / th:src（不能被 Vue 的 :href / :src 误匹配）。
+fn find_attr(line: &str, attr: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(attr) {
+        let pos = from + rel;
+        if attr == ":href" || attr == ":src" {
+            // 跳过命名空间属性（th:href、xlink:href）与 v-bind 前缀；只认独立的 Vue 简写 :href/:src
+            let prev = line[..pos].chars().last();
+            let prefixed = prev
+                .map(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == ':')
+                .unwrap_or(false);
+            if prefixed {
+                from = pos + attr.len();
+                continue;
+            }
+        }
+        return Some(pos);
+    }
+    None
+}
 
 const SANITIZERS: [&str; 12] = [
     "sanitizeHtml",
@@ -59,6 +83,10 @@ fn is_literal_expr(expr: &str) -> bool {
     }
     if t.contains("{{") || t.contains("${") {
         return false;
+    // Thymeleaf 静态链接表达式 @{/path}（不含 ${} 变量）视为常量
+    if t.starts_with("@{") {
+        return true;
+    }
     }
     let inner = t.trim_matches('"').trim_matches('\'');
     if inner.len() != t.len() {
@@ -70,7 +98,7 @@ fn is_literal_expr(expr: &str) -> bool {
 
 /// 取属性名之后的取值文本：支持 `attr="..."`、`attr={'...'}`、`attr={{...}}`、`attr={"..."}`。
 fn attr_value(line: &str, attr: &str) -> Option<String> {
-    let pos = line.find(attr)?;
+    let pos = find_attr(line, attr)?;
     let mut rest = &line[pos + attr.len()..];
     rest = rest.trim_start();
     if !rest.starts_with('=') {
@@ -150,8 +178,28 @@ fn scan_line(line: &str, in_script: bool, mustache_ok: bool) -> Vec<(String, Str
             continue;
         }
         let Some(v) = attr_value(line, needle) else { continue };
+        // Thymeleaf 静态链接 @{/css/x.css} 不是用户输入；只有含 ${} 才是动态绑定
+        if (*needle == "th:href" || *needle == "th:src") && v.trim().starts_with("@{") && !v.contains("${") {
+            continue;
+        }
         let ctx = if *hint == "script" { "script" } else { hint };
         out.push((kind.to_string(), needle.to_string(), v, ctx.to_string()));
+    }
+    // Thymeleaf 非转义内联：[(${expr})]（[[]] 默认转义，[(...)] 才是不转义）
+    if !in_script {
+        let mut rest = line;
+        while let Some(a) = rest.find("[(${") {
+            let after = &rest[a + 3..];
+            if let Some(b) = after.find(")]") {
+                let expr = after[..b].trim().to_string();
+                if !expr.is_empty() {
+                    out.push(("xss".to_string(), "[(${".to_string(), expr, "template_inline".to_string()));
+                }
+                rest = &after[b + 2..];
+            } else {
+                break;
+            }
+        }
     }
     // JSX 花括号属性：href={x} / src={x}（仅在非脚本区或 JSX 文件里出现）
     for (needle, kind) in [("href={", "url_binding"), ("src={", "url_binding")] {
@@ -289,4 +337,31 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
         "items": candidates,
         "note": "模板/前端 sink 证据面：模板识别为轻量解析（script/模板区、属性、插值），非完整模板 AST",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thymeleaf_attrs_are_not_confused_with_vue() {
+        // 静态 th:href / th:src 不应报
+        let l1 = r#"<link th:href="@{/css/x.css}" rel="stylesheet">"#;
+        assert!(scan_line(l1, false, false).is_empty(), "static th:href should be skipped");
+        // 动态 th:href 要报 url_binding
+        let l2 = r#"<a th:href="${url}">x</a>"#;
+        let h2 = scan_line(l2, false, false);
+        assert!(h2.iter().any(|h| h.0 == "url_binding" && h.1 == "th:href"), "dynamic th:href should be reported: {h2:?}");
+        // th:utext 是非转义输出，要报 xss
+        let l3 = r#"<div th:utext="${content}"></div>"#;
+        let h3 = scan_line(l3, false, false);
+        assert!(h3.iter().any(|h| h.0 == "xss" && h.1 == "th:utext"), "th:utext should be reported: {h3:?}");
+        // 非转义内联 [(${...})]
+        let l4 = r#"<span>[(${content})]</span>"#;
+        let h4 = scan_line(l4, false, false);
+        assert!(h4.iter().any(|h| h.0 == "xss" && h.1 == "[(${"), "unescaped inline should be reported: {h4:?}");
+        // xlink:href 是 SVG 命名空间属性，不是 Vue 的 :href
+        let l5 = r##"<use xlink:href="#icon"/>"##;
+        assert!(scan_line(l5, false, false).is_empty(), "xlink:href should be skipped");
+    }
 }

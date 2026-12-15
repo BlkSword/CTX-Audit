@@ -856,11 +856,15 @@ fn request_sourced(sink_expr: &str, sink_def_sig: &str, context: &str, steps: &[
 /// 去掉字符串字面量（双引号/单引号），用于判断实参是否"纯字面量"。
 fn strip_string_literals(s: &str) -> String {
     let mut out = String::new();
+    let mut chars = s.chars();
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    while let Some(c) = chars.next() {
         match quote {
             Some(q) => {
-                if c == q {
+                // 字符串内的反斜杠转义：`\"` 不结束字面量（如 Content-Disposition 里的引号）
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == q {
                     quote = None;
                 }
             }
@@ -881,8 +885,17 @@ fn split_top_args(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in s.char_indices() {
         if let Some(q) = quote {
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
             if c == q {
                 quote = None;
             }
@@ -908,8 +921,17 @@ fn first_call_args(expr: &str) -> Option<&str> {
     let open = expr.find('(')?;
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in expr[open..].char_indices() {
         if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
             if c == q {
                 quote = None;
             }
@@ -2939,5 +2961,22 @@ mod guard_block_tests {
         // 守卫在 else 分支、汇在 if/else 之后：if 为真时不经过守卫。
         let src = "fn f() {\n    if (a) {\n        log();\n    } else {\n        guard();\n    }\n    sink();\n}\n";
         assert!(!dominates(src, 4, 6));
+    }
+}
+
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    #[test]
+    fn test_escaped_quotes_are_literal() {
+        assert!(arg_is_constant("\"attachment; filename=\\\"report.zip\\\"\""));
+        assert!(constant_sink_argument(
+            "header_injection",
+            "response.setHeader(\"Content-Disposition\", \"attachment; filename=\\\"report.zip\\\"\");"
+        ));
+        assert!(!constant_sink_argument("header_injection", "response.addHeader(\"X\", userInput);"));
+        assert!(!constant_sink_argument("header_injection", "response.addHeader(\"Content-Length\", \"\" + data.length);"));
     }
 }

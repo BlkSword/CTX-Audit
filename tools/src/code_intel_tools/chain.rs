@@ -741,6 +741,10 @@ pub(crate) fn scan_sinks_with(
                         if *kind == "ssrf" && browser_side {
                             continue;
                         }
+                        // 浏览器侧 JS 的 JSON.parse 是前端解析（不是服务端反序列化）：避免静态库刷出假 deserialize 链
+                        if *kind == "deserialize" && browser_side {
+                            continue;
+                        }
                         if pats.iter().any(|p| raw.contains(p)) {
                             // module_access 只收动态键：`moduleExports['*']` 常量键、
                             // `name = metadata[NAME]` 纯赋值都不是动态取值
