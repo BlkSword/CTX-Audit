@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { Aim, Filter, Lock, SetUp, Setting, Share, Tickets } from '@element-plus/icons-vue'
 import { useWorkspaceStore } from '../store'
 
 const store = useWorkspaceStore()
@@ -11,7 +12,7 @@ const router = useRouter()
  * Navigation is grouped by who opens the console:
  *   audit  - a person or agent reviewing a code base (the main product)
  *   ci     - a PR gate consumer, which never runs an audit
- *   runtime- the agent route and the raw capability surface (setup/debug)
+ *   runtime- console settings and the raw capability surface (setup/debug)
  * Views that only differ in how the same data is sliced are tabs, not
  * entries: payload is a tab of chains, report is a tab of gate.
  */
@@ -19,21 +20,22 @@ const nav = [
   {
     group: '审计',
     items: [
-      { name: 'overview', label: '关系图谱', icon: 'Share' },
-      { name: 'coverage', label: '覆盖与待审', icon: 'Aim' },
-      { name: 'chains', label: '候选链', icon: 'Share', tabs: ['chains', 'payload'] },
-      { name: 'sessions', label: '审计会话', icon: 'Tickets' },
+      { name: 'overview', label: '关系图谱', icon: Share },
+      { name: 'coverage', label: '覆盖与待审', icon: Aim },
+      { name: 'chains', label: '候选链', icon: Share, tabs: ['chains', 'payload'] },
+      { name: 'surfaces', label: '证据面', icon: Filter },
+      { name: 'sessions', label: '审计会话', icon: Tickets },
     ],
   },
   {
     group: 'CI / PR',
-    items: [{ name: 'gate', label: '漂移闸门', icon: 'Lock', tabs: ['gate', 'report'] }],
+    items: [{ name: 'gate', label: '漂移闸门', icon: Lock, tabs: ['gate', 'report'] }],
   },
   {
     group: '运行时',
     items: [
-      { name: 'settings', label: '设置', icon: 'Setting' },
-      { name: 'actions', label: '能力动作', icon: 'SetUp' },
+      { name: 'settings', label: '设置', icon: Setting },
+      { name: 'actions', label: '能力动作', icon: SetUp },
     ],
   },
 ]

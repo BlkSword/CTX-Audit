@@ -1,10 +1,17 @@
 /**
- * Console settings: one document, two levels, four sections.
+ * Console settings: one document, two levels, two sections.
  *
  * The console has two things worth configuring: the engine's budgets, and its
- * own cache and concurrency. They live in one document with one precedence
- * rule -- global, then the workspace -- because a page that saves settings in
- * two shapes is a page whose settings eventually disagree with themselves.
+ * own cache and timeout. They live in one document with one precedence rule --
+ * global, then the workspace -- because a page that saves settings in two
+ * shapes is a page whose settings eventually disagree with themselves.
+ *
+ * Every field here is wired to something the server actually does: engineEnv()
+ * is passed to every CLI spawn, binary overrides the engine executable, and
+ * cacheTtlMs / runTimeoutMs drive the result cache and child-process timeout.
+ * Fields that no longer have a consumer (the removed LLM route, the agent
+ * launcher, read-only MCP toggles, an unimplemented parallel limit) are not
+ * carried here: a setting that does nothing is worse than no setting.
  *
  * Every writer strips blanks instead of storing them: a form that submits an
  * empty field is clearing nothing, and overwriting a working value with "" is
@@ -15,26 +22,25 @@ import { join } from 'node:path'
 
 export const SECTIONS = {
   engine: {
-    readOnly: true,
     maxToolBytes: 65536,
-    indexMaxFiles: 2000,
+    // Aligns with the engine default in tools/src/code_intel_tools.rs (MAX_FILES = 20_000).
+    indexMaxFiles: 20000,
     verifyDir: '',
     binary: '',
   },
   console: {
     cacheTtlMs: 120000,
     runTimeoutMs: 1800000,
-    maxParallelRuns: 4,
   },
 }
 
 /** Fields a client may write, per section. Anything else is ignored. */
 const WRITABLE = {
-  engine: ['readOnly', 'maxToolBytes', 'indexMaxFiles', 'verifyDir', 'binary'],
-  console: ['cacheTtlMs', 'runTimeoutMs', 'maxParallelRuns'],
+  engine: ['maxToolBytes', 'indexMaxFiles', 'verifyDir', 'binary'],
+  console: ['cacheTtlMs', 'runTimeoutMs'],
 }
 
-const NUMERIC = new Set(['maxToolBytes', 'indexMaxFiles', 'cacheTtlMs', 'runTimeoutMs', 'maxParallelRuns']);
+const NUMERIC = new Set(['maxToolBytes', 'indexMaxFiles', 'cacheTtlMs', 'runTimeoutMs']);
 
 export function createSettingsStore(options) {
   const stateDir = options.stateDir
@@ -80,7 +86,6 @@ export function createSettingsStore(options) {
     }
     const text = String(value).trim()
     if (!text) return ''
-    if (key === 'apiKey' && (text === 'null' || text === 'undefined')) return ''
     return text
   }
 

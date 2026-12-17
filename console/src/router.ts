@@ -2,8 +2,8 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 
 /**
  * Hash history keeps the console working under both mounts: the standalone
- * server serves it at `/`, the editor plugin mounts it at `/console`, and a
- * history-mode router would need server-side rewrites in both.
+ * server serves it at `/`, the DSH plugin mounts it at `/ctx-audit-console/`,
+ * and a history-mode router would need server-side rewrites in both.
  */
 export const router = createRouter({
   history: createWebHashHistory(),
@@ -51,6 +51,12 @@ export const router = createRouter({
           meta: { title: '载荷档位' },
         },
         {
+          path: 'surfaces',
+          name: 'surfaces',
+          component: () => import('./views/SurfacesView.vue'),
+          meta: { title: '证据面' },
+        },
+        {
           path: 'actions',
           name: 'actions',
           component: () => import('./views/ActionsView.vue'),
@@ -74,9 +80,6 @@ export const router = createRouter({
           component: () => import('./views/SettingsView.vue'),
           meta: { title: '设置' },
         },
-        // The old '审计助手' page posted to endpoints that never existed and
-        // duplicated what the Agent runtime page does for real; its job (send a
-        // brief, read the reply) now lives on that page.
       ],
     },
   ],

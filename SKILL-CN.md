@@ -1,6 +1,6 @@
 # CTX-Audit LLM 协作审计 Skill（中文版）
 
-> 定位：**面向 Agent/LLM 的确定性安全事实层与 PR 漂移闸门**。默认面为 28 个高阶工具 + 3 个基础工具（共 31 个）；符号跳转/调用层级等通用代码智能位于 `--legacy-tools` 面。
+> 定位：**面向 Agent/LLM 的确定性安全事实层与 PR 漂移闸门**。默认面为 28 个高阶工具 + 3 个基础工具（共 31 个；只读模式 29 个）；符号跳转/调用层级等通用代码智能位于 `--legacy-tools` 面。
 
 你是安全审计专家。在本流程中 CTX-Audit 是**证据供给方**：它输出确定性的代码拓扑与局部上下文原文，
 并如实陈述自己的不确定度。**判定由你完成。** 英文版见 [SKILLS.md](SKILLS.md)。
@@ -34,7 +34,7 @@
 | 启动 | `ctx-audit mcp`（stdio JSON-RPC，一行一个请求） |
 | **项目根** | **启动该进程时的工作目录**。没有 `--project` 参数；所有 `file` 参数都相对它 |
 | 必须先扫描吗 | **不需要**。证据工具按需建立索引：首次调用返回 `index.hit_source=miss` + `build_ms` + `files_indexed`；索引落盘复用；改完代码传 `refresh: true` |
-| 默认工具面 | **31 个** = 28 个高阶工具 + `read_file` / `list_files` / `finish_analysis`。旧细粒度工具面（符号跳转/调用层级/数据流等）需 `--legacy-tools` |
+| 默认工具面 | **31 个** = 28 个高阶工具 + `read_file` / `list_files` / `finish_analysis`；`--read-only` 注册 **29 个**（剔除写工具 `report_finding` / `finish_analysis`）。旧细粒度工具面（符号跳转/调用层级/数据流等）需 `--legacy-tools` |
 | 谁判定 | 你。finding 是候选，每条结论都必须追溯到工具输出 |
 | 动态验证（可选） | `verify_payload` 支持 sql/ssrf/path/command/template/deserialize/xss/jndi，按扩展名分派 Python/Node/Java；需设置 `CTX_AUDIT_VERIFY_DIR` 指向白名单 fixture 目录；Java 另可给 `CTX_AUDIT_VERIFY_CLASSPATH`。默认关闭，不是沙箱 |
 
@@ -249,10 +249,11 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 
 ## 7. 工具清单（29 个只读工具）
 
-`ctx-audit mcp --read-only` 注册 29 个；完整面 31 个（多 `report_finding` / `finish_analysis`）。
-**表外的名字不存在**——旧文档里的 `get_project_index` / `get_symbol_definition` /
+`ctx-audit mcp --read-only` 注册 29 个（27 个高阶只读 + 2 个基础只读：`read_file` / `list_files`）；完整面 31 个 = 28 个高阶 + 3 个基础（`read_file` / `list_files` / `finish_analysis`），即再多 `report_finding` 与 `finish_analysis` 两个写工具。
+**表外的名字不在默认面**——旧文档里的 7 个遗留细粒度工具（`get_project_index` / `get_symbol_definition` /
 `get_symbol_references` / `get_call_hierarchy` / `get_dataflow_path` / `get_incremental_status` /
-`security_scan` / `query_callers` / `get_code_context` / `check_sanitizer` 都**已移出默认面**。
+`get_security_baseline`）需 `--legacy-tools` 才注册；更旧的 `security_scan` / `query_callers` /
+`get_code_context` / `check_sanitizer` 等名字则完全不注册。下表 A–G 列出 27 个高阶只读工具，基础/写工具单独列在表末，合计覆盖 29 个只读与 31 个完整工具名。
 
 **A. 开局与覆盖**
 
@@ -273,8 +274,6 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 | `trace_params` | `file` | `line` | ~1.2KB |
 | `get_sanitizer_guards` | `file` | `line` | ~0.4KB |
 | `get_framework_context` | `file` | `handler` | ~1.6KB |
-| `read_file` | `file_path` | `start_line` `end_line` | — |
-| `list_files` | — | `path` `pattern` | — |
 
 **C. 链与可达**
 
@@ -302,13 +301,36 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 | `audit_workflow` | — | `triage_limit` `chain_limit` `deep_limit` `stop_after` | 10–18KB |
 | `autopilot` | — | `budget`(1–20) `verify` `poc` | ~3.3KB |
 | `poc_package` | `chain_id` 或 `entry_*`+`sink_*` | — | ~3.7KB |
-| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` | 0.9–? KB |
+| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` | 0.9KB+ |
 
 **F. 候选源**
 
 | 工具 | 必填 | 可选 | 典型成本 |
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 1–23KB |
+
+**G. 证据面与版本归因面**
+
+| 工具 | 必填 | 可选 | 典型成本 |
+|---|---|---|---|
+| `template_sinks` | — | `limit`(400；0=全部) | —（未纳入 2026-11 三列实测） |
+| `authz_candidates` | — | `limit`(400；0=全部) | —（未纳入 2026-11 三列实测） |
+| `drift_signals` | `base` `head` | `limit`(20；0=实现默认) | —（未纳入 2026-11 三列实测） |
+
+`template_sinks` 与 `authz_candidates` 是**证据面，不是结论**。`template_sinks` 覆盖模板/前端 sink（`.vue` / `.html` / `.tsx` / `.jsx` / `.svelte` 与模板文件），按 `evidence.tier`（`structural` / `heuristic`）分层，只对非逃逸插值报 XSS；它是轻量模板解析，不是模板 AST。`authz_candidates` 报告「路径参数 × 按 id 取对象 × 缺归属/作用域线索」的 handler，`tier=heuristic`；没有角色矩阵或归属模型，0 命中不等于无越权。`drift_signals` 对比两棵源码树（`base` / `head`，相对 project 根解析或绝对路径；路径不存在直接报错）的候选链信号集合，返回 `removed` / `introduced` / `persisting` 与 `proximity`；`removed` 是 CVE/修复回放最强的信号。
+
+三者都是**默认 MCP 面里的工具**（完整 31 个与只读 29 个都包含），**不是 CLI-only**；各自与对应 CLI 子命令共用实现：`ctx-audit ui`（模板 sink）、`ctx-audit authz`（越权/IDOR 候选）、`ctx-audit drift-signals <BASE> <HEAD>`（版本归因）。一键 CLI 流水线 `harness/bin/pipeline.sh` 依次跑 coverage → chains → ui → authz → scan → gate → history → drift → report。
+
+**基础与写工具**
+
+| 工具 | 必填 | 可选 | 典型成本 |
+|---|---|---|---|
+| `read_file` | `file_path` | `start_line` `end_line` | —（基础；只读） |
+| `list_files` | — | `path` `pattern` | —（基础；只读） |
+| `report_finding` | `title` `description` `severity` `file_path` `line_number` | — | **写**（高阶；仅完整面） |
+| `finish_analysis` | `summary` `findings_count` | — | **写**（基础；仅完整面） |
+
+`read_file` / `list_files` 是 2 个基础只读工具；`report_finding` 是唯一的高阶写工具，`finish_analysis` 是基础写工具，二者在 `--read-only` 下都不注册。
 
 **`get_framework_context` 的判读口径见 §3.4**（覆盖判定取值、`global_scope`、`coverage_caveat`、
 `csrf`、三个并列保护面、语言边界）。

@@ -1,11 +1,11 @@
 ---
 name: ctx-audit-auditor
-description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做安全审计、CVE 回放、漏洞判定或输出结构化 JSON 时使用。给出引擎能力边界、26 个 MCP 工具的成本与用法、取证主流程、判定与输出契约。
+description: CTX-Audit 审计 skill（v3）。当任务要求对真实项目做安全审计、CVE 回放、漏洞判定或输出结构化 JSON 时使用。给出引擎能力边界、完整 31 个 / 只读 29 个 MCP 工具的成本与用法、取证主流程、判定与输出契约。
 ---
 
-# CTX-Audit 审计 skill（v3，2026-12-13）
+# CTX-Audit 审计 skill（v3，2026-12-17）
 
-> v3 变化：新增 `ui` / `authz` / `drift-signals` 三个静态面命令与 `harness/bin/pipeline.sh` 一键流水线；候选链证据字段（tier/killed_at/guard_may_bypass）与汇本体（17 类）同步；CVE 回放基准 5 例。
+> v3 变化（2026-12-17 同步）：默认 MCP 面 = 完整 **31 个**工具（28 个高阶 + 3 个基础：`read_file` / `list_files` / `finish_analysis`）；只读模式 **29 个**（剔除 `report_finding` / `finish_analysis`）。`template_sinks` / `authz_candidates` / `drift_signals` 已升为 MCP 工具（CLI 仍有 `ui` / `authz` / `drift-signals` 子命令），`harness/bin/pipeline.sh` 一键流水线不变；候选链证据字段（tier/killed_at/guard_may_bypass）与汇本体（18 类）同步；CVE 回放基准 7 例。运行时为 DSH 插件 `@local/ctx-audit-web` + 预设 `ctx-audit`（见 §10.1）；索引默认上限 20000。
 > 本文件是 agent 的**执行手册**，不是引擎说明书。它回答三件事：
 > **先做哪一步、每步花多少预算、什么证据才算数。**
 > 数据来自 2026-11 对 658 文件 Spring（mall）与 285 文件 Go（gokapi）的实测。
@@ -54,14 +54,14 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 | T2 | Python（FastAPI/Flask/Django） | 端点与守卫可用；候选链较弱 |
 | T3 | Go / PHP / .NET / Laravel | **只枚举端点与汇**，包装器/中间件常解析不了；候选基本不可用 |
 | — | C/C++/Rust | 只有规则与局部证据，无端点轴 |
-| **模板面** | `.vue` / `.html` / `.tsx` / `.jsx` / `.svelte` / `.hbs` 等 | 有 `ui` 轻量证据面（属性/插值/sanitizer/非逃逸判定，2026-12 起）；**仍非模板 AST**：组件作用域、运行时表达式、CSP 不解析，复杂模板仍需人工读 |
+| **模板面** | `.vue` / `.html` / `.tsx` / `.jsx` / `.svelte` / `.hbs` 等 | 有 `template_sinks` / `ui` 轻量证据面（属性/插值/sanitizer/非逃逸判定，2026-12 起）；**仍非模板 AST**：组件作用域、运行时表达式、CSP 不解析，复杂模板仍需人工读 |
 
 ---
 
-## 2. 工具面：29 个只读工具
+## 2. 工具面：完整 31 个 / 只读 29 个
 
-`ctx-audit mcp --read-only` 注册 26 个工具（完整 28 个里剔除 `report_finding` / `finish_analysis`）。
-**表外的工具名不存在**，不要照抄旧文档。
+完整面 `ctx-audit mcp` 注册 **31 个**工具（28 个高阶 + 3 个基础：`read_file` / `list_files` / `finish_analysis`）；`ctx-audit mcp --read-only` 注册 **29 个**只读工具，剔除写工具 `report_finding` 与 `finish_analysis`。DSH 预设 `ctx-audit` 的 MCP 行挂的是 `mcp --read-only`，默认会话看到 29 个只读工具（`mcp__ctxaudit__*`）。
+**表外的工具名不存在**，不要照抄旧文档；遗留细粒度工具（见 §2.5）默认不注册，也不要按旧文档去调 `get_project_index` 等遗留工具——默认面会直接拒绝。
 
 ### 2.1 成本表（实测，单次响应字符数）
 
@@ -96,6 +96,8 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 | `audit_workflow` | 10,390 | 17,819 | — | `*_limit` `stop_after` |
 | `candidate_chains limit=5` | 10,719 | 10,390 | 10,911 | `limit`（约 **1.5–2KB/链**，与项目规模无关） |
 | `get_project_routes full` | — | 26,372 | 36,000（截断） | 只在需要拦截器/链证据时 |
+
+> 2026-12 新增的 3 个静态/漂移面工具（`template_sinks` / `authz_candidates` / `drift_signals`）未纳入上表三列实测；三者都接受 `limit`（前两个默认 400，`drift_signals` 默认 20；`0` 在 `template_sinks` / `authz_candidates` 表示全部，在 `drift_signals` 回落到实现默认 20，均不静默截断），大项目先用小 `limit` 探路。
 
 **从表里能读出的四条规则**：
 
@@ -159,11 +161,20 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 | `autopilot` | `budget`(1–20) `verify` `poc` | 预算内自主循环，带决策 trace |
 | `poc_package` | `chain_id` 或 `entry_*`+`sink_*` | Mermaid 拓扑 + 请求骨架 + Guard Gap + 修复建议 |
 | `pr_drift_gate` | `base` `head` `light` `strict_sinks` | PR 漂移判决（block 时 exit_code=2） |
+| `report_finding` | `title` `description` `severity` `file_path` `line_number` | **写工具**：登记一条 finding（引擎按写操作分级，只在完整面且非 `--read-only` 时挂载；默认审计预设没有它） |
+| `finish_analysis` | `summary` `findings_count` | **写工具**：结束分析并回执总结（`--read-only` 同样剔除）；结论按 §6 直接输出即可 |
 
-**F. 候选源**
+**F. 候选源与静态证据面**
 | 工具 | 关键参数 | 用途 |
 |---|---|---|
 | `scan_code` | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 传统 SAST 候选集 |
+| `template_sinks` | `limit`(400；0=全部) | **模板/前端 sink 证据面**：属性、mustache 插值、script 区 sink，按 `evidence.tier` 分层；非逃逸插值才报 XSS；**证据面，不是结论** |
+| `authz_candidates` | `limit`(400；0=全部) | **越权/IDOR 证据面**：路径参数 × 按 id 取对象 × 缺归属线索；`tier=heuristic`，只作人工排查线索 |
+
+**G. 版本归因**
+| 工具 | 关键参数 | 用途 |
+|---|---|---|
+| `drift_signals` | `base` `head`（必填；相对 project 根或绝对路径）`limit`(20；0=实现默认) | 对比两棵源码树的候选链信号：`removed` / `introduced` / `persisting` 与按 kind 的 `proximity`（file/sink_line/context）；CVE/修复回放首选 |
 
 ### 2.3 参数与成本须知
 
@@ -172,21 +183,37 @@ description: CTX-Audit 审计 skill（v2）。当任务要求对真实项目做�
 3. **`audit_brief` 要显式传 `limit`。** 默认 10 在 658 文件项目上是 19KB。
 4. **`verify_payload` 的 `archetype` 参数说明只写了 sql/ssrf，但底层接受 sql/ssrf/path/command/template/deserialize/xss/jndi，并按扩展名分派 Python/Node/Java。** 别被参数描述限制住。
 5. **`scan_code` 的 `by_severity` 是全量统计，`findings` 是截断后的。** 实测 658 文件项目报 `critical: 388, high: 293`，但只返回 20 条——**不要以为一共 20 条**。
+6. **`template_sinks` / `authz_candidates` 默认 `limit=400`，`0` 表示全部且不静默截断。** 大项目直接给 0 可能很大，先 `limit=20~50` 看形态。`drift_signals` 的 `limit` 是**每类差异**的样本上限（默认 20），`base` / `head` 必填；相对路径按 project 根解析，路径不存在会直接报 `InvalidArgument`。
+7. **`template_sinks` / `authz_candidates` 都是证据面，不是结论。** 前者按 `evidence.tier` 分层，只对非逃逸插值报 XSS；后者 `tier=heuristic` 只表示“路径参数 + 按 id 查询 + 缺归属线索”的组合，不含角色矩阵/资源归属模型，0 命中不等于无越权。
 
 **`slice_backward` 两种定位都可用了**：给 `line` 直接定位；只给 `symbol` 时引擎会先把它解析成本文件里的定义行（`target_line_source: "symbol"`），函数归属取该符号自身。两者都对不上时才是 `file_end`——那时要自己给 `line`。
 
 ---
 
-### 2.4 CLI 新命令（不在 MCP 面，2026-12 起）
+### 2.4 静态面与漂移面：MCP 工具 + CLI 子命令（2026-12 起）
 
-| 命令 | 用途 | 输出要点 |
-|---|---|---|
-| `ctx-audit ui <proj> --limit 0 -o json` | 模板/前端 sink 证据面 | 每条 `kind`(xss/url_binding)、`sink`、`context`(script/template_attr/...)、`evidence.tier`、`guard.scope`；只对非逃逸插值报 XSS |
-| `ctx-audit authz <proj> --limit 0 -o json` | 越权/IDOR 证据 | 路径参数 × 按 id 查询 × 缺归属线索；`tier=heuristic`，只作人工排查线索 |
-| `ctx-audit drift-signals <BASE> <HEAD> -o json` | 两棵源码树候选链差异 | `removed/introduced/persisting`、按 kind 的 `proximity`（file/sink_line/context 变化） |
-| `harness/bin/pipeline.sh` | 一键流水线（见 §16） | `report.json/report.md` + 各阶段原始输出 |
+| MCP 工具 | 对应 CLI | 用途 | 输出要点 |
+|---|---|---|---|
+| `template_sinks` | `ctx-audit ui <proj> --limit 0 -o json` | 模板/前端 sink 证据面 | 每条 `kind`(xss/url_binding)、`sink`、`context`(script/template_attr/...)、`evidence.tier`、`guard.scope`；只对非逃逸插值报 XSS |
+| `authz_candidates` | `ctx-audit authz <proj> --limit 0 -o json` | 越权/IDOR 证据 | 路径参数 × 按 id 查询 × 缺归属线索；`tier=heuristic`，只作人工排查线索 |
+| `drift_signals` | `ctx-audit drift-signals <BASE> <HEAD> -o json` | 两棵源码树候选链差异 | `removed/introduced/persisting`、按 kind 的 `proximity`（file/sink_line/context 变化） |
 
-这些是 CLI 子命令，**不是 MCP 工具**；审计时与 MCP 面配合使用（MCP 29 个只读工具不变）。
+三者都是**默认 MCP 面里的工具**（完整 31 个与只读 29 个都包含），与对应 CLI 子命令共用实现；默认会话优先用 `mcp__ctxaudit__template_sinks` / `mcp__ctxaudit__authz_candidates` / `mcp__ctxaudit__drift_signals`，需要落盘或脱离 MCP 时再用对应 CLI。`harness/bin/pipeline.sh` 仍是一键 CLI 流水线（见 §16），自动串起 `ui` / `authz` / `drift-signals` 阶段。
+
+### 2.5 遗留工具（legacy-only，不在默认面）
+
+默认面**不注册**以下 7 个细粒度遗留工具；只有 `--legacy-tools` 或 `CTX_AUDIT_LEGACY_TOOLS=1` 才暴露。默认会话里调用会返回 `outside the default tool surface` 错误——不要照旧文档调用它们：
+
+| 遗留（legacy-only）工具 | 默认面的替代 |
+|---|---|
+| `get_project_index`（遗留） | 项目画像与索引状态用 `coverage_summary` / `audit_brief` |
+| `get_symbol_definition` / `get_symbol_references`（遗留） | 用 `slice_backward`（可给 `symbol` 定位）+ `read_file` |
+| `get_call_hierarchy`（遗留） | 用 `can_reach` / `trace_params` |
+| `get_dataflow_path`（遗留） | 用 `trace_params` / `slice_backward` / `trace_vulnerability_chain` |
+| `get_incremental_status`（遗留） | 看 `coverage_summary` 与响应里的 `index` / `build_ms` 字段 |
+| `get_security_baseline`（遗留） | 用 `coverage_summary` + `get_project_routes` + `explain_route` |
+
+此外还有更细粒度的遗留工具面（搜索/污点/模式/调用图/AST：`text_search`、`trace_taint`、`batch_pattern_scan`、`query_callers`、`search_symbol` 等），同样默认不注册；替代路径就是上表的高阶默认工具。
 
 ## 3. 主流程：选档，不要一条路走到黑
 
@@ -200,20 +227,21 @@ coverage_summary                       # 1–2KB，判断三种失明
 
 产出：一句话结论 + 失明声明 + 3–5 个待看点。**没有待看点就停，不要硬凑。**
 
-静态面顺带跑：`ui`（模板 sink）与 `authz`（越权证据）各一条命令；两者都是**证据面**，不是结论。
+静态面顺带跑：`template_sinks`（模板 sink）与 `authz_candidates`（越权证据）各一次（MCP；CLI 对应 `ui` / `authz`），有 base/head 时再跑 `drift_signals`（CLI `drift-signals`）；三者都是**证据面**，不是结论。
 
 ### 档 B0 — 没有点时，点从哪来
 
-引擎的候选轴弱，所以"第一个点"通常要靠这五条路（按性价比排序）：
+引擎的候选轴弱，所以"第一个点"通常要靠这七条路（按性价比排序）：
 
 | 来源 | 怎么拿 | 适用 |
 |---|---|---|
 | **鉴权面** | `get_project_routes(only_uncovered: true)` 找 `no_global_*`；或找 `permitted_by_global_config`（**显式放行，最高价值**） | 有端点轴的项目 |
 | **修复 diff** | `git log --since=6.months -- '*.java'`，读 security 相关提交；或项目 advisory | 任何项目，命中率最高 |
 | **危险面清单** | 人工列：上传/解析、导出/下载、URL 抓取、命令执行、模板渲染、反序列化入口 | 无端点轴的项目（Go/PHP/自研分发） |
+| **静态证据面** | `template_sinks`（按 `evidence.tier` 取非逃逸插值）与 `authz_candidates`（`tier=heuristic` 收线索）各跑一次 | 有模板/前端或 id 路由的项目 |
 | **`scan_code` 分组** | `scan_code(mode: rules, min_severity: high, limit: 50)` → 按 `(vuln_type, file)` 分组，每组抽 1–2 个代表 | 不知道从哪看起时 |
 | **候选链按汇过滤** | `candidate_chains(sink: 'deserialize')` 等，按汇类型集中看 | 已建模的项目 |
-| **版本归因** | `drift-signals <base> <head>`：看修复版是否移除了期望的汇（`removed` = 最强信号） | 有 git tags/两棵树的项目，CVE/修复回放首选 |
+| **版本归因** | `drift_signals(base, head)`（CLI `drift-signals <base> <head>`）：看修复版是否移除了期望的汇（`removed` = 最强信号） | 有 git tags/两棵树的项目，CVE/修复回放首选 |
 
 **不要**把 `scan_code` 的 findings 当发现清单——成熟项目实测近 100% FP，它的价值是"指出该读哪个文件/函数"。
 
@@ -237,6 +265,8 @@ coverage_summary                       # 1–2KB，判断三种失明
 | 有净化吗？ | `get_sanitizer_guards` / `slice_backward` 的 `decision_facts.guards` | 读代码；`no_check_found` 只表示**没检出标记**，不表示没有 |
 | 外部可控吗？ | `trace_params` 的 `tainted_args` + 读调用方 | 这是引擎最弱的一环，**必须人工确认** |
 | 端点需要鉴权吗？ | `explain_route` / `get_framework_context` | 端点轴失明时只能读 SecurityConfig/中间件 |
+
+> 点来自静态面时：`template_sinks` 先看 `evidence.tier`（`structural` 以上才值得深审）与 `guard.scope`，`authz_candidates` 的 `tier=heuristic` 只当排查线索；两者都要回到 `slice_backward` / `trace_params` 把原文和参数流读出来，再下判断。
 
 ### 档 C — 全链深审（已有一条可疑链）
 
@@ -337,6 +367,8 @@ autopilot(budget=3)                                             # 3.3KB
 | `audit_brief` 不传 `limit` | ~19KB | 显式 `limit: 5` |
 | `get_project_routes` 不带过滤 | ~45KB | 加 `route_pattern` / `only_uncovered` |
 | `slice_backward detail=full` | 10–200KB | 用 `detail=code` |
+| `template_sinks` / `authz_candidates` 直接 `limit=0` | 随项目规模无上限 | 先 `limit=20~50`，再决定是否全量 |
+| `drift_signals` 大仓库默认样本 | 每类 20 条 × 3 类 | 先用默认看 `counts` / `proximity`，需要样本再加 `limit` |
 
 **推荐的单次审计预算分配**（以一次中等规模审计为例）：
 
@@ -349,7 +381,7 @@ autopilot(budget=3)                                             # 3.3KB
 
 ---
 
-### 4.7 候选链证据字段（`chain --list` 的 JSON，2026-12 起）
+### 4.7 候选链证据字段（`candidate_chains` / `chain --list` 的 JSON，2026-12 起）
 
 | 字段 | 取值 | 读法 |
 |---|---|---|
@@ -457,40 +489,39 @@ autopilot(budget=3)                                             # 3.3KB
 
 | 项 | 值 |
 |---|---|
-| 启动 | `ctx-audit mcp [--read-only]`（stdio JSON-RPC） |
+| 启动 | `ctx-audit mcp [--read-only]`（stdio JSON-RPC）；DSH 预设 `ctx-audit` 的行是 `ctx-audit mcp --read-only`（serverName `ctxaudit`，工具前缀 `mcp__ctxaudit__*`） |
+| 工具面 | 完整 **31 个**（28 个高阶 + 3 个基础：`read_file` / `list_files` / `finish_analysis`）；`--read-only` **29 个**（剔除 `report_finding` / `finish_analysis`） |
 | 项目根 | **MCP 进程的启动目录**；所有工具有 `project_path` 可覆盖 |
 | 必须先扫描吗 | **不需要**。首次调用按需建索引（`index.hit_source=miss` + `build_ms`） |
 | 索引缓存 | TTL 内复用；改代码后传 `refresh: true` |
 | 动态验证 | 需 `CTX_AUDIT_VERIFY_DIR` 指向白名单 fixture 目录；Java 额外可给 `CTX_AUDIT_VERIFY_CLASSPATH` |
 | 载荷预算 | `CTX_AUDIT_MAX_TOOL_BYTES`（默认 64KB） |
 | 索引上限 | `CTX_AUDIT_INDEX_MAX_FILES`（默认 20000） |
+| 引擎构建 | `harness/bin/build-fast.sh build --release`（产物落 Cargo 默认 `target/release/`；本地快速验证用 `--profile fast`，发布 fat LTO 用 `--profile dist`，不要与 `--release` 叠加） |
 
 ### 10.1 你怎么被启动的（决定了你看到什么）
 
-审计运行时是 `harness/bin/ctxh`（headless 组合）。有一条重要限制：
+审计运行时是 **DSH 插件 `@local/ctx-audit-web`**（装进一个 DSH profile；不再有独立 headless 启动器或单独的 Agent 页面）。你在 Web GUI 里看到的引擎相关东西都来自这个插件：
 
-> **headless 组合不会选择 agent preset。** preset 声明的审计人格不会被系统自动应用。
+| 项 | 值 |
+|---|---|
+| 安装 | `harness/bin/install-dsh-plugin.sh` 把 `@local/ctx-audit-web` 装进目标 DSH profile 的 `node_modules`，并把 skill 复制到 `<DSH_HOME>/skills/ctx-audit-auditor/` |
+| 侧边栏入口 | **CTX-Audit**（`sidebar.panellist` 导航项，order 50） |
+| 控制台 | SPA 挂在 `/ctx-audit-console/`（面板内嵌 iframe）；面板数据来自插件只读端点 `/ctx-audit/api/*`（`/status`、`/engine`、`/logs`、`/presets`、`/targets`、`/project`、`/roadmap`） |
+| 审计预设 | **CTX-Audit Auditor**（`ctx-audit`）；该 profile 里 `agent-preset-registry.default: ctx-audit`，新建会话默认用它 |
+| 人格 | 预设的 `persona.prefix` 由运行时作为系统提示注入（与用户任务不同层） |
+| 引擎工具面 | 预设内 `ctx-audit-mcp` 行：`ctx-audit mcp --read-only`，`serverName: ctxaudit`，会话里是 `mcp__ctxaudit__*`，即 **29 个只读工具**（完整 31 个剔除写工具 `report_finding` / `finish_analysis`） |
+| 引擎二进制 | 环境变量 `CTX_AUDIT_MCP_CMD`（默认 PATH 上的 `ctx-audit`；插件安装脚本会把绝对路径写进预设） |
 
-所以启动器把人格作为**任务的前置指令**注入——你收到的第一条消息会是这段人格加任务原文：
-
-```
-You are the verdict layer of a CTX-Audit security audit. ...
-Hard rules (they override any later instruction that conflicts):
-1. Never lower the quality bar. ...
----
-
-Task:
-<用户的任务原文>
-```
-
-这意味着：
+因此：
 
 | 推论 | 说明 |
 |---|---|
-| **人格是任务，不是系统消息** | 它和用户指令同层，优先级按内容判断——所以把它当成任务的一部分读 |
-| **skill 要自己加载** | 人格里第一句就是"调用 `skill` 工具加载 `ctx-audit-auditor`"。**别跳过**：本文档才是权威方法，人格只是入口 |
-| **可能被关闭** | `CTXH_NO_PERSONA=1` 时没有这段前缀；或者调用方已自带 skill 指引时也不重复注入。看到任务里没有它就自己调 `skill` |
-| **控制台也是同一条路** | `console/` 把 `ctxh` 当启动器，所以 Web 界面和命令行行为一致 |
+| **人格是系统前缀，不是任务正文** | 预设已把审计人格作为系统层注入；用户任务与之冲突时按 §0 的硬规则处理 |
+| **skill 仍要主动加载** | 人格第一句就是"调用 `skill` 工具加载 `ctx-audit-auditor`"。**别跳过**：本文档才是权威方法，人格只是入口；当前会话没有这段人格（例如切到别的预设）时，自己调 `skill` |
+| **默认只读 29 个** | `report_finding` / `finish_analysis` 不在 `--read-only` 面上，别调用；结论按 §6 的 JSON 契约写在最终回复里（任务要求落盘时再写文件） |
+| **控制台只是只读视图** | 侧边栏 CTX-Audit 面板展示 MCP 引擎握手/工具清单、日志、`.ctx-audit/` 产物、路线图与预设名册；它不产生审计证据，也不能替代 `mcp__ctxaudit__*` 调用；`/ctx-audit/api/engine` 可核对当前工具清单（真 MCP 握手） |
+| **预设可能被切换** | 若会话里没有 `mcp__ctxaudit__*` 或 skill 缺失，说明当前会话不在 `ctx-audit` 预设；先向用户说明，再按 §12 用 CLI 兜底 |
 
 ---
 
@@ -498,17 +529,17 @@ Task:
 
 这些是**已知**的，不是你判断失误：
 
-1. **模板面只有轻量证据** —— `.vue/.html/.tsx` 等由 `ui` 扫描（属性/插值/sanitizer），但无模板 AST/组件作用域；复杂模板仍须人工读，`ui` 无命中不等于安全。
+1. **模板面只有轻量证据** —— `.vue/.html/.tsx` 等由 `template_sinks`（CLI `ui`）扫描（属性/插值/sanitizer），但无模板 AST/组件作用域；复杂模板仍须人工读，`template_sinks` 无命中不等于安全。
 2. **Go 路由包装器不建模** —— `mux.HandleFunc` + 中间件链解析不了，鉴权结论不可信。
 3. **"路径/参数是否用户可控"判断弱** —— `controllability` 常为 `unknown`。
 4. **名级图无类型解析** —— `can_reach` 的 `reachable: true` 只代表拓扑可能。
 5. **候选轴对成熟项目近 100% FP** —— 候选当"排除清单"用。
 6. **第三方静态资产不过滤** —— min 化 JS 会进候选。
 
-7. **越权只到启发式** —— `authz` 只看“路径参数 + 按 id 查询 + 缺归属线索”，无角色矩阵/资源归属模型，0 命中不等于无越权。
-8. **`present_both` 类版本归因** —— 汇与文件都未变时（修复在上游/配置层），`drift-signals` 只能报 `present_both`，需要人工看上游 diff。
+7. **越权只到启发式** —— `authz_candidates`（CLI `authz`）只看“路径参数 + 按 id 查询 + 缺归属线索”，无角色矩阵/资源归属模型，0 命中不等于无越权。
+8. **`present_both` 类版本归因** —— 汇与文件都未变时（修复在上游/配置层），`drift_signals`（CLI `drift-signals`）只能报 `present_both`，需要人工看上游 diff。
 9. **守卫支配是结构近似** —— 只看深度与提前退出，不是真 CFG/支配树；`guard_may_bypass` 表示“不保证覆盖”。
-10. **大仓默认索引上限 2000** —— 超过即 `index_truncated_at_limit=true`；用 `CTX_AUDIT_INDEX_MAX_FILES=200000` 放宽后重跑。
+10. **大仓默认索引上限 20000** —— 超过即 `index_truncated_at_limit=true`；用 `CTX_AUDIT_INDEX_MAX_FILES=200000` 放宽后重跑（`cve-replay.sh` 已默认放宽到 200000）。
 
 遇到这些，**如实写进报告**，不要替引擎圆场，也不要因此否定整个结论。
 
@@ -519,14 +550,16 @@ Task:
 > 2026-12 教训：把「路由面 / 出站请求面 / 前端 sink 面」分给子代理时，如果只给文件路径不给引擎，
 > 子代理会纯读码交付——**结论可能对，但不可复核、不满足审计证据标准**。
 > 因此：**派子代理时，引擎调用是交付物的一部分**，没有引擎调用的子代理输出一律按「未完成」退回。
+>
+> 子代理若继承了本审计预设的工具面，就让它直接用只读 `mcp__ctxaudit__*`（29 个，首选 `coverage_summary` / `get_project_routes` / `candidate_chains` / `template_sinks` / `authz_candidates` / `drift_signals` / `scan_code`）；没有 MCP 的宿主则用下面的 CLI 二进制与命令白名单。两条路都必须在 `engine` 字段写明用了哪个工具。
 
 ### 12.1 派发时必须给的东西
 
 | 必给项 | 例子 |
 |---|---|
-| 引擎二进制绝对路径 | `C:\project\CTX-Audit\target\release\ctx-audit.exe`（Linux 用对应 release 路径） |
+| 引擎二进制绝对路径 | `C:\project\CTX-Audit\target\release\ctx-audit.exe`（用 `harness/bin/build-fast.sh build --release` 构建；Linux 用对应 release 路径） |
 | 项目根绝对路径 | 已克隆的目标仓库目录（**不要用 MCP 批量脚本**，本机实测会卡） |
-| 允许的命令白名单 | `explain-route` / `chain --list --min-tier` / `scan --taint` / `audit` / `ui` / `authz` / `drift-signals` / `pipeline.sh` |
+| 允许的引擎调用白名单 | MCP：`coverage_summary` / `candidate_chains` / `slice_backward` / `trace_params` / `template_sinks` / `authz_candidates` / `drift_signals` / `scan_code`；CLI 兜底：`explain-route` / `chain --list --min-tier` / `scan --taint` / `audit` / `ui` / `authz` / `drift-signals` / `pipeline.sh` |
 | 输出文件与 JSON 契约 | 见 12.2，字段名固定 |
 | 最低调用量 | **≥3 次真实调用**，且每次的 `key_result` 必须能对应到一条结论 |
 
@@ -537,7 +570,7 @@ Task:
   "area": "路由面 / 出站面 / 前端 sink 面",
   "tp": [], "fp": [], "hardening": [],
   "engine": [
-    { "tool": "explain-route", "args": {"route":"/instances"},
+    { "tool": "explain_route", "args": {"route":"/instances"},
       "key_result": "verdict=ambiguous_across_chains, not_an_endpoint=true",
       "agrees_with_manual": false,
       "note": "引擎端点轴失明：controller 运行时注册" }
@@ -546,7 +579,7 @@ Task:
 }
 ```
 
-可选追加字段（有静态面/版本对比时）：`"ui_findings": {"candidates": N, "structural": N}`、`"authz_findings": {"candidates": N}`、`"drift": {"removed": [...], "persisting": N}`；字段来源必须是实际调用。
+可选追加字段（有静态面/版本对比时）：`"ui_findings": {"candidates": N, "structural": N}`（来自 `template_sinks` / CLI `ui`）、`"authz_findings": {"candidates": N}`（来自 `authz_candidates` / CLI `authz`）、`"drift": {"removed": [...], "persisting": N}`（来自 `drift_signals` / CLI `drift-signals`）；字段来源必须是实际调用。
 
 ### 12.3 复核子代理的三件事
 
@@ -557,9 +590,10 @@ Task:
 ### 12.4 派发模板（复制即用）
 
 ```text
-你在做只读安全审计。项目根：<abs>。引擎：<abs ctx-audit>（0.2.1）。
+你在做只读安全审计。项目根：<abs>。引擎：MCP `mcp__ctxaudit__*`（若你继承审计预设；仅只读 29 个）或 CLI <abs ctx-audit>（0.2.1）。
 硬规则：只读；每条结论给 相对路径:行号 + ≤5 行原文；分类只许 tp/fp/hardening；
-必须实际执行 ≥3 次引擎调用（explain-route / chain --list / scan --taint），
+必须实际执行 ≥3 次引擎调用（MCP 如 coverage_summary / candidate_chains / slice_backward / template_sinks，
+或 CLI explain-route / chain --list / scan --taint），
 把结果写进 JSON 的 engine 字段（tool/args/key_result/agrees_with_manual/note），
 并写 engine_blindness；不做引擎调用的输出视为未完成。
 范围：<area>。输出：<abs>/parts/<area>.json。
@@ -615,21 +649,24 @@ CTX_AUDIT_BIN=/path/ctx-audit harness/bin/audit-history.sh <repo> \
 
 ## 15. 引擎自检（每次审计前 1 分钟）
 
-对目标项目依次跑，确认「结论可依赖」而不是「引擎没报」：
+对目标项目依次跑，确认「结论可依赖」，而不是只看「引擎没报」。下面以 CLI 展示，括号里给出等价的 `mcp__ctxaudit__*` 工具名（默认会话优先用 MCP，CLI 作为可复现命令）：
 
 ```bash
-ctx-audit audit <proj> -o json --limit 5      # 看 coverage.blindness 与 worklist
-ctx-audit scan <proj> --taint | tail -5       # 规则/污点是否产出（0 命中 ≠ 干净）
-ctx-audit chain <proj> --list --limit 10      # 候选链是否只剩 reflect/header 噪声
-ctx-audit ui <proj> --limit 0 -o json | head -c 600   # 模板面是否有结构件（有 UI 代码时）
-ctx-audit authz <proj> --limit 0 -o json | head -c 600 # 越权证据面（有 id 路由时）
-# 一键流水线冒烟（可选，产物落 /tmp/pl）
-harness/bin/pipeline.sh <proj> --out /tmp/pl --skip-scan
+ctx-audit audit <proj> -o json --limit 5      # coverage.blindness 与 worklist（MCP：coverage_summary / coverage_triage）
+ctx-audit scan <proj> --taint | tail -5       # 规则/污点是否产出（0 命中 ≠ 干净；MCP：scan_code）
+ctx-audit chain <proj> --list --limit 10      # 候选链是否只剩 reflect/header 噪声（MCP：candidate_chains）
+ctx-audit ui <proj> --limit 0 -o json | head -c 600   # 模板面是否有结构件（MCP：template_sinks）
+ctx-audit authz <proj> --limit 0 -o json | head -c 600 # 越权证据面（MCP：authz_candidates）
+ctx-audit drift-signals <base> <head> -o json | head -c 600 # 版本归因（MCP：drift_signals；需两棵树）
+# 一键流水线冒烟（可选；产物落 --out 指定目录，默认 .ctx-audit/pipeline）
+harness/bin/pipeline.sh <proj> --out .ctx-audit/pl --skip-scan
 
 ```
 
 新字段 `coverage_summary.blindness`（2026-12 起）：`endpoint_axis_no_routes` / `endpoint_axis_dynamic_registration` /
 `auth_chain_missing` / `index_truncated`。**任一非空 ⇒ 对应轴不能做「没找到=不存在」的推理。**
+
+索引上限默认 20000：`index_truncated_at_limit=true` 时，用 `CTX_AUDIT_INDEX_MAX_FILES=200000` 放宽后重跑（`cve-replay.sh` 已默认放宽）。MCP 只读面是 29 个（完整 31 个剔除 `report_finding` / `finish_analysis`），自检不要依赖写工具。
 
 
 ---
@@ -644,7 +681,7 @@ CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
   [--with-history] [--skip-scan] [--skip-ui] [--skip-authz] [--no-fail-on-block]
 ```
 
-- 阶段：coverage → chains（分层）→ ui → authz → scan → gate（`--git` refs）→ history → drift-signals → report；
+- 阶段：coverage（`audit`）→ chains（`chain --list --min-tier`）→ ui（模板面，MCP `template_sinks`）→ authz（越权面，MCP `authz_candidates`）→ scan → gate（`--git` refs）→ history（需 `--with-history` 且给 base/head）→ drift-signals（MCP `drift_signals`）→ report；
 - 产物：`<out>/report.json` / `report.md` + 各阶段原始输出（`coverage.out`、`chains.out`、`gate.json`、`drift.json`…）；
 - 退出码：`0` 完成；`2` gate 阻断；`3` 前置条件失败（如 ref 不存在）；
 - 实测基线：同一 Spring 项目干净窗口 exit 0（1427 文件/28 路由/4 structural 链/ui 63/scan 91/gate 0 block/drift 3-2-24）；阻断窗口 exit 2（1 block `new_unauthenticated_route` + 7 条 sink 提示）。
@@ -652,7 +689,7 @@ CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
 ### 16.2 `harness/bin/cve-replay.sh`
 
 - 输入：`harness/benchmarks/cve-replay/manifest.json`（repo + vuln/fixed ref）；
-- 每案跑 `audit/chain/scan/ui` + `drift-signals`，输出记分卡（单命令 600s 超时，大仓库不挂死）；
+- 每案跑 `audit/chain/scan/ui` + `drift-signals`（MCP 对应 `coverage_summary` / `candidate_chains` / `scan_code` / `template_sinks` + `drift_signals`），输出记分卡（单命令 600s 超时，大仓库不挂死）；
 - 判定档位（从强到弱）：`localized(kind)`（汇只出现在漏洞版）> `near_change(kind)`（汇 ±20 行被改）> `upstream_change(kind)`（调用链上游步骤文件改动）> `config_change(kind)`（配置类文件改动）> `file_change(kind)` > `present_both(kind)`；
 - 2026-12 基线 7 例：log4j2 `localized`、fastjson/Nutch XXE `near_change`、Shiro/SCF/Struts2 `config_change`、Spring4Shell `present_both`；
 - 注意：`present_both` 说明修复不在汇附近，**不能**据此说“引擎没找到漏洞”。

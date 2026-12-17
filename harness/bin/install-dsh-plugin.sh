@@ -24,8 +24,16 @@ TARGET="$PROFILE_DIR/node_modules/$BUNDLE_NAME"
 MANIFEST="$PROFILE_DIR/package.json"
 
 [ -d "$PROFILE_DIR" ] || { echo "error: profile $PROFILE not found" >&2; exit 1; }
+# The SPA is a build product (ignored by git). Accept either the plugin's own
+# dist or console/dist (what `npm run build` in console/ writes); if only the
+# latter exists, refresh the plugin copy here instead of failing the install.
+if [ ! -f "$REPO_ROOT/harness/plugins/ctx-audit-web/dist/index.html" ] && [ -f "$REPO_ROOT/console/dist/index.html" ]; then
+  rm -rf "$REPO_ROOT/harness/plugins/ctx-audit-web/dist"
+  cp -R "$REPO_ROOT/console/dist" "$REPO_ROOT/harness/plugins/ctx-audit-web/dist"
+  echo "dist    -> copied console/dist into the plugin bundle"
+fi
 [ -f "$REPO_ROOT/harness/plugins/ctx-audit-web/dist/index.html" ] || {
-  echo "error: 控制台未构建" >&2
+  echo "error: 控制台未构建。先执行：cd console && npm install && npm run build" >&2
   exit 1
 }
 

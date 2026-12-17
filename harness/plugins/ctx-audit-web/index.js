@@ -394,13 +394,16 @@ function discoverTargets(root, maxEntries) {
 }
 
 /**
- * One MCP handshake plus a single `tools/call` of `get_project_index`, run with
+ * One MCP handshake plus a single `tools/call` of `coverage_summary`, run with
  * `cwd` set to the selected target so the engine answers about THAT project.
+ * `coverage_summary` is the default surface's first audit tool; the legacy
+ * `get_project_index` is NOT registered by default and calling it made this
+ * card fail against every default-surface binary.
  *
  * Kept apart from the handshake-only probe on purpose: a slow index build must
  * never cost us the tool catalogue.
  */
-function probeProject(command, cwd, timeoutMs) {
+function probeProject(command, cwd, timeoutMs, refresh = false) {
   return new Promise((resolveProbe) => {
     const started = Date.now();
     let child;
@@ -464,7 +467,7 @@ function probeProject(command, cwd, timeoutMs) {
         if (message.id === 1 && message.result) {
           timeline.initialize = Date.now() - started;
           write({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
-          write({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_project_index', arguments: {} } });
+          write({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'coverage_summary', arguments: { refresh: Boolean(refresh) } } });
         } else if (message.id === 1 && message.error) {
           finish({ ok: false, error: `initialize_error: ${JSON.stringify(message.error)}` });
         } else if (message.id === 2) {
@@ -476,22 +479,28 @@ function probeProject(command, cwd, timeoutMs) {
           const text = ((message.result && message.result.content) || [])
             .map((block) => (block && typeof block.text === 'string' ? block.text : ''))
             .join('\n');
-          const summary = (text.match(/get_project_index:\s*(\d+)\s*files/i) || [])[1];
+          if (message.result && message.result.isError) {
+            finish({ ok: false, isError: true, error: text.trim().slice(0, 400) || 'tool_error' });
+            return;
+          }
+          const summary = (text.match(/coverage_summary:\s*(\d+)\s*files/i) || [])[1];
           const payload = parseToolPayload(text);
           const data = payload && payload.data ? payload.data : payload;
-          const capabilities = (data && data.capabilities) || {};
-          const context = (data && data.build_context) || {};
+          const coverage = (data && data.coverage) || {};
           finish({
             ok: true,
-            isError: Boolean(message.result && message.result.isError),
-            filesScanned: summary ? Number(summary) : null,
-            analysisBacked: capabilities.analysis_backed ?? null,
-            primaryLanguages: capabilities.present_primary ?? null,
-            heuristicLanguages: capabilities.heuristic_only_present ?? null,
-            buildConfidence: context.confidence ?? null,
-            buildNote: context.note ?? null,
-            cacheHitSource: (data && data.cache && data.cache.hit_source) || null,
-            indexBuildId: (data && data.build_id) || null,
+            isError: false,
+            filesScanned: data && Number.isFinite(data.files_indexed)
+              ? data.files_indexed
+              : summary
+                ? Number(summary)
+                : null,
+            methodRoutes: coverage.method_routes ?? null,
+            uncovered: coverage.uncovered ?? null,
+            annotationCovered: coverage.annotation_covered ?? null,
+            confidence: coverage.confidence ?? null,
+            blindness: Array.isArray(data && data.blindness) ? data.blindness : [],
+            indexTruncated: coverage.index_truncated_at_limit ?? (data && data.index_truncated_at_limit) ?? null,
             payloadAvailable: Boolean(data),
           });
         }
@@ -712,7 +721,7 @@ export function apply(ctx, config = {}) {
     }
     let flight = projectInFlight.get(targetPath);
     if (!flight) {
-      flight = probeProject(mcpCommand, targetPath, PROJECT_TIMEOUT_MS).then((result) => {
+      flight = probeProject(mcpCommand, targetPath, PROJECT_TIMEOUT_MS, refresh).then((result) => {
         projectCache.set(targetPath, { at: Date.now(), result });
         projectInFlight.delete(targetPath);
         return result;

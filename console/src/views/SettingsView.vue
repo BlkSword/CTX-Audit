@@ -11,17 +11,16 @@ const saving = ref(false)
 // that belongs to "everywhere" would need a page of its own to change it.
 
 const form = ref({
-  readOnly: true, maxToolBytes: 65536, indexMaxFiles: 2000, verifyDir: "", binary: "",
-  cacheTtlMs: 120000, runTimeoutMs: 1800000, maxParallelRuns: 4,
+  maxToolBytes: 65536, indexMaxFiles: 20000, verifyDir: "", binary: "",
+  cacheTtlMs: 120000, runTimeoutMs: 1800000,
 })
 
 function apply(s: Settings) {
   current.value = s
   form.value = {
-    readOnly: s.engine.readOnly, maxToolBytes: s.engine.maxToolBytes,
+    maxToolBytes: s.engine.maxToolBytes,
     indexMaxFiles: s.engine.indexMaxFiles, verifyDir: s.engine.verifyDir, binary: s.engine.binary,
     cacheTtlMs: s.console.cacheTtlMs, runTimeoutMs: s.console.runTimeoutMs,
-    maxParallelRuns: s.console.maxParallelRuns,
   }
 }
 
@@ -36,8 +35,8 @@ async function save() {
   try {
     const f = form.value
     const patch: Record<string, unknown> = {
-      engine: { readOnly: f.readOnly, maxToolBytes: f.maxToolBytes, indexMaxFiles: f.indexMaxFiles, verifyDir: f.verifyDir, binary: f.binary },
-      console: { cacheTtlMs: f.cacheTtlMs, runTimeoutMs: f.runTimeoutMs, maxParallelRuns: f.maxParallelRuns },
+      engine: { maxToolBytes: f.maxToolBytes, indexMaxFiles: f.indexMaxFiles, verifyDir: f.verifyDir, binary: f.binary },
+      console: { cacheTtlMs: f.cacheTtlMs, runTimeoutMs: f.runTimeoutMs },
     };
     const r = await settingsApi.save(patch, props.workspaceId)
     if (r.ok && r.settings) {
@@ -60,7 +59,7 @@ onMounted(load)
     <div class="head">
       <div>
         <div class="title">设置</div>
-        <div class="sub">这里的设置只作用于当前工作区。密钥只写不读。</div>
+        <div class="sub">这里的设置只作用于当前工作区；引擎二进制、预算与超时会在下次引擎调用时生效。</div>
       </div>
       <div class="head-actions">
         <el-button type="primary" size="small" :loading="saving" @click="save">保存</el-button>
@@ -74,16 +73,14 @@ onMounted(load)
         <label>单次工具响应上限（字节）<input v-model.number="form.maxToolBytes" type="number" /></label>
         <label>索引文件上限<input v-model.number="form.indexMaxFiles" type="number" /></label>
         <label class="wide">动态验证目录<input v-model="form.verifyDir" placeholder="留空则不启用" /></label>
-        <label class="check"><el-switch v-model="form.readOnly" /> 只读工具面（不注册写回工具）</label>
       </div>
     </section>
 
     <section class="block">
-      <div class="block-title">控制台 <span class="hint">缓存、超时、并发。</span></div>
+      <div class="block-title">控制台 <span class="hint">结果缓存与单次引擎运行超时。</span></div>
       <div class="grid">
         <label>结果缓存 TTL（毫秒）<input v-model.number="form.cacheTtlMs" type="number" /></label>
         <label>单次运行超时（毫秒）<input v-model.number="form.runTimeoutMs" type="number" /></label>
-        <label>并行运行上限<input v-model.number="form.maxParallelRuns" type="number" min="1" /></label>
       </div>
     </section>
   </div>

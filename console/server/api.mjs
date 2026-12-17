@@ -17,7 +17,8 @@ export function createConsoleApi(options) {
   const bin = options.bin
   const stateDir = options.stateDir
   const stateFile = join(stateDir, 'workspaces.json')
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const fallbackTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const fallbackCacheTtlMs = Number(process.env['CTX_CONSOLE_CACHE_TTL_MS'] ?? 120000)
   const logger = options.logger ?? { warn: () => {} }
 
   function loadWorkspaces() {
@@ -66,29 +67,55 @@ export function createConsoleApi(options) {
   }
 
   const findWorkspace = (id) => workspaces.find((w) => w.id === id)
+  const workspaceForCwd = (cwd) => workspaces.find((w) => w.path === cwd)
+
+  // ── Effective engine configuration (one source of truth) ───────────────
+  // The settings document is the only place budgets live. Every CLI spawn
+  // derives its executable, env and timeout from the effective settings for
+  // that workspace, so the Settings page is wired to real behaviour instead of
+  // decorating a page with controls that do nothing.
+  function effectiveFor(cwd) {
+    return settings.effective(workspaceForCwd(cwd)?.id)
+  }
+  function binaryFor(cwd) {
+    const configured = String(effectiveFor(cwd)?.engine?.binary ?? '').trim()
+    return configured || bin
+  }
+  function timeoutFor(cwd) {
+    const n = Number(effectiveFor(cwd)?.console?.runTimeoutMs)
+    return Number.isFinite(n) && n > 0 ? n : fallbackTimeoutMs
+  }
+  function cacheTtlFor(cwd) {
+    const n = Number(effectiveFor(cwd)?.console?.cacheTtlMs)
+    return Number.isFinite(n) ? n : fallbackCacheTtlMs
+  }
 
   // ── Result cache ────────────────────────────────────────────────────────
   // Every read-only action is a fresh CLI process that rebuilds the project
   // index, so moving between pages cost seconds each time. The console owns no
   // index of its own; what it can do is not ask twice within one editing pause.
-  // Entries are keyed by (cwd, argv) and only successful runs are stored.
-  const cacheTtlMs = Number(process.env['CTX_CONSOLE_CACHE_TTL_MS'] ?? 120000)
+  // Entries are keyed by binary + env + cwd + argv and only successful runs are
+  // stored; switching binary/budget in Settings invalidates the key naturally.
   const resultCache = new Map()
-  const cacheKey = (cwd, args) => cwd + '\u0001' + args.join('\u0000')
+  const cacheKey = (cwd, args) => {
+    const env = JSON.stringify(settings.engineEnv(workspaceForCwd(cwd)?.id))
+    return [binaryFor(cwd), env, cwd, args.join('\u0000')].join('\u0001')
+  }
 
   function cacheGet(cwd, args) {
-    if (cacheTtlMs <= 0) return undefined
-    const hit = resultCache.get(cacheKey(cwd, args))
+    if (cacheTtlFor(cwd) <= 0) return undefined
+    const key = cacheKey(cwd, args)
+    const hit = resultCache.get(key)
     if (!hit) return undefined
-    if (Date.now() - hit.at > cacheTtlMs) {
-      resultCache.delete(cacheKey(cwd, args))
+    if (Date.now() - hit.at > cacheTtlFor(cwd)) {
+      resultCache.delete(key)
       return undefined
     }
     return hit.result
   }
 
   function cacheSet(cwd, args, result) {
-    if (cacheTtlMs <= 0 || !result.ok) return
+    if (cacheTtlFor(cwd) <= 0 || !result.ok) return
     // Bound the map: the console only ever asks for a handful of shapes.
     if (resultCache.size > 200) resultCache.clear()
     resultCache.set(cacheKey(cwd, args), { at: Date.now(), result })
@@ -116,18 +143,42 @@ export function createConsoleApi(options) {
     return dir
   }
 
+  /**
+   * Pipeline report produced by harness/bin/pipeline.sh. The pipeline writes it
+   * under the audited project's `.ctx-audit/pipeline/` by default; we also look
+   * in the console state dir so a run can keep the project untouched. Read-only,
+   * bounded to 2 MB; a malformed file is reported as unavailable, not thrown.
+   */
+  function readPipelineReport(ws) {
+    const candidates = [
+      join(ws.path, '.ctx-audit', 'pipeline', 'report.json'),
+      join(analysisDir(ws.id), 'pipeline-report.json'),
+    ]
+    for (const file of candidates) {
+      try {
+        const stat = statSync(file)
+        if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue
+        return { path: file, report: JSON.parse(readFileSync(file, 'utf8')) }
+      } catch {
+        /* try the next candidate */
+      }
+    }
+    return null
+  }
+
 
   function runCli(cwd, args) {
     return new Promise((resolvePromise) => {
       const started = Date.now()
-      const child = spawn(bin, args, { cwd, windowsHide: true })
+      const env = { ...process.env, ...settings.engineEnv(workspaceForCwd(cwd)?.id) }
+      const child = spawn(binaryFor(cwd), args, { cwd, windowsHide: true, env })
       let stdout = ''
       let stderr = ''
       let timedOut = false
       const timer = setTimeout(() => {
         timedOut = true
         child.kill('SIGKILL')
-      }, timeoutMs)
+      }, timeoutFor(cwd))
       child.stdout.on('data', (b) => {
         stdout += b.toString('utf8')
         if (stdout.length > 16 * 1024 * 1024) child.kill('SIGKILL')
@@ -223,15 +274,16 @@ export function createConsoleApi(options) {
    */
   async function handle(req, res, path, url, readBody, sendJson) {
     if (path === '/health') {
-      const probe = await runCli(options.cwd ?? process.cwd(), ['--version'])
+      const healthCwd = options.cwd ?? process.cwd()
+      const probe = await runCli(healthCwd, ['--version'])
       return sendJson(res, 200, {
         ok: probe.ok,
-        binary: bin,
+        binary: binaryFor(healthCwd),
         version: (probe.stdout ?? '').trim(),
         workspaces: workspaces.length,
         cache: {
           entries: resultCache.size,
-          ttlMs: cacheTtlMs,
+          ttlMs: cacheTtlFor(healthCwd),
         },
       })
     }
@@ -249,7 +301,7 @@ export function createConsoleApi(options) {
       const body = await readBody(req)
       const checked = validateActionArgs(action, body.args ?? body)
       if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error })
-      const argv = action.build(ws, checked.args)
+      const argv = action.build(ws, checked.args, { analysisDir: analysisDir(ws.id), workspaceId: ws.id })
       const result = await runCliCached(ws.path, argv, /[?&]refresh=1\b/.test(req.url ?? ''))
       return sendJson(res, 200, {
         ok: result.ok,
@@ -410,8 +462,6 @@ export function createConsoleApi(options) {
     if (path === '/settings' && req.method === 'GET') {
       const ws = url.searchParams.get('workspaceId')
       const s = settings.effective(ws || undefined)
-      // The key never leaves the server; the form only needs to know it exists.
-      s.llm = { ...s.llm, apiKeyPresent: Boolean(s.llm.apiKey), apiKey: '' }
       return sendJson(res, 200, { ok: true, settings: s, sections: Object.keys(SECTIONS) })
     }
     if (path === '/settings' && req.method === 'PUT') {
@@ -420,7 +470,6 @@ export function createConsoleApi(options) {
       if (ws && !findWorkspace(ws)) return sendJson(res, 404, { ok: false, error: 'workspace not found' })
       try {
         const next = settings.write(body.patch || body, ws, Boolean(body.reset))
-        next.llm = { ...next.llm, apiKeyPresent: Boolean(next.llm.apiKey), apiKey: '' }
         return sendJson(res, 200, { ok: true, settings: next })
       } catch (e) {
         return sendJson(res, 400, { ok: false, error: String(e && e.message ? e.message : e) })
@@ -600,6 +649,43 @@ export function createConsoleApi(options) {
           report: result.data,
           durationMs: result.durationMs,
           error: result.ok ? undefined : (result.stderr ?? result.error),
+        })
+      }
+
+      if (action === 'surfaces' && req.method === 'GET') {
+        // New evidence surfaces (ui sinks, authz/IDOR candidates) were CLI-only
+        // for a while; the console now reads them through the same CLI bridge
+        // as every other page, so the evidence layer is visible without switch-
+        // ing to an Agent or memorising commands. Cached like other pages.
+        const [ui, authz] = await Promise.all([
+          runCliCached(ws.path, ['ui', ws.path, '--limit', '200', '-o', 'json'], refresh),
+          runCliCached(ws.path, ['authz', ws.path, '--limit', '200', '-o', 'json'], refresh),
+        ])
+        const uiData = ui.data ?? {}
+        const azData = authz.data ?? {}
+        return sendJson(res, 200, {
+          ok: true,
+          ui: {
+            ok: ui.ok,
+            candidates: Number(uiData.candidates ?? (Array.isArray(uiData.items) ? uiData.items.length : 0)),
+            byKind: uiData.by_kind ?? {},
+            byTier: uiData.by_tier ?? {},
+            filesScanned: uiData.files_scanned ?? null,
+            items: Array.isArray(uiData.items) ? uiData.items.slice(0, 40) : [],
+            durationMs: ui.durationMs,
+            error: ui.ok ? undefined : (ui.stderr ?? ui.error),
+          },
+          authz: {
+            ok: authz.ok,
+            candidates: Number(azData.candidates ?? (Array.isArray(azData.items) ? azData.items.length : 0)),
+            filesScanned: azData.files_scanned ?? null,
+            note: azData.note ?? null,
+            items: Array.isArray(azData.items) ? azData.items.slice(0, 40) : [],
+            durationMs: authz.durationMs,
+            error: authz.ok ? undefined : (authz.stderr ?? authz.error),
+          },
+          pipeline: readPipelineReport(ws),
+          durationMs: (ui.durationMs ?? 0) + (authz.durationMs ?? 0),
         })
       }
 

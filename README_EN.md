@@ -3,7 +3,8 @@
 > The public API is **not stable**: CLI commands, the MCP tool surface and output
 > schemas may change within a minor release. Breaking changes bump `0.MINOR`
 > only; fixes bump `0.MINOR.PATCH`. See [VERSIONING.md](VERSIONING.md).
-> Pin the version you depend on and expect minor upgrades to need adaptation.
+> Pin the version you depend on and expect minor upgrades to need adaptation;
+> validate in a test/staging environment before production.
 
 # CTX-Audit
 
@@ -46,6 +47,8 @@ It is not a general vulnerability scanner: candidates and facts are for LLM/huma
 
 ## What it is
 
+CTX-Audit is a **fact engine**, not a vulnerability scanner:
+
 | It does | It does not |
 |---|---|
 | Enumerate endpoints and auth coverage (declarative + middleware) | Claim "there is a vulnerability here" |
@@ -57,121 +60,188 @@ It is not a general vulnerability scanner: candidates and facts are for LLM/huma
 
 **Design goals**: no build step, sub-second where possible, deterministic (identical output for identical input), every fact with provenance and uncertainty.
 
+There are three current parts:
+
+| Part | Entry point | Responsibility |
+|---|---|---|
+| **Engine** | `ctx-audit` CLI / `ctx-audit mcp` (31 tools full, 29 read-only) | Deterministic facts: routes/coverage, candidate chains/dossiers, payload tiers, evidence surfaces (template sinks, authz candidates, drift signals) |
+| **Verdict layer** | `ctx-audit-auditor` skill (v3) + the `ctx-audit` auditor agent preset injected by DSH | Makes an agent gather evidence, judge and output structured JSON; the engine itself never judges |
+| **Console** | DSH plugin `@local/ctx-audit-web` | Sidebar entry **CTX-Audit**; center page embeds the built console SPA; read-only host endpoints and the console API |
+
 ---
 
 ## Capabilities
 
-### PR security drift gate
-Detects what this change introduced: `new_unauthenticated_route`, `auth_regression`, `auth_config_regression`, `guard_removed`, `dangerous_sink_added` (block) plus `new_route_covered`, `guard_added`, `new_sink_candidate` (info). Directory or git-ref comparison, exit code 2 on block, waivers (`--allow`), strict sinks, snapshot cache, light mode, GitHub Action with a three-line block summary.
+### 1. PR security drift gate
 
-### Endpoint & auth coverage
-Declarative: Spring Security, Sa-Token, Shiro, servlet filters, interceptors. Middleware: Express `app.use([prefix,] authMw)`, Flask `before_request`, Next.js `middleware.ts` with `config.matcher`. Labels such as `covered_by_global_config`, `covered_by_middleware`, `no_global_match_found` each point to the rule that produced them.
+Looks only at what this change introduced: "does a previously protected path now run unprotected".
 
-### Chains, dossiers, falsification
-Reverse reachability from sinks to entries, chain dossiers (bounded size) with per-step file/line/symbol/guards/breakpoints, `assert_chain_step` to re-check a step against the source, guard deltas between vulnerable and fixed trees (`chain --compare`), vocabulary learned from fix diffs (`chain --learn`).
+- **Blocking verdicts**: `new_unauthenticated_route`, `auth_regression`, `auth_config_regression`, `guard_removed`, `dangerous_sink_added`
+- **Info verdicts**: `new_route_covered`, `guard_added`, `new_sink_candidate`
+- Directory comparison and git-ref comparison (`--git <repo>`); exit code 2 on block
+- Waivers (`--allow` / `<head>/.ctx-audit/gate-allow.json`), strict mode (`--strict-sinks`), snapshot cache (`--cache-dir`), light mode (`--light`)
+- CI integration: workflow example + **composite one-step Action** (downloads the release binary, PR comment, artifact, required check); the PR comment leads with three lines "verdict / reason / evidence" and folds the detail table
 
-Candidates are validated against the same reachability report the probe exposes, so a chain that the probe cannot confirm is never emitted.
+### 2. Endpoint & auth coverage
 
-### On-demand probes
-`can_reach` (name-level bounded BFS) and `slice_between` (code windows along the path) instead of one-shot huge dossiers.
+- Declarative: Spring Security (`SecurityFilterChain`/`requestMatchers`), Sa-Token, Shiro, servlet filters, interceptors
+- Middleware: Express `app.use([prefix,] authMw)`, Flask `before_request`, Next.js `middleware.ts` + `config.matcher`
+- Coverage labels such as `covered_by_global_config` / `covered_by_middleware` / `permitted_by_global_config` / `no_global_match_found` / `coverage_unknown`, each pointing to the rule that produced it
 
-### Intra-procedural mini-SSA
-`trace_params`: parameter → local variable → call argument binding, with implicit-sink tagging (reflection, property access, expression, JNDI, deserialization) and taint cut-off on response-body rebinding.
+### 3. Chains, dossiers, falsification
 
-### Payload viability
-`payload_viability` walks the reachable path for an archetype (sql / path / jndi / template / deser / command / ssrf / xss / xxe / redirect / header), where guards kill and decode/parse mutate. Tiers: `payload_killed`, `guard_ineffective_token`, `taint_lost`, `payload_may_survive`. The verdict is attached to chain dossiers automatically.
+- Reverse reachability (sink → entry) plus weighting (construction / dataflow / payload hop / indirect call)
+- **Candidates share the probe's yardstick**: every candidate is validated for reachability before it is emitted, so a chain the probe cannot confirm is never returned
+- Dossiers (≤12KB): per-step line, symbol, guards, breakpoints, uncertainty, falsification commands; the chain's **payload verdict** is attached automatically
+- `assert_chain_step` re-checks step by step whether "the chain is still in the source"
+- `chain --compare` prints guard deltas before/after a fix; `chain --learn` derives vocabulary from fix diffs
 
-### Verification skeleton and opt-in dynamic verification
-`harness_skeleton` builds route/params/guards/curl (`MARKER`) / MockMvc / manual plan. `verify_payload` is **disabled by default** and only runs fixtures inside `CTX_AUDIT_VERIFY_DIR`, returning `payload_verified` / `verified_killed`:
+### 4. On-demand probes
 
-- **Python**: fake DB cursors, requests, open, os.system, jinja2, pickle;
-- **Node**: fake `require` (child_process / http / https / fs) and a fake `document`;
-- **Java**: dangerous APIs are rewritten to stubs that record their arguments (Statement, Http, Parser, ObjectInputStream, Runtime.exec, JNDI), then `javac` compiles and a generated harness invokes the entry method.
+- `can_reach`: name-level BFS between two points (≤20 hops, explicit uncertainty)
+- `slice_between`: code windows along the path on demand (≤12KB) instead of one large dossier
 
-It is not a network/filesystem sandbox and must never point at production code.
+### 5. Intra-procedural mini-SSA
 
-### One-command audit workflow
-Five fixed stages, each producing evidence with a stable id that an agent can cite, a report can export, and a reviewer can re-check.
+- `trace_params`: parameter → local variable → call argument binding, with implicit-sink tagging (reflection, property access, expression, JNDI, deserialization, ...)
+- Response-body rebinding (`execute().body()` / `httpResponse` / `requests.get`, ...) cuts the taint
 
-### Autopilot (budgeted)
-A fixed decision loop inside an explicit budget: workflow → rank → dynamic verification → PoC packaging → conclusion, with every step recorded in a trace.
+### 6. Payload viability
 
-### Audit console
-A workspace-centric web console: overview ledger, audit sessions, coverage and triage, chains, payload tiers, capability actions, drift gate, reports, and an audit assistant.
+- `payload_viability`: walks an archetype (sql / path / jndi / template / deser / command / ssrf / xss) along the reachable path
+- A guard means kill (allowlist / sanitize / path_check / ssrf_check / template_escape / parameterized query / input filtering, ...); decode/parse means mutation
+- Tiers: `payload_killed` / `guard_ineffective_token` / `taint_lost` / `payload_may_survive`
+- The result is attached to the dossier's `payload` field automatically (no extra call)
+
+### 7. Verification skeleton and opt-in dynamic verification
+
+- `harness_skeleton`: builds route/params/guards/curl (`MARKER` placeholder)/MockMvc/manual verification plan for a handler
+- `verify_payload` (**off by default, must be enabled explicitly**): runs only inside the `CTX_AUDIT_VERIFY_DIR` whitelist, returns `payload_verified` / `verified_killed`
+  - **Python**: fake DB cursor / requests / open / os.system / jinja2 / pickle
+  - **Node**: fake `require` (child_process / http / https / fs) + fake `document`
+  - **Java**: dangerous APIs are rewritten to stubs that record their arguments (Statement / Http / Parser / ObjectInputStream / Runtime.exec / JNDI), compiled with `javac` and invoked reflectively
+  - Not a network/filesystem sandbox; local fixtures only
+
+### 8. One-command audit workflow
+
+Five fixed SOP stages; every step yields a **stable evidence id** that an agent can cite, a report can export and a reviewer can re-check.
+
+### 9. Autopilot (budgeted)
+
+A fixed decision loop inside a budget: workflow → rank → dynamic verification → PoC packaging → conclusion, with every step written to a trace.
+
+### 10. Audit console
+
+Provided by the DSH plugin `@local/ctx-audit-web`: sidebar entry **CTX-Audit**, center page embeds the console SPA (`/ctx-audit-console/`). View groups: **Audit** (relationship graph · coverage & triage · candidate chains ↔ payload tiers · evidence surfaces · audit sessions), **CI / PR** (drift gate ↔ reports), **Runtime** (settings · capability actions). Data comes from the plugin host half's read-only endpoints `/ctx-audit/api/*` and the shared console API `/ctx-audit-console/api`; there is no separate agent-runtime page.
 
 ---
 
 ## Quick start
 
-```bash
-cargo build --release
+### Build
 
-# PR drift gate: directories
+```bash
+git clone https://github.com/BlkSword/CTX-Audit.git
+cd CTX-Audit
+cargo build --release
+# artifacts: target/release/ctx-audit, target/release/ctx-audit-daemon
+```
+
+### Engine only (CI / scripts)
+
+The binaries above are the complete deterministic analysis capability and need no agent environment.
+
+### Audit agent (DSH plugin + skill + MCP)
+
+When you want an agent that reads evidence and decides, install CTX-Audit as a **DSH plugin** into an existing DSH profile (default `web`). It brings the console, the auditor preset `CTX-Audit Auditor` (`ctx-audit`) and the MCP server row:
+
+```bash
+cargo build --release                        # engine
+cd console && npm install && npm run build   # console SPA (writes console/dist)
+cd .. && ./harness/bin/install-dsh-plugin.sh # install into a DSH profile; verifies all three rows enter the composition
+
+# reopen DSH (web profile): new session -> preset CTX-Audit Auditor; sidebar CTX-Audit opens the console
+CTX_AUDIT_MCP_CMD=/abs/path/to/ctx-audit dsh web --no-open
+```
+
+- **Preset `ctx-audit`**: audit persona (evidence first, hard rules, "use the whole machine") + the skill tool + MCP tools (`mcp --read-only`, 29 tools). Calls to `mcp__ctxaudit__*` render dedicated tool cards in the session.
+- **Skill `ctx-audit-auditor`**: the installer copies it to `$DSH_HOME/skills/`; the persona's first action is to load it.
+- **Standalone console** (without DSH): `cd console && CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs` (default port 4317).
+
+There is no separate agent-runtime page and no second host framework: engine, verdict layer (skill/preset) and console (plugin) are the three parts. See [harness/README.md](harness/README.md) and the [plugin README](harness/plugins/ctx-audit-web/README.md) for details.
+
+### Common commands
+
+```bash
+# 1) PR drift gate: two directories
 ctx-audit gate --base ./old-tree --head ./new-tree -o md
 
-# PR drift gate: git refs with cache
+# 2) PR drift gate: git refs (recommended in CI, with cache)
 ctx-audit gate --git . --base <base-sha> --head <head-sha> \
   --cache-dir .ctx-audit/gate-cache -o md
 
-# Single route verdict (falsifiable)
+# 3) Single route verdict (mechanically falsifiable)
 ctx-audit explain-route ./myproject /admin/users --assert uncovered
 
-# Chains and dossiers
+# 4) Candidate chains / dossiers
 ctx-audit chain ./myproject --list
 ctx-audit chain ./myproject --id <chain-id>
 
-# On-demand probe
+# 5) On-demand probes
 ctx-audit probe reach ./myproject \
   --from-file src/Controller.java --from-line 37 \
   --to-file   src/Service.java    --to-line   243 -o json
 
-# Payload viability (entry -> sink)
+# 6) Payload viability (entry -> sink)
 ctx-audit payload viability . --entry-file src/App.java --entry-line 12 \
   --sink-file src/App.java --sink-line 30 --archetype command -o json
 
-# One-command audit workflow (five stages + evidence ids)
+# 7) One-command audit workflow (five stages + evidence ids)
 ctx-audit workflow ./myproject --triage-limit 20 --chain-limit 20 --deep-limit 3 -o json
 
-# Autopilot (budgeted loop)
+# 8) Autopilot (budgeted loop)
 ctx-audit autopilot ./myproject --budget 3 -o json
 
-# PoC packaging (Mermaid + remediation)
+# 9) PoC packaging (Mermaid + remediation)
 ctx-audit poc ./myproject --chain-id <chain-id> -o md
 
-# MCP server (stdio)
+# 10) MCP server (stdio)
 ctx-audit mcp
 ```
 
-### Run an audit agent (`ctxh`)
+### GitHub Actions (example)
 
-When you want an LLM that reads the evidence and decides, install the minimal runtime:
-
-```bash
-./harness/bin/ctxh-install.sh        # Node >= 24.9; installs to ~/.ctxh, ~254 MB
-export COMMANDCODE_API_KEY=...
-cd /path/to/target
-/path/to/CTX-Audit/harness/bin/ctxh "audit this project completely, follow the ctx-audit-auditor skill, output JSON"
+```yaml
+name: security-drift-gate
+on: [pull_request]
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/cache@v4
+        with:
+          path: .ctx-audit/gate-cache
+          key: gate-${{ github.event.pull_request.base.sha }}
+      - run: cargo build --release
+      - run: ./target/release/ctx-audit gate --git . \
+          --base ${{ github.event.pull_request.base.sha }} \
+          --head ${{ github.event.pull_request.head.sha }} \
+          --cache-dir .ctx-audit/gate-cache -o md
 ```
 
-It installs **two DSH bundles (base + headless) plus this repository's preset, MCP row and
-skill** — no web app, no Office rendering, no speech. Against 1,165 MB for a full global DSH,
-the measured size is **254 MB**, and the host needs no global DSH.
+### Composite one-step Action
 
-**The audit persona is injected.** A headless composition never selects an agent preset, so the
-persona the preset declares would otherwise never be applied. The launcher prepends it to the
-task, reading the text out of the preset itself so the two cannot drift:
-
-```bash
-ctxh "audit this directory"
-# what the model receives: <audit persona> + "---" + "Task:" + "audit this directory"
+```yaml
+- uses: BlkSword/CTX-Audit/.github/actions/pr-gate@v1
+  with:
+    base: ${{ github.event.pull_request.base.sha }}
+    head: ${{ github.event.pull_request.head.sha }}
+    strict: "false"          # true = also block dangerous sinks on protected endpoints
+    comment: "true"          # three-line evidence PR comment
+    fail-on-block: "true"    # required check fails on block
 ```
-
-The effect is that the model opens by loading `ctx-audit-auditor` through the `skill` tool and
-then works through the engine instead of answering from general knowledge. Set
-`CTXH_NO_PERSONA=1` to opt out.
-
-For a UI, use the standalone console in `console/`: it owns workspaces, engine calls and agent
-driving, and `ctxh` is the agent runtime behind it.
 
 ---
 
@@ -179,23 +249,28 @@ driving, and `ctxh` is the agent runtime behind it.
 
 `ctx-audit workflow` chains the individual capabilities into one reproducible, interruptible pipeline with evidence ids.
 
+### Five stages
+
 | Stage | Output | Evidence ids |
 |---|---|---|
-| `coverage` | endpoint count, uncovered count, confidence, boundaries | `EV-coverage-1` |
-| `triage` | risk-ranked review queue (score + signals) | `EV-triage-1..N` |
-| `chains` | candidate chains (entry → sink, tier and score) | `EV-chain-1..N` |
-| `dossier` | dossiers for the top N chains (steps/guards/breakpoints/falsification) | `EV-dossier-1..N` |
-| `payload` | payload viability for the top N chains | `EV-payload-1..N` |
+| `coverage` | endpoint count, uncovered count, confidence, boundaries (dynamic registration / unmodelled routes / index truncation) | `EV-coverage-1` |
+| `triage` | risk-ranked review worklist (score + signals) | `EV-triage-1..N` |
+| `chains` | candidate chains (entry → dangerous sink, tier and score) | `EV-chain-1..N` |
+| `dossier` | dossiers for the top N chains (steps / guards / breakpoints / falsification) | `EV-dossier-1..N` |
+| `payload` | payload viability for the top N chains (tier + evidence) | `EV-payload-1..N` |
 
-Design constraints:
+### Design constraints
 
-- **Deterministic**: identical input yields the same stage order, the same evidence ids and the same ranking (timing fields are excluded from the output);
-- **Bounded**: every stage has a cap and records what it dropped in `limits`;
-- **Interruptible**: `--stop-after` runs only a prefix of the pipeline;
-- **Non-judgemental**: it emits evidence and tiers; the conclusion stays with a human or an agent.
+- **Deterministic**: identical input yields the same stage order, the same evidence ids and the same ranking (timing fields are excluded from the output)
+- **Bounded**: every stage has a cap and records what it dropped in `limits`
+- **Interruptible**: `--stop-after` runs only a prefix of the pipeline for stepwise review
+- **Non-judgemental**: it emits evidence and tiers; the final conclusion stays with a human or an agent
 
 ```bash
+# stop after the candidate-chain stage
 ctx-audit workflow ./myproject --stop-after chains -o json
+
+# full five stages
 ctx-audit workflow ./myproject --triage-limit 30 --chain-limit 30 --deep-limit 5 -o json
 ```
 
@@ -203,15 +278,17 @@ ctx-audit workflow ./myproject --triage-limit 30 --chain-limit 30 --deep-limit 5
 
 ## Autopilot (budgeted)
 
-`ctx-audit autopilot` decides the next step itself inside a budget and stops when the budget is spent or nothing is left to do.
+`ctx-audit autopilot` decides the next step itself inside a budget and executes until the budget is spent or nothing is left to do.
 
-The loop is a fixed rule set, not randomness and not an LLM:
+### Loop body (fixed decision rules, not random, not an LLM)
 
 1. run one workflow pass;
-2. rank the chains that still need a verdict;
+2. pick the chains that still need a verdict from the payload evidence, ranked by priority;
 3. attempt dynamic verification for as many as the budget allows;
-4. package PoC artifacts for the confirmed or surviving chains;
+4. package PoC artifacts for the confirmed / surviving chains;
 5. conclude (`has_verified_payload` / `all_candidates_killed` / `undecided` / `no_candidate_chains`).
+
+### Output
 
 ```jsonc
 {
@@ -225,6 +302,7 @@ The loop is a fixed rule set, not randomness and not an LLM:
 ```
 
 ```bash
+# budget 3 chains, with dynamic verification
 CTX_AUDIT_VERIFY_DIR=/path/to/fixtures ctx-audit autopilot ./myproject --budget 3 --verify -o json
 ```
 
@@ -236,11 +314,11 @@ CTX_AUDIT_VERIFY_DIR=/path/to/fixtures ctx-audit autopilot ./myproject --budget 
 
 | Part | Content |
 |---|---|
-| **Mermaid topology** | entry → intermediate steps → sink, with guards attached as annotations |
+| **Mermaid topology** | entry → intermediate steps → sink, with guards attached as dashed annotations |
 | **Request skeleton** | method / route / curl / MockMvc when the entry is an HTTP route |
 | **Guard gap** | guards split into effective / ineffective / unknown (breakpoints count as unknown, so an unresolved boundary never reads as "no gap") |
-| **Remediation** | concrete steps per sink archetype (SQL, command, path, deserialization, JNDI, template, SSRF, XSS, XXE, redirect, header injection) |
-| **Reproduction** | the command sequence from static evidence to dynamic verification |
+| **Remediation** | concrete steps per sink archetype (12 kinds: SQL / command / path / deserialization / JNDI / template / SSRF / XSS / XXE / redirect / header injection, ...) |
+| **Reproduction** | the complete command sequence from static evidence to dynamic verification |
 
 ```bash
 ctx-audit poc ./myproject --chain-id <chain-id> -o md
@@ -250,16 +328,20 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 
 ## PR security drift gate
 
+### Verdict semantics
+
 | Verdict | Severity | Meaning |
 |---|---|---|
 | `new_unauthenticated_route` | block | a new entry has no declarative or middleware auth coverage |
 | `auth_regression` | block | a previously protected endpoint lost its auth |
-| `auth_config_regression` | block | security configuration became looser |
-| `guard_removed` | block | a guard on the endpoint or path was removed |
+| `auth_config_regression` | block | security configuration became looser (e.g. a rule removed / changed to permitAll) |
+| `guard_removed` | block | a guard on the endpoint / call path was removed |
 | `dangerous_sink_added` | block | a new path reaches a dangerous sink (strict mode includes covered endpoints) |
 | `new_route_covered` | info | new entry, already covered |
-| `guard_added` | info | a guard was added |
+| `guard_added` | info | a guard was added (positive change) |
 | `new_sink_candidate` | info | a new candidate sink (not confirmed exploitable) |
+
+### Waivers and strict mode
 
 ```jsonc
 // .ctx-audit/gate-allow.json
@@ -271,48 +353,75 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ```
 
 ```bash
-ctx-audit gate --base A --head B --allow .ctx-audit/gate-allow.json   # waived, exit code 0
+ctx-audit gate --base A --head B --allow .ctx-audit/gate-allow.json   # waived -> exit code 0
 ctx-audit gate --base A --head B --strict-sinks                       # also block dangerous sinks on covered endpoints
+```
 
-# First-time onboarding: draft a waiver file from an observe run
+### Waiver generator (first-time onboarding)
+
+```bash
+# observe results -> gate-allow.json draft (route-level candidates only; dangerous classes are only counted, never auto-waived)
 ctx-audit gate --git . --base <base> --head <head> \
-  --no-fail-on-block --suggest-waivers .ctx-audit/gate-allow.draft.json
+  --no-fail-on-block --suggest-waivers .ctx-audit/gate-allow.waivers.json
+```
 
-# Aggregate CI artifacts
-ctx-audit report --from .ctx-audit/gate-artifacts -o md
+### Aggregate report (CI artifact)
+
+```bash
+ctx-audit report --from .ctx-audit/gate-artifacts -o md    # runs / block rate / type distribution / top routes / latency
+ctx-audit report --from .ctx-audit/gate-artifacts -o json  # machine-readable gate-report/v1
 ```
 
 ---
 
 ## MCP surface
 
-28 high-level tools + 3 base tools (`read_file`, `list_files`, `finish_analysis`; 31 total); legacy fine-grained tools are opt-in via `--legacy-tools`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`.
+Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `finish_analysis`, 31 in total; read-only mode 29)**. The legacy fine-grained surface (7 tools: project index / symbol jump / call hierarchy / dataflow / incremental status / baseline) needs `--legacy-tools` or `CTX_AUDIT_LEGACY_TOOLS=1`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`.
 
-`ctx-audit mcp --read-only` withholds the two write tools (`report_finding`, `finish_analysis`), so an unattended agent can gather evidence but cannot record findings or close an analysis.
+### Read-only mode
+
+`ctx-audit mcp --read-only` does not register the two write tools (`report_finding` / `finish_analysis`), which suits an unattended agent session: the agent can gather evidence but cannot record findings or close an analysis.
+
+### Tool list
 
 | Tool | Purpose |
 |---|---|
-| `get_project_routes` | endpoint table with coverage labels |
-| `coverage_summary` / `coverage_triage` | coverage overview / review queue |
-| `explain_route` / `assert_verdict` | single-route verdict and assertion |
-| `slice_backward` / `get_sanitizer_guards` / `get_framework_context` | backward slice, guard facts, framework context |
-| `candidate_chains` / `chain_dossier` / `assert_chain_step` | chain candidates, dossier (with payload verdict), step falsification |
-| `pr_drift_gate` | PR drift decision |
-| `can_reach` / `slice_between` | reachability and on-demand slices |
-| `harness_skeleton` | verification skeleton |
-| `trace_params` | intra-procedural mini-SSA |
-| `payload_viability` | payload survival walk (evidence tiers) |
-| `verify_payload` | opt-in dynamic verification (whitelisted fixtures; Python / Node / Java) |
-| `audit_brief` | bounded audit brief: triage queue + top chains + payload tiers |
-| `trace_vulnerability_chain` | SOP trace: steps + payload tier + SSA + minimal slice + next actions in one call |
+| `get_project_routes` | project endpoint table (with coverage labels and provenance) |
+| `template_sinks` | template / front-end sink surface (.vue/.html/.tsx etc.; lightweight template parsing, reports only unescaped interpolation for XSS) |
+| `authz_candidates` | privilege-escalation / IDOR clues (path param × fetch-by-id × missing ownership clue; heuristic, evidence only) |
+| `drift_signals` | candidate-chain signal diff between two source trees (removed / introduced / persisting) |
+| `scan_code` | rule / taint / cross-file scan (mode: rules/taint/deep) |
+| `coverage_summary` | coverage summary (ratio, uncovered list, caveats, blindness) |
+| `coverage_triage` | risk-ranked review worklist |
+| `explain_route` | single-route verdict + `--assert` falsifiability |
+| `assert_verdict` | coverage-verdict assertion (CI / scripted re-check) |
+| `slice_backward` | backward slice |
+| `get_sanitizer_guards` | guard identification |
+| `get_framework_context` | framework / middleware context |
+| `candidate_chains` | candidate chain list |
+| `chain_dossier` | single-chain dossier (includes the `payload` verdict) |
+| `assert_chain_step` | chain-step falsification |
+| `pr_drift_gate` | PR drift verdict (base/head/strict/light) |
+| `can_reach` | reachability between two points (path + uncertainty) |
+| `slice_between` | on-demand slice along the path |
+| `harness_skeleton` | route / params / guards / curl / MockMvc skeleton |
+| `trace_params` | intra-procedural mini-SSA (argument binding + implicit sinks) |
+| `payload_viability` | payload survival walk (four evidence tiers) |
+| `verify_payload` | opt-in dynamic verification (off by default; whitelisted fixtures) |
+| `audit_brief` | one-shot audit brief: triage queue + top dossiers + payload tiers (bounded) |
+| `trace_vulnerability_chain` | SOP-level trace: dossier + payload tier + SSA + minimal slice + next actions |
 | **`audit_workflow`** | **run the five-stage SOP and return evidence with stable ids** |
-| **`autopilot`** | **budgeted loop: workflow → rank → verify → PoC → conclusion** |
-| **`poc_package`** | **package one chain into a deliverable artifact** |
+| **`autopilot`** | **budgeted loop: workflow → rank → dynamic verification → PoC → conclusion** |
+| **`poc_package`** | **package one chain into a deliverable artifact (Mermaid + remediation)** |
 | `report_finding` | result write-back for agent workflows (not registered in read-only mode) |
+| `read_file` | read a file by range (base tool) |
+| `list_files` | list files and subdirectories in a directory (base tool) |
+| `finish_analysis` | close the analysis (base tool; not registered in read-only mode) |
 
-Every tool accepts an optional `project_path`, so one session can audit several repositories.
+### Connection example
 
 ```jsonc
+// DSH / Claude Code and other MCP clients
 {
   "mcpServers": {
     "ctx-audit": {
@@ -324,19 +433,23 @@ Every tool accepts an optional `project_path`, so one session can audit several 
 }
 ```
 
+Every tool accepts an optional `project_path`, so one session can audit several repositories.
+
 ---
 
 ## Audit console
 
-`console/` is a workspace-centric web console for auditors: one workspace per audited project.
+The console is served by the DSH plugin `@local/ctx-audit-web`: a sidebar entry **CTX-Audit** selects the center page, which embeds the built SPA at `/ctx-audit-console/`. The same build also runs standalone (`console/`, `node server/index.mjs`, default 4317), so one implementation has two mounts. Each audit project is one workspace.
 
-Views are grouped by who opens them, and views that only re-slice the same data are tabs rather than peers:
+### Views
+
+Views are grouped by who opens them, and views that only re-slice the same data are tabs rather than peer entries:
 
 | Group | Views |
 |---|---|
-| **Audit** | overview · coverage and triage · chains (↔ payload tiers) · audit sessions |
+| **Audit** | relationship graph · coverage and triage · candidate chains (↔ payload tiers) · evidence surfaces · audit sessions |
 | **CI / PR** | drift gate (↔ reports) |
-| **Runtime** | agent runtime · capability actions |
+| **Runtime** | settings · capability actions |
 
 ![Workspaces](assets/console/workspaces.png)
 
@@ -348,9 +461,7 @@ Views are grouped by who opens them, and views that only re-slice the same data 
 
 ![Audit sessions](assets/console/sessions.png)
 
-![Agent runtime](assets/console/agent.png)
-
-> Screenshots come from a synthetic example project (5 endpoints, 1 candidate chain). They show the interface, not any real audit target.
+> Screenshots come from a synthetic example project (5 endpoints, 1 candidate chain) and predate the relationship-graph overview rename. They show the interface, not any real audit target.
 
 ### Where one-click audit stops
 
@@ -370,61 +481,61 @@ It **produces evidence, not verdicts**:
 
 A verdict is given by a person or an agent on top of the evidence — which is why the console counts engine evidence and verdicts separately.
 
-### Agent runtime
+### Evidence surfaces
 
-The console can configure and drive the audit agent:
-
-- **LLM route**: provider / model / reasoningEffort / launcher / DSH home / API key;
-- **two configuration levels**: global settings are the default for every workspace, and a workspace may override any field. A workspace with no override keeps following global changes, and the page says which of the two is in effect;
-- **session trace**: parsed from the agent's own session log — reasoning, tool calls, tool results and injected context, in order;
-- **single run or continuation**: a task starts a new session; ticking "continue the selected session" resumes it, so the model sees the earlier reasoning and tool results;
-- **working directory is the workspace**: the server resolves the agent's cwd from the workspace path, so it always audits the selected project rather than wherever the console lives. The session list is filtered the same way.
-
-The route reaches the runtime through environment variables, so one console can switch models without editing any profile.
+The **evidence surfaces** view reads the engine's `ui` and `authz` surfaces (plus the CLI `pipeline.sh` report when present): template/front-end sinks such as `v-html` or unescaped interpolation, and path-param × fetch-by-id × missing-ownership clues. Both are heuristic evidence, never verdicts. The same capability is exposed in the MCP surface as `template_sinks` and `authz_candidates`; version diff signals are `drift_signals` / `drift-signals`.
 
 ### Audit sessions
 
-- **one-click audit** — pick a budget on the overview page and run the whole SOP, stored as a session;
-- **ledger** — session count, evidence count, verdict count, done/failed;
+- **one-click audit** — run the full SOP on the sessions page and store the result as a session;
+- **ledger** — session count, evidence count, finding (verdict) count, done/failed;
 - **evidence table** — every entry carries a stable id that an agent can cite;
 - **multiple sessions** — a workspace keeps its audit history across restarts.
 
 ### Working directory semantics
 
-"Where is the project" is four layers, all resolving to the same absolute path:
+"Where is the project" has these layers, all resolving to the same absolute path:
 
 | Layer | Decided by |
 |---|---|
-| **Engine project root** | the **cwd of the `ctx-audit mcp` process** — there is no `--project` flag |
+| **Engine project root** | the **cwd of the `ctx-audit mcp` / CLI process** — there is no `--project` flag |
 | **Per-tool project root** | the layer above, overridable per call via `project_path` (one MCP process can serve several projects) |
 | **Console workspace** | the absolute path registered for it, normalised with `realpath` so one directory cannot be registered twice |
-| **Agent working directory** | the cwd the agent is launched with, which the console sets to the selected workspace |
+| **Plugin target** | the target selected in the plugin panel, constrained to the current root / workspace (out-of-root → 400) |
 
 The chain:
 
 ```
-workspace path → agent process cwd → MCP child cwd → engine project root
+workspace path → engine child process cwd → engine project root
 ```
 
 Worth knowing:
 
-- **relative paths resolve against the cwd, not the project root** — `-O report` lands under the cwd. The console therefore writes absolute paths and keeps analysis artifacts in its own state directory, so **reading a project leaves nothing behind in it**;
-- **large build directories in a workspace slow everything down**: the index has a file cap, and crawling `target/` or `node_modules/` means parsing a lot of nothing before truncating;
+- **relative paths resolve against the cwd, not the project root** — `-O report` lands under the cwd. The console therefore writes absolute paths under its own state directory (`-O <state>/analysis/<workspace>`), so **reading a project leaves nothing behind in it**;
+- **large build directories in a workspace slow everything down**: the index has a file cap (default 20000), and crawling `target/` or `node_modules/` means parsing a lot of nothing before truncating;
 - **the daemon matches projects by normalised absolute path**, so `./proj` and `/abs/proj` are the same project.
 
+### Runtime: plugin and standalone
+
 ```bash
-cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serve
+# standalone
+cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serve (add -Check for check-only)
+
+# or inside DSH: install the plugin, then open the sidebar entry CTX-Audit
+./harness/bin/install-dsh-plugin.sh
 ```
 
-- **14 validated actions**: `audit` / `chains` / `chain-dossier` / `explain-route` / `payload` / `baseline` / `probe-reach` / `probe-slice` / `analyze` / `signal-chain` / `diff-routes` / `gate` / `scan` / `report`; arguments are shape-checked server-side and rejected with 400;
-- **agent loop**: the console sends the audit brief to the DSH session bound to the workspace and reads back replies and tool calls;
+- **16 validated actions**: `audit` / `chains` / `chain-dossier` / `explain-route` / `payload` / `baseline` / `probe-reach` / `probe-slice` / `analyze` / `ui` / `authz` / `drift-signals` / `diff-routes` / `gate` / `scan` / `report`; arguments are shape-checked server-side and rejected with 400;
+- **settings** are per workspace: engine (`maxToolBytes`, `indexMaxFiles`, `verifyDir`, `binary`) and console (`cacheTtlMs`, `runTimeoutMs`), wired to the engine calls and child-process timeout;
 - **safety**: loopback only, no shell (argv spawn), bounded request body / output / duration, read-only analysis.
 
 ---
 
 ## Measured results
 
-All numbers come from reproducible benchmarks; scripts live in a private evaluation set.
+> All numbers come from reproducible benchmarks; evaluation scripts and corpora live in a private evaluation set, and the tables below are the public summary.
+
+### Gate
 
 | Item | Result |
 |---|---|
@@ -432,7 +543,14 @@ All numbers come from reproducible benchmarks; scripts live in a private evaluat
 | Real CVE fix PR replay (5) | **0/5 false positives** |
 | Real repository history (68 runs) | 6 blocks (8.8%), all explainable/waivable |
 | Latency | 590-file repo **772 ms**; 3357-file repo light steady state **2.82 s wall** (base cache), warm 4 ms |
-| Auth coverage corpus | 398 records, **0 false-safe** |
+| Light/heavy verdicts | identical |
+| Quick external observation (3 public app repos, 60 PRs + 43 existing PRs) | **0 blocks** on public repos; **4 blocked runs / 14 verdicts** (all explainable/waivable) on existing corpora; 3.9% total block rate; **43–79 ms** per check |
+
+### Facts and payload verdicts
+
+| Item | Result |
+|---|---|
+| Endpoint auth verdicts (historical corpus) | 398 records, **0 false-safe** |
 | Candidate/probe consistency | **128/128 = 100%** (candidates are validated against the probe report, so this is constructive; recall did not drop) |
 | Payload viability, fixture corpus (10 chains) | **10/10**, zero false shown |
 | Payload viability, real repository chains (10) | **9/10 = 90%**, zero false flows (one 12-hop chain still lost) |
@@ -440,12 +558,24 @@ All numbers come from reproducible benchmarks; scripts live in a private evaluat
 | Determinism | five runs produce identical payload JSON (sha256) |
 | Opt-in dynamic verification (Python / Node / Java fixtures) | **12/12 + 5/5 + 11/11** (`payload_verified` / `verified_killed`) |
 | Cached probe latency | `can_reach` **15 ms**, `payload_viability` **39 ms** |
-| Quick external observation (3 public app repos, 60 PRs + 43 existing PRs) | **0 blocks** on public repos; **4 blocked runs / 14 verdicts** (all explainable/waivable) on existing corpora; 3.9% total block rate; **43–79 ms** per check |
+
+### Workflow and autopilot
+
+| Item | Result |
+|---|---|
 | Five-stage workflow (mid-size repo) | **13.1 s**, 18 evidence entries, every `--stop-after` prefix returns the expected stage count |
 | Workflow determinism | two runs hash identically once wall-clock fields are excluded |
-| Autopilot (fixtures, budget 3) | `has_verified_payload`: **1 verified / 2 killed / 3 packaged**, same conclusion on a repeat run |
-| Console session store | **13/13** unit tests |
-| Console browser smoke (headless Chrome over CDP) | **11/11** on both the standalone and the editor-embedded entry points |
+| Autopilot (fixtures, budget 3) | `has_verified_payload`: **1 verified / 2 killed / 3 packaged** |
+| Autopilot determinism | same input, same conclusion on a repeat run |
+
+### Console
+
+| Item | Result |
+|---|---|
+| Console unit tests (session store / action validation / loop guard) | **7/7 + 8/8 + 4/4** (Windows, 2026-12); the API test is POSIX-only and skipped here |
+| Plugin schema check (`verify-ctx-audit-web.mjs`) | **34 rows checked: 26 ok, 8 skipped, 0 failed** |
+| Plugin component probe (`probe-ctx-audit-web.mjs`) | **32 slots exercised, 2 components, no component threw** |
+| Browser smoke script | shipped (`console/scripts/browser-smoke.mjs`, headless Chrome over CDP); no fresh result is claimed for this release |
 
 ---
 
@@ -453,12 +583,12 @@ All numbers come from reproducible benchmarks; scripts live in a private evaluat
 
 1. **Name-level graph**: no type/alias resolution; `reachable=true` means "topologically possible".
 2. **Heuristic guards**: guard attribution is function-body/token based; middleware execution order is not modelled.
-3. **`taint_lost` is not "not exploitable"**: it only means the entry parameters do not reach the sink.
-4. **Payload verdicts are static**: `payload_may_survive` is not "exploitable"; `payload_verified` requires opt-in dynamic verification.
-5. **Dynamic verification is not a sandbox**: only injected dependencies are faked; use local fixtures only.
+3. **`taint_lost` is not "not exploitable"**: it only means the entry parameters do not reach the sink; other entries may exist.
+4. **Payload verdicts are static**: `payload_may_survive` is not "exploitable"; `payload_verified` requires opt-in dynamic verification and whitelisted fixtures only.
+5. **Dynamic verification is not a sandbox**: only injected dependencies are faked; never point it at production code.
 6. **Java dynamic verification only handles self-contained fixtures**: real controllers depend on sibling modules, and without a module-level classpath the verifier reports `compile_failed`.
-7. **Candidate chains may include test files**: dangerous calls in test code are recognised as sinks and need filtering by role.
-8. **Not a general vulnerability finder**: the fact layer serves LLM and human judgement.
+7. **Candidate chains may include test files**: dangerous calls in test code are recognised as sinks and need filtering by `min_role`.
+8. **Not a general vulnerability finder**: the fact layer serves LLM and human judgement; generic injection discovery is limited and explicitly downgraded to an evidence layer.
 9. **No external CI pilot data yet**: real-repository observations come from internal validation runs; Next.js app-router endpoints are not enumerated yet (one pilot repo showed 0 routes, which must not be read as safe).
 
 ---
@@ -466,28 +596,37 @@ All numbers come from reproducible benchmarks; scripts live in a private evaluat
 ## Architecture
 
 ```
-cli/      CLI (ctx-audit): gate / chain / probe / explain-route / workflow / autopilot / poc / mcp ...
-core/     base analysis (AST, rules, indexing, diff)
-daemon/   resident daemon and incremental cache
-tools/    high-level MCP surface
-  framework.rs / routes.rs  endpoint enumeration, coverage, middleware modelling
-  chain.rs / chain_scan.rs  candidates, dossiers, falsification, fix deltas
-  gate.rs                   PR drift verdicts
-  ssa.rs                    mini-SSA (trace_params)
-  ant.rs                    payload viability (payload_viability)
-  verify.rs                 opt-in dynamic verification (verify_payload)
-  verify_java.rs            Java dynamic verification (stub injection + javac/java)
-  probe.rs                  can_reach / slice_between
-  harness.rs                verification skeleton
-  workflow.rs               one-command audit workflow (five stages + evidence ids)
-  autopilot.rs              budgeted decision loop
-  poc.rs                    PoC packaging (Mermaid + remediation)
-  file_cache.rs             file/parse table caches
-console/  audit console (Vite + React SPA + zero-dependency Node API)
-  server/api.mjs            shared API (standalone server and editor plugin)
+cli/       CLI (ctx-audit): gate / chain / probe / explain-route / workflow / autopilot / poc / mcp ...
+core/      base analysis engine (AST, rules, indexing, diff)
+daemon/    resident daemon and incremental cache
+tools/     high-level code-intelligence tool surface (MCP)
+  code_intel_tools.rs      tool surface and envelope
+  framework.rs/routes.rs   endpoint enumeration, auth coverage, middleware modelling
+  chain.rs/chain_scan.rs   candidates, dossiers, falsification, fix deltas
+  gate.rs                  PR drift verdicts
+  ssa.rs                   mini-SSA (trace_params)
+  ant.rs                   payload viability (payload_viability)
+  verify.rs                opt-in dynamic verification (verify_payload)
+  verify_java.rs           Java dynamic verification (stub injection + javac/java)
+  probe.rs                 can_reach / slice_between
+  harness.rs               verification skeleton
+  workflow.rs              one-command audit workflow (five stages + evidence ids)
+  autopilot.rs             budgeted decision loop
+  poc.rs                   PoC packaging (Mermaid + remediation)
+  ui_sinks.rs / authz.rs / drift.rs  evidence surfaces (template_sinks / authz_candidates / drift_signals)
+  file_cache.rs            file/parse table caches
+console/   audit console (Vue 3 + Element Plus + Vite SPA + zero-dependency Node API)
+  server/api.mjs            shared API (standalone server and DSH plugin)
   server/sessions.mjs       audit session persistence and ledger
-  server/actions.mjs        14 validated actions
+  server/actions.mjs        16 validated actions
+  server/settings.mjs       per-workspace settings (engine budgets, console cache/timeout)
   scripts/browser-smoke.mjs headless browser smoke (CDP, no dependencies)
+harness/   public harness: profiles, pipeline/benchmark scripts, skill, DSH plugin
+  bin/install-dsh-plugin.sh installs the console plugin into an existing DSH profile
+  plugins/ctx-audit-web/    @local/ctx-audit-web: browser half (sidebar entry + tool cards),
+                            host half (/ctx-audit/api/* + /ctx-audit-console/*), preset ctx-audit
+  skills/ctx-audit-auditor/ the v3 auditor skill
+  scripts/check-surface-parity.mjs  cross-surface contract check
 ```
 
 ---
@@ -500,8 +639,9 @@ cargo test --workspace
 cargo fmt
 cargo clippy --workspace -- -D warnings   # advisory, converging
 
+# console
 cd console
-npm test                        # session store + action validation
+node --test tests/*.test.mjs   # session store, action validation, loop guard, API (POSIX)
 node scripts/e2e.mjs            # end-to-end API checks
 node scripts/browser-smoke.mjs  # headless browser smoke
 ```

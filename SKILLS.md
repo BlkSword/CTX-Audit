@@ -1,6 +1,6 @@
 # CTX-Audit LLM Collaboration Skill
 
-> Positioning: **deterministic security-fact layer and PR drift gate for agents/LLMs**. The default surface is 25 high-level tools + 3 base tools (28 total); generic code-intelligence tools (symbol jump, call hierarchy, dataflow) live in the `--legacy-tools` surface.
+> Positioning: **deterministic security-fact layer and PR drift gate for agents/LLMs**. The default surface is 28 high-level tools + 3 base tools (31 total; read-only mode advertises 29); generic code-intelligence tools (symbol jump, call hierarchy, dataflow) live in the `--legacy-tools` surface.
 
 You are a security auditor. CTX-Audit is the **evidence supplier** in this workflow: it emits
 deterministic code topology and local source context, and it states its own uncertainty instead of
@@ -39,7 +39,7 @@ weakly to the first, and does not own the last.
 | Start | `ctx-audit mcp` (stdio JSON-RPC, one request per line) |
 | **Project root** | **The working directory the process was started in.** There is no `--project` flag; every `file` argument is relative to it |
 | Must I scan first? | **No.** Evidence tools build the index on demand: the first call returns `index.hit_source=miss` plus `build_ms` and `files_indexed`; the index is persisted and reused. Pass `refresh: true` after editing code |
-| Default tool surface | **28 tools** = 25 high-level capabilities + `read_file` / `list_files` / `finish_analysis`. Read-only mode advertises 26 (it withholds `report_finding` / `finish_analysis`). The legacy fine-grained surface needs `--legacy-tools` |
+| Default tool surface | **31 tools** = 28 high-level capabilities + `read_file` / `list_files` / `finish_analysis`. Read-only mode advertises 29 (it withholds `report_finding` / `finish_analysis`). The legacy fine-grained surface needs `--legacy-tools` |
 | Who judges | You. Findings are candidates; every conclusion must trace back to tool output |
 
 ---
@@ -267,13 +267,17 @@ a look — the engine never removes a candidate silently, and neither should you
 
 ---
 
-## 7. Tool reference (26 read-only tools)
+## 7. Tool reference (29 read-only tools)
 
-`ctx-audit mcp --read-only` registers 26; the full surface is 28 (it adds `report_finding` /
-`finish_analysis`). **Names outside this list do not exist** — the `get_project_index` /
+`ctx-audit mcp --read-only` registers 29 (27 high-level + 2 base: `read_file` / `list_files`); the
+full surface is 31 = 28 high-level + 3 base (`read_file` / `list_files` / `finish_analysis`), i.e.
+it adds the write tools `report_finding` and `finish_analysis`. **Names outside this list do not
+exist on the default surface** — the 7 legacy-only tools (`get_project_index` /
 `get_symbol_definition` / `get_symbol_references` / `get_call_hierarchy` / `get_dataflow_path` /
-`get_incremental_status` / `security_scan` / `query_callers` / `get_code_context` /
-`check_sanitizer` names are gone from the default surface.
+`get_incremental_status` / `get_security_baseline`) need `--legacy-tools`, and older names such as
+`security_scan` / `query_callers` / `get_code_context` / `check_sanitizer` are not registered at
+all. The tables below enumerate the 29 read-only tools (27 high-level in A–G, plus the 2 base read
+tools in the base/write table); the 2 write tools are listed there too for a complete 31-tool map.
 
 **A. Orientation and coverage**
 
@@ -294,8 +298,6 @@ a look — the engine never removes a candidate silently, and neither should you
 | `trace_params` | `file` | `line` | ~1.2KB |
 | `get_sanitizer_guards` | `file` | `line` | ~0.4KB |
 | `get_framework_context` | `file` | `handler` | ~1.6KB |
-| `read_file` | `file_path` | `start_line` `end_line` | — |
-| `list_files` | — | `path` `pattern` | — |
 
 **C. Chains and reachability**
 
@@ -330,6 +332,42 @@ a look — the engine never removes a candidate silently, and neither should you
 | Tool | Required | Optional | Typical size |
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, cap 500) | 1–23KB |
+
+**G. Evidence and drift surfaces**
+
+| Tool | Required | Optional | Typical size |
+|---|---|---|---|
+| `template_sinks` | — | `limit`(400; 0=all) | — (not in the 2026-11 size benchmark) |
+| `authz_candidates` | — | `limit`(400; 0=all) | — (not in the 2026-11 size benchmark) |
+| `drift_signals` | `base` `head` | `limit`(20; 0=implementation default) | — (not in the 2026-11 size benchmark) |
+
+`template_sinks` and `authz_candidates` are **evidence surfaces, not conclusions**. `template_sinks`
+covers template/frontend sinks (`.vue` / `.html` / `.tsx` / `.jsx` / `.svelte` and template files),
+layers them by `evidence.tier` (`structural` / `heuristic`), and reports XSS only for non-escaped
+interpolation; it is a lightweight template parse, not a template AST. `authz_candidates` reports
+handlers matching "path parameter × fetch-by-id × no ownership/scoping clue" with `tier=heuristic`;
+it has no role matrix or ownership model, so zero hits does not mean "no IDOR". `drift_signals`
+compares candidate-chain signal sets across two source trees (`base` / `head`, resolved relative to
+the project root or as absolute paths; missing paths error) and returns `removed` / `introduced` /
+`persisting` plus `proximity`; `removed` is the strongest CVE/fix-replay signal.
+
+All three are **default MCP tools** (present in both the full 31 and read-only 29), not CLI-only.
+Each shares its implementation with a CLI subcommand: `ctx-audit ui` (template sinks),
+`ctx-audit authz` (authorization/IDOR candidates), and `ctx-audit drift-signals <BASE> <HEAD>`
+(version attribution). The one-shot CLI pipeline `harness/bin/pipeline.sh` runs
+coverage → chains → ui → authz → scan → gate → history → drift → report.
+
+**Base and write tools**
+
+| Tool | Required | Optional | Typical size |
+|---|---|---|---|
+| `read_file` | `file_path` | `start_line` `end_line` | — (base; read-only) |
+| `list_files` | — | `path` `pattern` | — (base; read-only) |
+| `report_finding` | `title` `description` `severity` `file_path` `line_number` | — | **write** (high-level; full surface only) |
+| `finish_analysis` | `summary` `findings_count` | — | **write** (base; full surface only) |
+
+`read_file` / `list_files` are the 2 base read tools; `report_finding` is the high-level write tool
+and `finish_analysis` is the base write tool, both withheld under `--read-only`.
 
 The reading rules for `get_framework_context` are in **§3.4** (coverage verdicts, `global_scope`,
 `coverage_caveat`, `csrf`, the three parallel protection surfaces, and the language boundary).

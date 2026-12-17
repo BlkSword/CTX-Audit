@@ -201,20 +201,46 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'caw-err' }, message);
     }
 
-    /** ctx-audit's MCP tool surface, live-verified by the host half's /engine endpoint. */
+    /**
+     * ctx-audit's default MCP tool surface (31 = 28 high-level + read_file /
+     * list_files / finish_analysis), live-verified by the host half's /engine
+     * endpoint. Every name here must stay in sync with the engine's
+     * CODE_INTEL_TOOL_SURFACE + base tools; `harness/scripts/check-surface-parity.mjs`
+     * fails the build when this list and `ctx-audit mcp` disagree. The old 13
+     * legacy tool names are NOT in the default surface, so cards keyed on them
+     * would never render.
+     */
     const MCP_TOOL_NAMES = [
-      'get_project_index',
-      'get_symbol_definition',
-      'get_symbol_references',
-      'get_call_hierarchy',
+      'coverage_summary',
+      'coverage_triage',
+      'get_project_routes',
+      'explain_route',
+      'assert_verdict',
       'slice_backward',
-      'get_dataflow_path',
       'get_sanitizer_guards',
       'get_framework_context',
-      'get_incremental_status',
+      'candidate_chains',
+      'chain_dossier',
+      'assert_chain_step',
+      'pr_drift_gate',
+      'can_reach',
+      'slice_between',
+      'harness_skeleton',
+      'trace_params',
+      'payload_viability',
+      'verify_payload',
+      'audit_brief',
+      'trace_vulnerability_chain',
+      'audit_workflow',
+      'autopilot',
+      'poc_package',
+      'scan_code',
+      'template_sinks',
+      'authz_candidates',
+      'drift_signals',
+      'report_finding',
       'read_file',
       'list_files',
-      'report_finding',
       'finish_analysis',
     ];
 
@@ -801,7 +827,7 @@ window.__ModuleLoader__.load({
     }
 
 
-    /** Live engine readout of the selected target: one real MCP `get_project_index`. */
+    /** Live engine readout of the selected target: one real MCP `coverage_summary`. */
     function ProjectCard({ project, target }) {
       let body;
       if (project.phase === 'loading') body = h(Skeleton, { rows: 5 });
@@ -816,28 +842,22 @@ window.__ModuleLoader__.load({
         } else {
           body = [
             h(Row, { key: 'f', label: '扫描文件' }, `${d.filesScanned ?? '—'}${d.ms ? ` · ${d.ms}ms` : ''}`),
+            h(Row, { key: 'r', label: '端点 / 未覆盖' }, `${d.methodRoutes ?? '—'} / ${d.uncovered ?? '—'}`),
+            h(Row, { key: 'c', label: '覆盖置信' }, d.confidence || '—'),
             h(
               Row,
-              { key: 'ab', label: '语义分析' },
-              d.analysisBacked === true
-                ? h('span', { className: 'caw-ok' }, 'analysis_backed')
-                : h('span', { className: 'caw-muted' }, '仅启发式 / 未就绪'),
+              { key: 'bl', label: '覆盖盲区' },
+              (d.blindness || []).length
+                ? h('span', { className: 'caw-warn' }, (d.blindness || []).join(', '))
+                : h('span', { className: 'caw-ok' }, '无'),
             ),
-            h(Row, { key: 'p', label: '主语言' }, (d.primaryLanguages || []).join(', ') || '—'),
-            h(Row, { key: 'h', label: '仅启发式' }, (d.heuristicLanguages || []).join(', ') || '—'),
             h(
               Row,
-              { key: 'b', label: '构建上下文' },
-              h(
-                'span',
-                {
-                  className: d.buildConfidence === 'derived_from_build_artifacts' ? 'caw-ok' : 'caw-muted',
-                  title: d.buildNote || '',
-                },
-                d.buildConfidence || 'unknown',
-              ),
+              { key: 't', label: '索引截断' },
+              d.indexTruncated === true
+                ? h('span', { className: 'caw-bad' }, '是（超出上限）')
+                : h('span', { className: 'caw-muted' }, d.indexTruncated === false ? '否' : '—'),
             ),
-            h(Row, { key: 'c', label: '索引缓存' }, d.cacheHitSource || '—'),
             h(
               'div',
               { key: 'src', className: 'caw-muted', style: { marginTop: '6px' } },

@@ -14,7 +14,7 @@
 | 维度 | 重置前的实际变化 |
 |---|---|
 | 顶层 CLI 命令 | 一次移除 7 个（`agent` / `run` / `sessions` / `round` / `pipeline` / `cron` / `feedback`） |
-| MCP 默认工具面 | 10 个高阶工具 → 25 个 → 28 个（2026-12） |
+| MCP 默认工具面 | 10 → 25 → 28 个高阶工具（2026-12）；完整面 = 28 个高阶 + 3 个基础工具（共 31 个），只读 29 个。2026-12 起 3 个证据工具 `template_sinks` / `authz_candidates` / `drift_signals` 纳入默认面（CLI 保留 `ui` / `authz` / `drift-signals` 子命令与 `harness/bin/pipeline.sh`） |
 | 控制台 | React → Vue 3 重写 |
 
 SemVer 对 `0.y.z` 的定义正是这件事：

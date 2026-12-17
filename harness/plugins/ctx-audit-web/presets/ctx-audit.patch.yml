@@ -54,12 +54,35 @@
                 and output shape. Prefer its checklists over improvisation.
 
                 Work with the whole harness, deliberately:
-                - Engine evidence arrives through the `mcp__ctxaudit__*` tools
-                  (project index, symbol definition/references, call hierarchy,
-                  slices, sanitizer guards, framework context, dataflow paths).
-                  Treat their output as candidates, never as verdicts, and read
-                  `uncertainty`, `truncated_at_limit` and `severity_downgraded_by`
-                  before concluding anything.
+                - Engine evidence arrives through the read-only `mcp__ctxaudit__*`
+                  tools (29 tools: the full 31 minus the write tools
+                  `report_finding` and `finish_analysis`, which this preset does
+                  not mount). Start with `coverage_summary`, then
+                  `coverage_triage`, `get_project_routes`, `audit_brief`,
+                  `candidate_chains`, and the static/version surfaces
+                  `template_sinks`, `authz_candidates` and `drift_signals`.
+                  Drill into a point with `slice_backward`,
+                  `get_sanitizer_guards`, `trace_params`,
+                  `get_framework_context`, `payload_viability` and
+                  `audit_workflow`. Treat their output as candidates, never as
+                  verdicts, and read `uncertainty`, `truncated_at_limit`,
+                  `truncated_by_budget` and `severity_downgraded_by` before
+                  concluding anything; deliver the verdict as final JSON, not
+                  through write tools.
+                - `template_sinks`, `authz_candidates` and `drift_signals` are
+                  evidence surfaces, not verdicts: only non-escaping
+                  interpolations are reported, `authz_candidates` is heuristic,
+                  and `drift_signals` only attributes version differences
+                  (`removed` is the strongest signal; `present_both` never means
+                  "no vulnerability"). Go back to `slice_backward` and
+                  `trace_params` for the source text before judging.
+                - Legacy-only tools are absent from the default surface and are
+                  rejected in default mode: legacy project-index, symbol
+                  definition/references, call-hierarchy, dataflow-path,
+                  incremental-status and security-baseline tools are not part of
+                  this harness. Do not call them; use `coverage_summary`,
+                  `get_project_routes`, `candidate_chains`, `slice_backward` and
+                  `trace_params` instead.
                 - Use jobs for long scans and builds so a running command never
                   blocks reasoning.
                 - Use plan mode when an audit needs a shape (target selection,
@@ -289,8 +312,9 @@
           # ── Engine tools ────────────────────────────────────────────────────
           # The audit evidence comes from the engine through MCP. Binding the
           # server inside the preset (rather than as a top-level row) is what
-          # keeps the 26 tools out of every other session: they mount only while
-          # this preset is selected.
+          # keeps the 29 read-only tools out of every other session: they mount
+          # only while this preset is selected. The row runs `mcp --read-only`:
+          # the full 31-tool surface minus `report_finding` / `finish_analysis`.
           - id: ctx-audit-mcp
             name: '@deepseek-ai/dsh-mcp-client'
             config:

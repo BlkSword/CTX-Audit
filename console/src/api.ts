@@ -178,6 +178,53 @@ export interface WorkspaceLedger {
   }>
 }
 
+export interface UiSurfaceItem {
+  kind?: string
+  sink?: string
+  file?: string
+  line?: number
+  context?: string
+  controllability?: string
+  expr?: string
+  guard?: { kind?: string; present?: boolean; scope?: string }
+  evidence?: { tier?: string; killed_at?: string | null; tier_basis?: string; passed?: string[] }
+}
+
+export interface AuthzSurfaceItem {
+  file?: string
+  line?: number
+  route?: string
+  param?: string
+  query_call?: string
+  scoping_present?: boolean
+  evidence?: { tier?: string; note?: string }
+}
+
+export interface SurfacesReport {
+  ok: boolean
+  ui: {
+    ok: boolean
+    candidates: number
+    byKind: Record<string, number>
+    byTier: Record<string, number>
+    filesScanned: number | null
+    items: UiSurfaceItem[]
+    durationMs?: number
+    error?: string
+  }
+  authz: {
+    ok: boolean
+    candidates: number
+    filesScanned: number | null
+    note?: string | null
+    items: AuthzSurfaceItem[]
+    durationMs?: number
+    error?: string
+  }
+  pipeline: { path: string; report: Record<string, unknown> } | null
+  durationMs?: number
+}
+
 export interface GateVerdict {
   severity: string
   kind: string
@@ -194,13 +241,9 @@ export interface GateReport {
 }
 
 /**
- * API base: the console runs standalone at `/` (API at `/api`) and embedded in
- * the DSH web surface at `/console` (API at `/api/console`).
- */
-/**
  * Where the API lives depends on who is serving this page:
- *   /console            the DSH host plugin's first mount
- *   /ctx-audit-console  the same plugin, current mount
+ *   /ctx-audit-console  the DSH host plugin's mount
+ *   /console            an older plugin mount (redirected by the host)
  *   /                   the standalone server
  * A page served under a prefix owns <prefix>/api; the root server owns /api.
  */
@@ -287,6 +330,11 @@ export const api = {
       json<{ ok: boolean; dossier?: ChainDossier; error?: string; durationMs?: number }>(r),
     ),
 
+  surfaces: (id: string, refresh = false) =>
+    fetch(`${API_BASE}/workspaces/${id}/surfaces${refresh ? '?refresh=1' : ''}`).then((r) =>
+      json<SurfacesReport>(r),
+    ),
+
   gate: (id: string, base: string, head: string, strict: boolean) =>
     fetch(`${API_BASE}/workspaces/${id}/gate`, {
       method: 'POST',
@@ -302,24 +350,6 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ args }),
     }).then((r) => json<ActionResult>(r)),
-
-  agentStatus: (cwd: string, replies = false) =>
-    fetch(`${API_BASE}/agent?cwd=${encodeURIComponent(cwd)}${replies ? '&replies=1' : ''}`).then((r) =>
-      json<{
-        ok: boolean
-        sessionId: string | null
-        available?: boolean
-        replies?: Array<{ at?: number; text: string; kind?: 'assistant' | 'tool'; tool?: string }>
-        error?: string
-      }>(r),
-    ),
-
-  agentPrompt: (cwd: string, text: string) =>
-    fetch(`${API_BASE}/agent`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ cwd, text }),
-    }).then((r) => json<{ ok: boolean; sessionId?: string; created?: boolean; accepted?: boolean; error?: string }>(r)),
 
   addActionEvidence: (
     id: string,
@@ -396,8 +426,8 @@ export const api = {
 // ── Settings ─────────────────────────────────────────────────────────────
 
 export interface Settings {
-  engine: { readOnly: boolean; maxToolBytes: number; indexMaxFiles: number; verifyDir: string; binary: string }
-  console: { cacheTtlMs: number; runTimeoutMs: number; maxParallelRuns: number }
+  engine: { maxToolBytes: number; indexMaxFiles: number; verifyDir: string; binary: string }
+  console: { cacheTtlMs: number; runTimeoutMs: number }
   scope: string
   overrides: string[]
 }

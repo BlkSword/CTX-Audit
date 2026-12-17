@@ -44,4 +44,5 @@ fi
 
 echo "DSH 公共模板安装完成：$HOME_DIR"
 echo "接下来把私有 provider 配置与 secrets.env 覆盖到对应目录。"
-echo "审计预设：./harness/bin/install-dsh-preset.sh 把 ctx-audit 预设与 skill 装进你的 DSH。"
+echo "审计控制台插件（内置 ctx-audit 预设 + MCP 行 + skill）：./harness/bin/install-dsh-plugin.sh"
+echo "（本脚本只装 profile 模板、skill 与 settings；不装控制台 bundle。）"

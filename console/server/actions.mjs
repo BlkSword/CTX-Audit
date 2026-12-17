@@ -6,7 +6,7 @@
  * can never compose an arbitrary command line.
  */
 
-/** @typedef {{ id: string, label: string, description: string, args: Array<{name: string, required?: boolean, pattern?: RegExp, hint?: string}>, build: (ws: {path: string}, args: Record<string, string>) => string[] }} Action */
+/** @typedef {{ id: string, label: string, description: string, when?: string, args: Array<{name: string, required?: boolean, pattern?: RegExp, hint?: string}>, build: (ws: {path: string}, args: Record<string, string>, options?: {analysisDir?: string, workspaceId?: string}) => string[] }} Action */
 
 /** @type {Action[]} */
 export const ACTIONS = [
@@ -16,7 +16,10 @@ export const ACTIONS = [
     label: '审计驾驶舱',
     description: '覆盖率摘要 + 排序待审清单 + 证据包',
     args: [{ name: 'limit', pattern: /^\d{1,4}$/, hint: '待审条数上限' }],
-    build: (ws, a) => ['audit', ws.path, '-o', 'json', '--limit', a.limit ?? '200'],
+    // The CLI's default `-O report` is relative to the audited project's cwd.
+    // The console must not write into the project it is only reading, so it
+    // always supplies a state-dir path (the server passes its own stateDir).
+    build: (ws, a, opts = {}) => ['audit', ws.path, '-O', opts.analysisDir ?? '.ctx-audit/audit', '-o', 'json', '--limit', a.limit ?? '200'],
   },
   {
     id: 'chains',
@@ -162,12 +165,35 @@ export const ACTIONS = [
     },
   },
   {
-    id: 'signal-chain',
-    when: '人工判定之后，把结论写成信号存下来，供下一轮复用。',
-    label: '三角色信号链',
-    description: '循环界 / 守卫检索 / 写 sink 累积性候选',
-    args: [],
-    build: (ws) => ['signal-chain', ws.path, '-o', 'json'],
+    id: 'ui',
+    when: '项目有 .vue/.html/.tsx 等模板或前端代码时用：找未转义插值、v-html/innerHTML、动态属性绑定。只给证据，不判决。',
+    label: '模板/前端 sink',
+    description: '模板与前端 sink 证据面（ui）',
+    args: [{ name: 'limit', pattern: /^\d{1,4}$/, hint: '条数上限（0=全部）' }],
+    build: (ws, a) => ['ui', ws.path, '--limit', a.limit ?? '200', '-o', 'json'],
+  },
+  {
+    id: 'authz',
+    when: '想核对「路径参数 × 按 id 取对象 × 未见归属校验」的越权线索时用。启发式证据面，仍需读归属逻辑。',
+    label: '越权/IDOR 线索',
+    description: '路径参数、按 id 查询与缺归属线索（authz）',
+    args: [{ name: 'limit', pattern: /^\d{1,4}$/, hint: '条数上限（0=全部）' }],
+    build: (ws, a) => ['authz', ws.path, '--limit', a.limit ?? '200', '-o', 'json'],
+  },
+  {
+    id: 'drift-signals',
+    when: '手上有漏洞版与修复版两棵源码树时用：比较候选链信号，看修复到底移除了/新增了哪些汇。参数是相对当前工作区的源码树目录。',
+    label: '版本差异信号',
+    description: '两棵源码树的候选链信号差异（removed / introduced / persisting）',
+    args: [
+      // Relative trees inside the workspace only: no `..`, no leading dot/absolute path,
+      // no shell metacharacters. The argv is passed directly to spawn (no shell), but a
+      // stray `..` would still let the console read outside the selected workspace.
+      { name: 'base', required: true, pattern: /^(?!.*\.\.)[A-Za-z0-9_\-][A-Za-z0-9_\-./ :]{0,299}$/, hint: '基准源码树目录（相对工作区，漏洞版）' },
+      { name: 'head', required: true, pattern: /^(?!.*\.\.)[A-Za-z0-9_\-][A-Za-z0-9_\-./ :]{0,299}$/, hint: '对比源码树目录（相对工作区，修复版）' },
+      { name: 'limit', pattern: /^\d{1,4}$/, hint: '每类样本上限' },
+    ],
+    build: (_ws, a) => ['drift-signals', a.base, a.head, '--limit', a.limit ?? '20', '-o', 'json'],
   },
   {
     id: 'diff-routes',
