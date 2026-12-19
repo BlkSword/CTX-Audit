@@ -578,6 +578,7 @@ fn missing_permission_candidates(project: &Path, files: &[(String, String)], id:
         "by_state": by_state,
         "by_coverage": by_coverage,
         "by_classification": by_class,
-        "note": "方法级缺权限注解证据（heuristic）：只读端点表 annotation_state 事实；覆盖状态与缺注解须一起读；“缺注解”不是漏洞结论",
+        // 面向控制台/Agent 的顶层摘要：total_hits 与 by_* 是完整计数（items 受 limit 截断）。
+        "note": "方法级缺权限注解证据（heuristic）：只读端点表 annotation_state 事实；覆盖状态与缺注解须一起读；“缺注解”不是漏洞结论。分类：no_global_guard_no_annotation=未覆盖且无注解（高）；annotation_without_consumer=写了注解但无消费者；covered_by_global_config_no_annotation=仅全局门覆盖、无方法级权限注解；explicitly_permitted_no_annotation=显式放行（anon/permitAll）",
     })
 }

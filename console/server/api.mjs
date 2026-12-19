@@ -681,6 +681,20 @@ export function createConsoleApi(options) {
             filesScanned: azData.files_scanned ?? null,
             note: azData.note ?? null,
             items: Array.isArray(azData.items) ? azData.items.slice(0, 40) : [],
+            // 缺权限注解证据面（authz-permission-candidates/v1）：只呈事实 + 分桶计数，
+            // 不判决；“仅全局门覆盖、无方法级权限注解”与“未覆盖且无注解”是两类风险，不混计。
+            permission: azData.permission_candidates && typeof azData.permission_candidates === 'object'
+              ? {
+                  schema: azData.permission_candidates.schema ?? null,
+                  totalHits: Number(azData.permission_candidates.total_hits ?? 0),
+                  byClassification: azData.permission_candidates.by_classification ?? {},
+                  byCoverage: azData.permission_candidates.by_coverage ?? {},
+                  truncatedAtLimit: Boolean(azData.permission_candidates.truncated_at_limit)
+                    || (Array.isArray(azData.permission_candidates.items) && azData.permission_candidates.items.length > 40),
+                  note: azData.permission_candidates.note ?? null,
+                  items: Array.isArray(azData.permission_candidates.items) ? azData.permission_candidates.items.slice(0, 40) : [],
+                }
+              : null,
             durationMs: authz.durationMs,
             error: authz.ok ? undefined : (authz.stderr ?? authz.error),
           },

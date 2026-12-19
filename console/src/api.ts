@@ -200,6 +200,32 @@ export interface AuthzSurfaceItem {
   evidence?: { tier?: string; note?: string }
 }
 
+export interface PermissionCandidateItem {
+  kind?: string
+  classification?: string
+  file?: string
+  line?: number
+  handler?: string | null
+  handler_line?: number | null
+  route?: string | null
+  http_method?: string | null
+  annotation_absent?: boolean
+  annotation_state?: string
+  annotations_present?: string[]
+  global_coverage?: string | null
+  evidence?: { tier?: string; note?: string }
+}
+
+export interface PermissionSurface {
+  schema?: string | null
+  totalHits: number
+  byClassification: Record<string, number>
+  byCoverage: Record<string, number>
+  truncatedAtLimit?: boolean
+  note?: string | null
+  items: PermissionCandidateItem[]
+}
+
 export interface SurfacesReport {
   ok: boolean
   ui: {
@@ -218,6 +244,7 @@ export interface SurfacesReport {
     filesScanned: number | null
     note?: string | null
     items: AuthzSurfaceItem[]
+    permission?: PermissionSurface | null
     durationMs?: number
     error?: string
   }

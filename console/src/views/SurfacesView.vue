@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api, type SurfacesReport, type UiSurfaceItem, type AuthzSurfaceItem } from '../api'
+import { api, type SurfacesReport, type UiSurfaceItem, type AuthzSurfaceItem, type PermissionCandidateItem } from '../api'
 
 const route = useRoute()
 const workspaceId = computed(() => String(route.params.id ?? ''))
@@ -41,6 +41,25 @@ const authzItems = computed<AuthzSurfaceItem[]>(() => {
   const q = filter.value.trim().toLowerCase()
   return q ? items.filter((i) => matches(q, [i.route, i.param, i.file, i.line, i.query_call])) : items
 })
+
+const permission = computed(() => data.value?.authz.permission ?? null)
+const permissionItems = computed<PermissionCandidateItem[]>(() => {
+  const items = permission.value?.items ?? []
+  const q = filter.value.trim().toLowerCase()
+  return q ? items.filter((i) => matches(q, [i.route, i.handler, i.file, i.line, i.http_method, i.classification, i.global_coverage])) : items
+})
+const permissionBuckets = computed<Array<{ key: string; count: number }>>(() => {
+  const map = permission.value?.byClassification ?? {}
+  return Object.entries(map).map(([key, count]) => ({ key, count }))
+})
+
+function bucketLabel(key: string): string {
+  if (key === 'no_global_guard_no_annotation') return '未覆盖且无注解'
+  if (key === 'annotation_without_consumer') return '写了注解但无消费者'
+  if (key === 'covered_by_global_config_no_annotation') return '仅全局门覆盖、无方法级注解'
+  if (key === 'explicitly_permitted_no_annotation') return '显式放行'
+  return key
+}
 
 interface PipelineRow { name: string; exit: number | null; summary: string }
 
@@ -169,6 +188,50 @@ function tierTone(item: UiSurfaceItem): string {
           <div class="empty-title">无越权候选</div>
           <div class="hint">该证据面是启发式锚点；无命中不代表不存在越权问题。</div>
         </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">缺权限注解证据面</div>
+          <div class="panel-sub">来自引擎 <code>authz</code> 的 <code>permission_candidates</code>：方法级未读到生效权限注解的事实 + 覆盖状态；不是漏洞结论，需结合全局门/业务归属判定</div>
+        </div>
+      </div>
+      <div class="panel-body flush">
+        <el-alert v-if="data && !data.authz.ok" :title="data.authz.error || 'authz 阶段失败'" type="error" :closable="false" show-icon />
+        <div v-if="permission" style="display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px">
+          <span class="chip info">合计 {{ permission.totalHits }}</span>
+          <span v-for="b in permissionBuckets" :key="b.key" class="chip" :class="b.key === 'no_global_guard_no_annotation' ? 'danger' : b.key === 'annotation_without_consumer' ? 'warn' : 'info'">
+            {{ bucketLabel(b.key) }} {{ b.count }}
+          </span>
+          <span v-if="permission.truncatedAtLimit" class="chip warn">items 已按 limit 截断</span>
+        </div>
+        <el-table v-if="permissionItems.length" :data="permissionItems" v-loading="loading" size="small" max-height="360" stripe>
+          <el-table-column prop="http_method" label="方法" width="78" />
+          <el-table-column prop="route" label="路由" min-width="190" show-overflow-tooltip />
+          <el-table-column prop="handler" label="handler" width="150" show-overflow-tooltip />
+          <el-table-column label="位置" min-width="250" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono" style="font-size: 10.5px">{{ row.file }}:{{ row.line }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="覆盖状态" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono" style="font-size: 10.5px">{{ row.global_coverage }}<template v-if="row.annotations_present && row.annotations_present.length"> · {{ row.annotations_present.join(',') }}</template></span>
+            </template>
+          </el-table-column>
+          <el-table-column label="分桶" min-width="200">
+            <template #default="{ row }">
+              <span class="chip info">{{ bucketLabel(row.classification || '') }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div v-else-if="data && data.authz.ok" class="empty">
+          <div class="empty-title">无缺权限注解候选</div>
+          <div class="hint">仅表示引擎在该项目未读到方法级权限注解的缺席证据；不代表不存在细粒度权限控制。</div>
+        </div>
+        <div v-else></div>
       </div>
     </div>
 

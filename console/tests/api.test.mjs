@@ -23,7 +23,7 @@ const args = process.argv.slice(2)
 if (args[0] === '--version') { console.log('ctx-audit 0.0.0-fake'); process.exit(0) }
 const out = (value) => { console.log(JSON.stringify(value)); process.exit(0) }
 if (args[0] === 'ui') out({ candidates: 1, by_kind: { xss: 1 }, by_tier: { structural: 1 }, files_scanned: 3, items: [{ kind: 'xss', sink: 'v-html', file: 'src/App.vue', line: 10, expr: 'v-html="x"', evidence: { tier: 'structural' } }] })
-if (args[0] === 'authz') out({ candidates: 1, files_scanned: 3, items: [{ file: 'src/a.js', line: 2, route: '/u/:id', param: 'id', query_call: 'findById', scoping_present: false, evidence: { tier: 'heuristic' } }] })
+if (args[0] === 'authz') out({ candidates: 1, files_scanned: 3, items: [{ file: 'src/a.js', line: 2, route: '/u/:id', param: 'id', query_call: 'findById', scoping_present: false, evidence: { tier: 'heuristic' } }], permission_candidates: { schema: 'authz-permission-candidates/v1', total_hits: 3, by_classification: { covered_by_global_config_no_annotation: 2, no_global_guard_no_annotation: 1 }, by_coverage: { covered_by_global_config: 2, no_global_match_found: 1 }, truncated_at_limit: false, items: [{ kind: 'missing_permission_annotation', classification: 'no_global_guard_no_annotation', file: 'src/UserController.java', line: 9, handler: 'list', route: '/users', http_method: 'GET', annotation_state: 'absent', annotations_present: [], global_coverage: 'no_global_match_found', evidence: { tier: 'heuristic' } }] } })
 if (args[0] === 'audit') out({ files_indexed: 3, coverage: { method_routes: 4, uncovered: 1 }, worklist: [] })
 if (args[0] === 'chain') out({ chains: [], stats: {} })
 out({
@@ -119,6 +119,11 @@ test('console settings are wired to the engine, and the new evidence surfaces ar
     assert.equal(r.body.ui.items[0].sink, 'v-html')
     assert.equal(r.body.authz.candidates, 1)
     assert.equal(r.body.authz.items[0].query_call, 'findById')
+    // 缺权限注解证据面：独立 section，只呈事实 + 分桶计数。
+    assert.equal(r.body.authz.permission.totalHits, 3)
+    assert.equal(r.body.authz.permission.byClassification.no_global_guard_no_annotation, 1)
+    assert.equal(r.body.authz.permission.items[0].classification, 'no_global_guard_no_annotation')
+    assert.equal(r.body.authz.permission.items[0].handler, 'list')
     assert.equal(r.body.pipeline, null)
 
     // A pipeline report is read from the workspace's .ctx-audit/pipeline/report.json (read-only).
