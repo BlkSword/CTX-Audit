@@ -34,9 +34,12 @@ pub(crate) fn chain_language_of(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "js" | "mjs" | "cjs" | "jsx" => "js",
         "ts" | "tsx" => "ts",
-        "java" => "java",
+        "java" | "kt" | "kts" => "java",
         "py" => "py",
         "go" => "go",
+        // 2026-12-19 A13：C/C++ 进链层（此前只有正则+污点）。链层只做 sink 面与同语言名字级可达；
+        // 没有 C web 框架 detector ⇒ 无路由入口，候选多为 sink 级 heuristic（不伪装有路由）。
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => "c",
         _ => "other",
     }
 }
@@ -149,6 +152,23 @@ pub(crate) fn definitions(content: &str, lang: &str) -> Vec<(String, u32)> {
             }
             "go" => {
                 if t.starts_with("func ") {
+                    if let Some(name) = ident_before_paren(t) {
+                        out.push((name, ln));
+                    }
+                }
+            }
+            // C/C++：函数定义形如 `int foo(...) {`（名字前有返回类型，非 if/for/while/switch/return）。
+            "c" => {
+                if t.contains('(') && t.contains('{') && !t.contains('=') && !t.starts_with("//")
+                    && !t.starts_with('#') && !t.starts_with("typedef") && !t.starts_with("struct")
+                    && !["if", "for", "while", "switch", "return", "else", "do"].iter().any(|k| t.starts_with(k))
+                {
+                    if let Some(name) = ident_before_paren(t) {
+                        out.push((name, ln));
+                    }
+                }
+                // 多行签名：`int foo(\n  char *buf) {`
+                else if t.ends_with('(') && !t.contains('=') {
                     if let Some(name) = ident_before_paren(t) {
                         out.push((name, ln));
                     }
@@ -515,7 +535,7 @@ pub(crate) fn scan_sinks_with(
     extra: &[(String, String)],
     include_builtin: bool,
 ) -> Vec<Value> {
-    const PATTERNS: [(&str, &[&str]); 18] = [
+    const PATTERNS: [(&str, &[&str]); 19] = [
         (
             "exec",
             &[
@@ -528,6 +548,11 @@ pub(crate) fn scan_sinks_with(
                 "exec.Command(",
                 "os.system(",
                 "subprocess.",
+                // C/C++ 命令执行面（A13：C/C++ 进链层）
+                "system(",
+                "popen(",
+                "execve(",
+                "execl(",
             ],
         ),
         // ── 表达式/脚本执行类汇（W3）──────────────────────────────────
@@ -643,6 +668,10 @@ pub(crate) fn scan_sinks_with(
                 "FileOutputStream",
                 "os.WriteFile",
                 "write_text(",
+                // C/C++ 文件写入面
+                "fopen(",
+                "open(",
+                "freopen(",
             ],
         ),
         (
@@ -710,6 +739,29 @@ pub(crate) fn scan_sinks_with(
                 "response.headers.set(",
             ],
         ),
+        // XSS：模板/前端非转义输出。只认明确的非转义形态（Vue/React/Thymeleaf 默认转义不在此列）；
+        // 命中后还要过同行上下文判定（见循环内 kind == "xss" 分支），避免 `innerHTML = "<div>"` 常量刷噪声。
+        (
+            "xss",
+            &[
+                "v-html",
+                "th:utext",
+                "dangerouslySetInnerHTML",
+                "innerHTML",
+                "outerHTML",
+                "document.write(",
+                "insertAdjacentHTML(",
+                "th:onclick",
+                "onclick=",
+                "onerror=",
+                ".html(",
+                "[innerHTML]",
+                "ng-bind-html",
+                "{{{ ",
+                "|safe",
+                "{@html",
+            ],
+        ),
     ];
     use rayon::prelude::*;
     let indexed: Vec<(String, String)> = files.iter().take(max_index_files()).cloned().collect();
@@ -719,7 +771,7 @@ pub(crate) fn scan_sinks_with(
         .flat_map(|(path, content)| {
             let mut local: Vec<Value> = Vec::new();
             let lang = chain_language_of(path);
-            if !matches!(lang, "js" | "ts" | "java" | "py" | "go") {
+            if !matches!(lang, "js" | "ts" | "java" | "py" | "go" | "c") {
                 return local;
             }
             for (idx, raw) in content.lines().enumerate() {
@@ -782,6 +834,30 @@ pub(crate) fn scan_sinks_with(
                                     || raw.contains("groovy")
                                     || path.ends_with(".groovy");
                                 if !groovy_ctx {
+                                    continue;
+                                }
+                            }
+                            // xss：模板/前端非转义输出必须带数据来源/表达式绑定或事件处理器里引用变量；
+                            // 纯常量写入（`el.innerHTML = "<div>"`、`onclick="return false"`）不是候选。
+                            if *kind == "xss" {
+                                let lower_raw = raw.to_ascii_lowercase();
+                                let dynamic_var = raw.contains("${") || raw.contains("{{") || raw.contains("[(${")
+                                    || raw.contains("+ ") || raw.contains("+=") || raw.contains("`")
+                                    || lower_raw.contains("req.") || lower_raw.contains("request.")
+                                    || lower_raw.contains("params.") || lower_raw.contains("query.")
+                                    || lower_raw.contains("body.") || lower_raw.contains("result.")
+                                    || lower_raw.contains("data.") || lower_raw.contains("row.")
+                                    || lower_raw.contains("item.") || lower_raw.contains("userinput")
+                                    || lower_raw.contains("user.") || lower_raw.contains("content")
+                                    || lower_raw.contains("title") || lower_raw.contains("message");
+                                // 直接给变量名/表达式绑定（如 `v-html="html"`、`th:utext="${x}"`）也算动态
+                                let quoted_attr = raw.contains("=\"");
+                                if !dynamic_var && !quoted_attr {
+                                    continue;
+                                }
+                                // 模板默认转义：纯静态属性值（不含插值/绑定变量）不算
+                                let sets_static = raw.contains("innerHTML = \"<") || raw.contains("innerHTML=\"<");
+                                if sets_static {
                                     continue;
                                 }
                             }
@@ -920,7 +996,7 @@ pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value
     let mut out = Vec::new();
     for (path, content) in files.iter().take(max_index_files()) {
         let lang = chain_language_of(path);
-        if !(path.ends_with(".java") || matches!(lang, "js" | "ts")) {
+        if !(path.ends_with(".java") || matches!(lang, "js" | "ts" | "java" | "c")) {
             continue;
         }
         // 测试/示例代码不是生产攻击面：其危险调用不应成为候选链入口。
@@ -928,7 +1004,11 @@ pub(crate) fn collect_entries(files: &[(String, String)], id: &str) -> Vec<Value
             continue;
         }
         let scan = scan_routes_in_file_prefixed(path, content, "", id, "");
-        for r in scan.routes {
+        let mut route_rows: Vec<Value> = scan.routes;
+        // Next.js app-router 文件系统路由（page/route）不是注解声明：链入口也必须看见它们，
+        // 否则 `next_app_router_routes` 只存在于端点表、链层仍靠词表兜底。
+        route_rows.extend(super::routes::next_app_router_routes(path, content));
+        for r in route_rows {
             if r.get("scope").and_then(|v| v.as_str()) != Some("method") {
                 continue;
             }
@@ -995,6 +1075,42 @@ pub(crate) fn auth_map(root: &Path, files: &[(String, String)], id: &str) -> BTr
                 .unwrap_or("unknown")
                 .to_string();
             out.insert((file, line), verdict);
+        }
+    }
+    out
+}
+
+/// 方法级鉴权注解映射：(文件, 映射行) → (注解名, 状态)。
+///
+/// RuoYi 盲区：`entry.auth` 只有全局判定时，`@RequiresPermissions` 等权限注解在链档里完全不可见。
+/// 本映射单独提供注解证据，不改 `entry.auth` 的既有取值（`gate`/`workflow` 依赖它）。
+/// 状态：`covered`（有消费者认领）/ `present_without_consumer` / `aspect`（切面自定义注解）。
+#[allow(clippy::type_complexity)]
+pub(crate) fn auth_annotation_map(root: &Path, files: &[(String, String)], id: &str) -> BTreeMap<(String, u32), (String, &'static str)> {
+    let table = compute_routes(root, files, id, false, &RouteFilter::default(), false);
+    let mut out = BTreeMap::new();
+    if let Some(routes) = table.data.get("routes").and_then(|v| v.as_array()) {
+        for r in routes {
+            if r.get("scope").and_then(|v| v.as_str()) != Some("method") {
+                continue;
+            }
+            let Some(state) = r.get("annotation_state").and_then(|v| v.as_str()) else { continue };
+            let by = r
+                .get("annotation_covered_by")
+                .or_else(|| r.get("annotation_aspect_by"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if by.is_empty() {
+                continue;
+            }
+            let file = r.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let line = r.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let label: &'static str = match state {
+                "covered" => "covered",
+                "aspect" => "aspect",
+                _ => "present_without_consumer",
+            };
+            out.insert((file, line), (by.to_string(), label));
         }
     }
     out
@@ -1158,7 +1274,7 @@ pub(crate) fn candidates_legacy(
     let mut contents: BTreeMap<String, String> = BTreeMap::new();
     for (path, content) in files.iter().take(max_index_files()) {
         let lang = chain_language_of(path);
-        if !matches!(lang, "js" | "ts" | "java" | "py" | "go") {
+        if !matches!(lang, "js" | "ts" | "java" | "py" | "go" | "c") {
             continue;
         }
         let file_defs = definitions(content, lang);

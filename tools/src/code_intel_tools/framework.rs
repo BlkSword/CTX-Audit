@@ -618,7 +618,10 @@ fn go_middleware_guards(files: &[(String, String)]) -> Vec<MiddlewareGuard> {
                     .rev()
                     .collect();
                 let recv = recv.trim().to_ascii_lowercase();
-                if GLOBAL_RECV.contains(&recv.as_str()) {
+                // echo / fiber / chi 等也使用 `e.Use(...)` / `app.Use(...)` 的写法：
+                // 接收者名单覆盖常见变量名；框架名仍记 gin 兼容口径，但 `framework` 用 `go-use` 便于上层区分。
+                let is_echo_or_fiber = recv == "e" || recv == "app" || recv == "v" || recv == "api" || recv == "srv";
+                if GLOBAL_RECV.contains(&recv.as_str()) || is_echo_or_fiber {
                     if let Some(inner) = call_args(t, pos + 4) {
                         if authish(inner) {
                             out.push(MiddlewareGuard {
@@ -633,6 +636,8 @@ fn go_middleware_guards(files: &[(String, String)]) -> Vec<MiddlewareGuard> {
                     }
                 }
             }
+            // `e.Use(authMw)` / `r.Use(...)` 已在上方按接收者白名单覆盖；chi 的 `r.Use(middleware)` 同理。
+            // Echo：`e.GET("/x", authHandler)` 或 `api := e.Group("/api")`（go_middleware 无 Group 语义，跳过）。
             if let Some(pos) = t.find(".Group(") {
                 if let Some(inner) = call_args(t, pos + 6) {
                     let args = split_args(inner);
@@ -2937,11 +2942,13 @@ pub(crate) fn policy_sources(
 pub(crate) fn unmodelled_route_declaration(path: &str, content: &str) -> Option<&'static str> {
     let normalized = path.replace('\\', "/").to_lowercase();
     let file_name = normalized.rsplit('/').next().unwrap_or("");
-    if (file_name == "urls.py" || normalized.contains("/urls/")) && content.contains("urlpatterns") {
-        return Some("django");
+    // 2026-12-19：Django urlpatterns / Rails routes.rb 已由 routes_syntax 解析为路由条目，不再报未建模。
+    // （仍保留未识别的 Django 文件系统约定之外的信号：内容含 urlpatterns 但非 urls.py 且 0 条解析时由确认逻辑兜底）
+    if file_name == "urls.py" || normalized.ends_with("urls.py") {
+        return None;
     }
-    if file_name == "routes.rb" && (content.contains(" get '") || content.contains(" post '") || content.contains("resources ")) {
-        return Some("rails");
+    if file_name == "routes.rb" {
+        return None;
     }
     // 以下栈**没有**路由解析器：只给"这里有端点声明但未建模"的信号。
     // 否则消费者会把空端点表读成"没有攻击面"（R252 T3 实测：PHP/Rust/C# 完全静默）。
@@ -2980,11 +2987,24 @@ pub(crate) fn unmodelled_route_declaration(path: &str, content: &str) -> Option<
     {
         return Some("elixir-phoenix");
     }
-    if ext == "kt" && (content.contains("routing {") || content.contains("get(\"/")) {
-        return Some("kotlin-ktor");
+    // Kotlin Ktor 已由 routes_syntax 的 `is_kt` 分支解析 ⇒ 不再报未建模。
+    if ext == "kt" || ext == "kts" {
+        return None;
     }
     if ext == "scala" && (content.contains("path(\"") || content.contains("get {")) {
         return Some("scala-play");
+    }
+    // C/C++ Web 框架（crow / cpp-httplib / drogon）：当前无链层路由解析，但端点确实存在，
+    // 必须报“未建模”而不是静默（P2 边界：0 路由不能读成“没有攻击面”）。
+    if matches!(ext, "cpp" | "cc" | "cxx" | "h" | "hpp") {
+        if content.contains("CROW_ROUTE(")
+            || content.contains("svr.Get(")
+            || content.contains("svr.Post(")
+            || content.contains("registerHandler(")
+            || content.contains("HttpServer::addRoute")
+        {
+            return Some("cpp-web");
+        }
     }
     None
 }
@@ -3144,9 +3164,17 @@ pub(crate) fn scan_routes_in_file_prefixed(
     let role = policy_file_role(path);
     // 非注解式栈（JS/TS/Go/Python）：走语法扫描（接收者感知的动词、组/mount 前缀、跨行字面量），
     // 不再用"字面 marker + 行内首个字面量"；中间件/保护声明仍用标记扫描供上层算 effective_chain。
-    let non_java = !(path.ends_with(".java")
-        || path.ends_with(".kt")
-        || path.ends_with(".xml"));
+    // Kotlin：Spring 注解式（含 @RequestMapping/@GetMapping 等）走 marker 分支（与 Java 同表）；
+    // 其余（Ktor）走 routes_syntax 的语法扫描（A13）。
+    let kotlin_spring = (path.ends_with(".kt") || path.ends_with(".kts"))
+        && (content.contains("@RequestMapping")
+            || content.contains("@GetMapping")
+            || content.contains("@PostMapping")
+            || content.contains("@PutMapping")
+            || content.contains("@DeleteMapping")
+            || content.contains("@PatchMapping"));
+    let non_java = !(path.ends_with(".java") || path.ends_with(".xml") || kotlin_spring);
+    let use_syntax = has_syntax_scanner(path) && !kotlin_spring;
     let mut out = FileRouteScan {
         routes: Vec::new(),
         middleware: Vec::new(),
@@ -3156,7 +3184,7 @@ pub(crate) fn scan_routes_in_file_prefixed(
         preproc_note: pp_note.clone(),
         cpp_fallback: pp_note.is_some(),
     };
-    if non_java && has_syntax_scanner(path) {
+    if non_java && use_syntax {
         out.routes = scan_non_java_routes_with_prefix(path, content, mount_prefix);
         out.routes_total = out.routes.len();
         for (idx, code_line) in code.iter().enumerate() {

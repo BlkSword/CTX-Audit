@@ -582,9 +582,10 @@ impl CodeIntelTool {
                 properties: None,
             }],
             IntelKind::ExplainRoute => vec![
-                str_param("route", "路由（含类级前缀；与 file/handler 至少给一个）", false),
+                str_param("route", "路由（含类级前缀；与 file/handler 至少给一个；支持 /x/{id} 与具体值互配）", false),
                 str_param("file", "相对路径（可选；配合 handler 可精确定位）", false),
                 str_param("handler", "handler 方法名（可选，需配合 file）", false),
+                str_param("method", "HTTP 方法过滤（可选，GET/POST/PUT/DELETE/PATCH；区分同路径不同方法）", false),
             ],
             IntelKind::ProjectRoutes => vec![
                 str_param("min_role", "只保留该文件角色（默认 production；any=不过滤）", false),
@@ -3439,6 +3440,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                     input["file"].as_str(),
                     input["route"].as_str(),
                     input["handler"].as_str(),
+                    input["method"].as_str(),
                     index.truncated_at_limit,
                 )?;
                 let asserted = detail["asserted_verdict"]
@@ -3469,6 +3471,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                     input["file"].as_str(),
                     input["route"].as_str(),
                     input["handler"].as_str(),
+                    input["method"].as_str(),
                     index.truncated_at_limit,
                 )?;
                 let matched = data
@@ -3767,6 +3770,7 @@ pub fn explain_route_report(
     route: Option<&str>,
     file: Option<&str>,
     handler: Option<&str>,
+    method: Option<&str>,
 ) -> Result<Value, String> {
     let loaded = index::load_files(project);
     let id = index::build_id(&loaded.files);
@@ -3778,6 +3782,7 @@ pub fn explain_route_report(
         file,
         route,
         handler,
+        method,
         loaded.truncated_at_limit,
     )
     .map_err(|e| e.to_string())
@@ -4580,6 +4585,7 @@ pub(crate) fn archetype_for_sink(kind: &str) -> &'static str {
         "xml_parse" => "xxe",
         "redirect" => "redirect",
         "header_injection" => "header",
+        "xss" => "xss",
         _ => "generic",
     }
 }
@@ -4763,6 +4769,7 @@ fn attach_payload_verdict(project: &Path, mut chain: Value) -> Value {
         "xml_parse" => "xxe",
         "redirect" => "redirect",
         "header_injection" => "header",
+        "xss" => "xss",
         other => other,
     };
     let payload = if entry_file.is_empty() || sink_file.is_empty() || entry_line == 0 || sink_line == 0 {

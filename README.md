@@ -548,7 +548,7 @@ CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs        # 默认 http://127.0.
 | 项目 | 结果 |
 |---|---|
 | 端点鉴权判定（历史语料） | 398 条记录 **0 假安全** |
-| 候选链与探针一致性 | **128/128 = 100%**（候选生成即用探针同口径校验，属构造性结果；召回未下降） |
+| 候选链与探针一致性 | **120/128 = 93.75%**（候选生成即用探针同口径校验，属构造性结果，**不是召回指标**；旧口径 128/128 已废弃） |
 | 载荷判定（fixture 语料，10 链） | **10/10**，假 shown 0 |
 | 载荷判定（真实仓库链，10 条） | **9/10 = 90%**，假 flow 0（1 例跨 12 跳链仍失配） |
 | 死链剪枝（8 守卫链 + 5 真实链） | **13/13 = 100%** |
@@ -569,10 +569,10 @@ CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs        # 默认 http://127.0.
 
 | 项目 | 结果 |
 |---|---|
-| 控制台单测（actions/sessions/loop-guard/api 契约） | **20/20**（2026-12-17，含 fake engine 的 API 契约） |
+| 控制台单测（actions/sessions/loop-guard/api 契约） | **20/20**（2026-12-17：actions 8 + sessions 7 + loop-guard 4 + api 契约 1） |
 | 三面契约检查（`check-surface-parity.mjs`） | **242/242**（CLI 22 命令、MCP 49、控制台动作 35、设置 8、双份 server 10、工具卡 17、体检 2、MCP 行 1、skill 45、preset 11、文档 24、SKILLS 指南 18） |
 | 插件静态验证 | `verify-ctx-audit-web.mjs` 34 rows = 26 ok / 8 skip / 0 fail；`probe-ctx-audit-web.mjs` 32 slots / 2 components / no throw |
-| 浏览器冒烟（无头 Chrome，CDP 驱动） | **11/11**（独立与插件内嵌两个入口各一次；2026-12 早期记录，新增「证据面」页不在该轮断言内） |
+| 浏览器冒烟（无头 Chrome，CDP 驱动） | 脚本随仓库提供（`console/scripts/browser-smoke.mjs`）；旧的 **11/11** 属早期记录、已作废，**2026-12-17 三面耦合轮未复跑浏览器目视**，当前不主张新的通过数 |
 
 ---
 

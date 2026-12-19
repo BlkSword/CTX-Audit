@@ -66,6 +66,29 @@ sources:
     second_order: true
     ast_patterns: []
 
+  # 2026-12-19 A10：Java DB 往返（RuoYi 盲区 OnlineSessionFactory：从 DB 列 ObjectInputStream 反序列化）。
+  # 数据来自存储点（先前请求写入 DB）= second_order source，不是直接 HTTP 输入。
+  - id: "so_java_db_read"
+    name: "Java Database Row Read"
+    description: "从 DB 结果集/ORM 读取数据（二阶 source：数据可能由先前用户输入写入）"
+    patterns:
+      - "resultSet.getString("
+      - "resultSet.getBytes("
+      - "resultSet.getObject("
+      - "rs.getBytes("
+      - "rs.getString("
+      - "selectOne("
+      - "selectList("
+      - "selectMap("
+      - "selectById("
+      - "findById("
+      - "findOne("
+    languages: ["java", "kt"]
+    severity: "Medium"
+    category: "DatabaseInput"
+    second_order: true
+    ast_patterns: []
+
 sinks:
   - id: "so_sql_write"
     name: "SQL Write"

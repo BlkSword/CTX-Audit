@@ -27,6 +27,7 @@ pub async fn execute(
     route: Option<String>,
     file: Option<String>,
     handler: Option<String>,
+    method: Option<String>,
     assert: Option<String>,
     output: String,
 ) -> Result<()> {
@@ -44,6 +45,7 @@ pub async fn execute(
         route.as_deref(),
         file.as_deref(),
         handler.as_deref(),
+        method.as_deref(),
     )
     .map_err(|e| miette!("{}", e))?;
 

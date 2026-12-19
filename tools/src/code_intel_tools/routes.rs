@@ -201,6 +201,45 @@ pub(crate) fn compute_routes(
             break;
         }
     }
+    // 非 Controller 端点（RuoYi 盲区 A9：Druid 监控台 / springdoc / Swagger UI）：
+    // 这些端点由第三方 Servlet/自动配置注册，不在任何 @Controller 里，但同样是可达 HTTP 入口。
+    // 只根据项目内的**明确注册/依赖事实**合成路由（不猜）：
+    //   - Druid：`StatViewServlet` 注册（`DruidStatViewServlet` / `ServletRegistrationBean` + `/druid/*`）→ /druid/*；
+    //   - springdoc / Swagger：`springdoc` 或 `springfox`/`swagger-ui` 依赖或配置 → /v3/api-docs、/swagger-ui/**、/swagger-resources/**、/v2/api-docs。
+    // 其鉴权由上层 `annotate_route_coverage` 按 Shiro/Spring 链规则照常判定（例如 RuoYi Shiro `/** = user`
+    // ⇒ covered_by_global_config，但只有 user 级，不等于有细粒度权限）。
+    {
+        let mut tp_count = 0usize;
+        for (fpath, content) in files.iter() {
+            let low = fpath.replace('\\', "/").to_ascii_lowercase();
+            let c_low = content.to_ascii_lowercase();
+            if low.ends_with(".java") && (content.contains("StatViewServlet") || content.contains("DruidStatViewServlet") || c_low.contains("druid-starter") && c_low.contains("servletregistrationbean")) {
+                if routes.len() >= route_cap { truncated_at_limit = true; break; }
+                let line = content.lines().position(|l| l.contains("StatViewServlet") || l.contains("/druid")).map(|i| (i + 1) as u64).unwrap_or(1);
+                let mut route = json!({"http_method": "ANY", "route": "/druid/*", "line": line, "scope": "method", "text": format!("{}:* → Druid StatViewServlet", "/druid"), "route_source": "third_party_registration", "third_party": "druid", "file": fpath});
+                if let Some(o) = route.as_object_mut() { o.insert("file_role".to_string(), json!("production")); o.insert("route_path_unresolved".to_string(), json!(false)); }
+                routes.push(route);
+                tp_count += 1;
+            }
+            if (low.ends_with(".xml") || low.ends_with(".gradle") || low.ends_with(".kts")) && (c_low.contains("springdoc") || c_low.contains("springfox") || c_low.contains("swagger-ui") || c_low.contains("knife4j")) {
+                let is_springdoc = c_low.contains("springdoc") || c_low.contains("knife4j");
+                let mut items = vec![];
+                if is_springdoc { items.push(("/v3/api-docs", "GET")); items.push(("/swagger-ui/**", "GET")); }
+                if c_low.contains("springfox") || c_low.contains("swagger") { items.push(("/v2/api-docs", "GET")); items.push(("/swagger-resources/**", "GET")); }
+                let line = content.lines().position(|l| { let ll=l.to_ascii_lowercase(); ll.contains("springdoc") || ll.contains("springfox") || ll.contains("swagger-ui") || ll.contains("knife4j") }).map(|i| (i + 1) as u64).unwrap_or(1);
+                for (route_path, method) in items {
+                    if routes.len() >= route_cap { truncated_at_limit = true; break; }
+                    let mut route = json!({"http_method": method, "route": route_path, "line": line, "scope": "method", "text": route_path, "route_source": "third_party_dependency", "third_party": if is_springdoc {"springdoc"} else {"springfox"}, "file": fpath});
+                    if let Some(o) = route.as_object_mut() { o.insert("file_role".to_string(), json!("production")); o.insert("route_path_unresolved".to_string(), json!(false)); }
+                    routes.push(route);
+                    tp_count += 1;
+                }
+            }
+            // 配置文件里的路径开关：`xss.excludes` / `springdoc.api-docs.path` 等不改端点枚举，只留事实。
+        }
+        let _ = tp_count;
+    }
+
     // 多模块：按端点所在文件挑生效链，逐文件标注 `coverage_scope`
     let graph = &bundle.graph;
     let mut by_file: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
@@ -236,8 +275,30 @@ pub(crate) fn compute_routes(
                     let name = a.get("annotation").and_then(|v| v.as_str()).unwrap_or("");
                     annotation_effective(name, files).then(|| name.to_string())
                 });
+                let mut aspect_by: Option<String> = None;
                 if effective.is_none() {
-                    effective = custom_auth_annotation_near(content, line, &aspect_annotations);
+                    aspect_by = custom_auth_annotation_near(content, line, &aspect_annotations);
+                    effective = aspect_by.clone();
+                }
+                // 注解状态落表（RuoYi 盲区：authz 不报缺权限注解、链档看不见方法级注解）。
+                // 这是“读到了什么”的事实字段，不改 global_coverage 枚举；“缺注解”须结合
+                // global_coverage 一起读，不能单独当漏洞。
+                let state = if effective.is_some() {
+                    if aspect_by.is_some() { "aspect" } else { "covered" }
+                } else if anns.is_empty() {
+                    "absent"
+                } else {
+                    "present_without_consumer"
+                };
+                let ann_names: Vec<String> = anns
+                    .iter()
+                    .filter_map(|a| a.get("annotation").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .collect();
+                if let Some(obj) = group[k].as_object_mut() {
+                    obj.insert("annotation_state".to_string(), json!(state));
+                    obj.insert("annotations_present".to_string(), json!(ann_names));
+                    obj.insert("annotation_effective_by".to_string(), json!(effective));
+                    obj.insert("annotation_aspect_by".to_string(), json!(aspect_by));
                 }
                 if let Some(name) = effective {
                     if let Some(obj) = group[k].as_object_mut() {
@@ -835,7 +896,8 @@ pub(crate) fn build_helper_auth_index(files: &[(String, String)]) -> HelperAuthI
         if lang.is_empty() {
             continue;
         }
-        for (name, line) in chain::definitions(content, lang) {
+        // 与 probe/链层同源：多行签名（私有 helper 常见）也要进 helper 鉴权索引。
+        for (name, line) in super::probe::definitions_multi(content, lang) {
             let Some(body) = body_of(content, line as usize) else { continue };
             if INTERNAL_AUTH_TOKENS.iter().any(|t| body.contains(t)) {
                 idx.auth_like.insert(name.clone());
@@ -915,9 +977,24 @@ fn auth_annotations_near(content: &str, line: usize) -> Vec<Value> {
     indices.sort_unstable();
     for i in indices {
         let text = lines.get(i).copied().unwrap_or("");
-        let t = text.trim();
+        let mut t = text.trim();
         if t.starts_with("import ") || t.starts_with("package ") {
             continue;
+        }
+        // 注释/Javadoc 里的注解字样不是注解（`* @RequiresPermissions` 会刷出假 covered）。
+        // 行内 `// @RequiresPermissions` 也去掉后再判定。
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue;
+        }
+        if let Some(cut) = t.find("//") {
+            let before = &t[..cut];
+            let comment = &t[cut + 2..];
+            if comment.trim_start().starts_with('@') {
+                t = before.trim();
+                if t.is_empty() {
+                    continue;
+                }
+            }
         }
         for ann in AUTH_ANNOTATIONS {
             if mentions_annotation(t, ann) {
@@ -944,7 +1021,25 @@ fn handler_window(content: &str, line: usize) -> (usize, usize) {
     let mut opened = false;
     let mut end = start;
     for (i, text) in lines.iter().enumerate().skip(start).take(120) {
-        for ch in text.chars() {
+        // 字符串/字符/行注释内的花括号不计：映射行 `@GetMapping("/users/{id}")` 的 { } 不是方法体。
+        let mut chars = text.chars().peekable();
+        let mut in_str: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            if let Some(q) = in_str {
+                if ch == '\\' {
+                    chars.next();
+                } else if ch == q {
+                    in_str = None;
+                }
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                in_str = Some(ch);
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
             if ch == '{' {
                 depth += 1;
                 opened = true;
@@ -1231,6 +1326,7 @@ pub(crate) fn explain_route(
     file: Option<&str>,
     route: Option<&str>,
     handler: Option<&str>,
+    method: Option<&str>,
     index_truncated: bool,
 ) -> Result<Value, ToolError> {
     if file.is_none() && route.is_none() && handler.is_none() {
@@ -1238,9 +1334,11 @@ pub(crate) fn explain_route(
             "explain_route 需要 route / file / handler 至少一个参数".to_string(),
         ));
     }
+    // 取全表再在函数内做匹配：`route_pattern` 是 `get_project_routes` 公开的子串过滤语义，
+    // 不能拿来当单条查询的匹配器（带 {id} 的模板路由、实际 URL、省略前缀都会 no_route_found）。
     let filter = RouteFilter {
         min_role: "any".to_string(),
-        route_pattern: route.unwrap_or("").to_string(),
+        route_pattern: String::new(),
         only_uncovered: false,
     };
     let table = compute_routes(root, files, id, refresh, &filter, index_truncated);
@@ -1251,18 +1349,87 @@ pub(crate) fn explain_route(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or(empty);
-    // handler 定位：在指定文件里找 `handler(` 所在行，再取最近的 method 级路由
+    // handler 定位：优先取“像方法声明”的行（有参数表、不是调用/注解/注释），
+    // 再退化为首次 `handler(` 出现；旧口径取首次文本出现，容易指到注释或调用点。
     let handler_line: Option<u64> = match (handler, file) {
         (Some(h), Some(f)) => files.iter().find(|(p, _)| p == f).and_then(|(_, c)| {
-            c.lines()
-                .position(|l| l.contains(&format!("{h}(")))
-                .map(|i| (i + 1) as u64)
+            let needle = format!("{h}(");
+            let lines: Vec<&str> = c.lines().collect();
+            let mut decl: Option<u64> = None;
+            let mut any: Option<u64> = None;
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim();
+                if !t.contains(&needle) {
+                    continue;
+                }
+                if any.is_none() {
+                    any = Some((i + 1) as u64);
+                }
+                if t.starts_with('.') || t.starts_with("//") || t.starts_with('*') || t.starts_with("return ") {
+                    continue;
+                }
+                // 声明行：`handler(` 前有返回类型/修饰符，且该行或后几行出现 `{` 或 `throws`
+                let head = t.split(&needle).next().unwrap_or("");
+                let after = t.split(&needle).nth(1).unwrap_or("");
+                let looks_decl = !head.trim().is_empty()
+                    && !head.contains('=')
+                    && after.contains(')')
+                    && (after.contains('{') || after.contains("throws") || t.contains('{') || lines.get(i + 1).map(|n| n.trim() == "{" || n.trim().contains('{')).unwrap_or(false));
+                if looks_decl {
+                    decl = Some((i + 1) as u64);
+                    break;
+                }
+            }
+            decl.or(any)
         }),
         _ => None,
     };
     let norm = |s: &str| s.trim_start_matches("./").replace('\\', "/");
     let want_file = file.map(norm);
-    let mut candidates: Vec<&Value> = all
+    let want_method = method.map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty());
+    // 三段匹配：模板等价 / 精确相等 / 兼容子串。`/x/{id}`、`/x/1`、`/x/:id` 视为同一模板。
+    let template_match = |q: &str, actual: &str| -> Option<u8> {
+        let q = q.trim().trim_end_matches('/');
+        let a = actual.trim().trim_end_matches('/');
+        if q.is_empty() || a.is_empty() {
+            return None;
+        }
+        if q.eq_ignore_ascii_case(a) {
+            return Some(0);
+        }
+        let qs: Vec<&str> = q.split('/').collect();
+        let as_: Vec<&str> = a.split('/').collect();
+        if qs.len() == as_.len() {
+            let is_ph = |s: &str| -> bool {
+                (s.starts_with('{') && s.ends_with('}'))
+                    || (s.starts_with(':') && s.len() > 1)
+                    || (s.starts_with('<') && s.ends_with('>'))
+                    || (s.starts_with('[') && s.ends_with(']'))
+            };
+            let mut ok = true;
+            for (x, y) in qs.iter().zip(as_.iter()) {
+                if x.eq_ignore_ascii_case(y) {
+                    continue;
+                }
+                if is_ph(x) || is_ph(y) {
+                    // 占位段与任意非空段等价（查询是具体值、表里是模板，或反之）
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if ok {
+                return Some(1);
+            }
+        }
+        // 兼容旧行为：子串包含（仅退化为最后手段）
+        if a.to_ascii_lowercase().contains(&q.to_ascii_lowercase()) {
+            return Some(2);
+        }
+        None
+    };
+    let mut scored: Vec<(u8, u8, u8, &Value)> = Vec::new();
+    for r in all
         .iter()
         .filter(|r| r.get("scope").and_then(|v| v.as_str()) == Some("method"))
         .filter(|r| match &want_file {
@@ -1272,29 +1439,63 @@ pub(crate) fn explain_route(
         .filter(|r| match (handler, handler_line) {
             (Some(_), Some(h)) => {
                 let l = r.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
-                l.abs_diff(h) <= 8
+                l.abs_diff(h) <= 12
             }
             _ => true,
         })
-        .collect();
-    if candidates.is_empty() {
+    {
+        let actual_route = r.get("route").and_then(|v| v.as_str()).unwrap_or("");
+        let route_rank = match route {
+            Some(q) => match template_match(q, actual_route) {
+                Some(k) => k,
+                None => continue,
+            },
+            None => 0,
+        };
+        let actual_method = r.get("http_method").and_then(|v| v.as_str()).unwrap_or("ANY").to_ascii_uppercase();
+        let (method_rank, method_matched) = match &want_method {
+            Some(wm) => {
+                if actual_method == *wm {
+                    (0u8, true)
+                } else if actual_method == "ANY" {
+                    (1u8, false)
+                } else {
+                    continue;
+                }
+            }
+            None => (if actual_method == "ANY" { 1 } else { 0 }, true),
+        };
+        scored.push((route_rank, method_rank, 0, r));
+        let _ = method_matched;
+    }
+    if scored.is_empty() {
         return Ok(json!({
             "matched": false,
-            "query": {"file": file, "route": route, "handler": handler},
+            "query": {"file": file, "route": route, "handler": handler, "method": want_method},
             "reason": "no_route_found",
-            "download_hint": "检查 route 写法（含类级前缀）或改用 file + handler",
+            "download_hint": "检查 route 写法（含类级前缀）或改用 file + handler；带路径参数的路由支持 /x/{id}、/x/1 互配；可用 --method 指定 GET/POST",
             "routes_considered": all.len(),
         }));
     }
-    candidates.sort_by_key(|r| {
+    scored.sort_by_key(|(rr, mr, _, r)| {
         (
-            r.get("file")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            *rr,
+            *mr,
+            r.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             r.get("line").and_then(|v| v.as_u64()).unwrap_or(0),
         )
     });
+    let candidates: Vec<&Value> = scored.iter().map(|(_, _, _, r)| *r).collect();
+    let matched_by = match scored[0].0 {
+        0 => "exact",
+        1 => "template",
+        _ => "substring",
+    };
+    let same_path_candidates: Vec<Value> = candidates
+        .iter()
+        .take(8)
+        .map(|r| json!({"http_method": r.get("http_method").cloned().unwrap_or(Value::Null), "line": r.get("line").cloned().unwrap_or(Value::Null), "route": r.get("route").cloned().unwrap_or(Value::Null)}))
+        .collect();
     let best = candidates[0];
     let best_file = best.get("file").and_then(|v| v.as_str()).unwrap_or("");
     let best_line = best.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1445,6 +1646,12 @@ pub(crate) fn explain_route(
         "matched": true,
         "route": route_for_cmd,
         "http_method": best.get("http_method").cloned().unwrap_or(Value::Null),
+        "matched_by": matched_by,
+        "method_requested": want_method,
+        "same_path_candidates": same_path_candidates,
+        "annotation_state": best.get("annotation_state").cloned().unwrap_or(Value::Null),
+        "annotations_present": best.get("annotations_present").cloned().unwrap_or(Value::Null),
+        "annotation_effective_by": best.get("annotation_effective_by").cloned().unwrap_or(Value::Null),
         "file": best_file,
         "line": best_line,
         "scope": best.get("scope").cloned().unwrap_or(Value::Null),
@@ -1560,7 +1767,17 @@ pub(crate) fn next_app_router_routes(path: &str, content: &str) -> Vec<Value> {
                 format!("export const {v}"),
                 format!("export async const {v}"),
             ];
-            if pats.iter().any(|p| t.starts_with(p.as_str())) {
+            // `export { handler as GET }` / `export { GET } from './impl'` 再导出（Next 14+ 常见）
+            let reexport = t.starts_with("export {") && {
+                let inner = t.trim_start_matches("export {").trim_end_matches("};");
+                inner.split(',').any(|piece| {
+                    let mut toks = piece.split_whitespace().rev();
+                    let mut names = toks.by_ref().take(3).collect::<Vec<_>>();
+                    names.reverse();
+                    names.iter().any(|p| p.trim_matches(|c| c == '{' || c == '}' || c == ';') == v)
+                })
+            };
+            if pats.iter().any(|p| t.starts_with(p.as_str())) || reexport {
                 out.push(json!({
                     "http_method": v,
                     "route": route,

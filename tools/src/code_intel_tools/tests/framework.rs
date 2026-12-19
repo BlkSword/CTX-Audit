@@ -2419,28 +2419,33 @@ use super::super::*;
         assert_eq!(scan_php.routes[0]["route"], "/x");
     }
 
-    /// Django 的路由声明语法未建模：扫描结果必须是 0 条（由上层如实标注"未建模"）。
+    /// Django urlpatterns 已建模：`path()`/`re_path()` 要解析成路由（2026-12-19 覆盖推进）。
     #[test]
-    fn test_django_routes_not_parsed() {
+    fn test_django_routes_parsed() {
         let py = "from django.urls import path\nurlpatterns = [path('users/', views.users)]\n";
         let scan = scan_routes_in_file("app/urls.py", py, "", "test-id");
-        assert_eq!(scan.routes_total, 0, "{:?}", scan.routes);
+        assert!(scan.routes_total >= 1, "{:?}", scan.routes);
+        assert_eq!(scan.routes[0]["route"], "/users/", "{:?}", scan.routes);
     }
 
-
-    /// 未建模路由声明：Django/Rails 的声明式路由文件必须被识别（上层据此报"未建模"）。
+    /// 未建模路由声明：Django/Rails 已由 routes_syntax 解析 ⇒ 不再报未建模；其它未建模栈仍如实上报。
     #[test]
     fn test_unmodelled_route_declaration() {
         assert_eq!(
             unmodelled_route_declaration("app/urls.py", "urlpatterns = [path('x/', v)]"),
-            Some("django")
+            None
         );
         assert_eq!(
             unmodelled_route_declaration("config/routes.rb", "Rails.application.routes.draw do\n  get 'home'\nend"),
-            Some("rails")
+            None
         );
         assert_eq!(unmodelled_route_declaration("app/views.py", "x = 1"), None);
         assert_eq!(unmodelled_route_declaration("src/a.java", "class A {}"), None);
+        // C++ Web 框架仍无路由解析器 ⇒ 必须报未建模（不能静默）
+        assert_eq!(
+            unmodelled_route_declaration("src/server.cpp", "CROW_ROUTE(app, \"/x\")"),
+            Some("cpp-web")
+        );
     }
 
     /// 非 Java 栈的路由声明跨行时，路径字面量必须有界前瞻（否则路径静默为空）。

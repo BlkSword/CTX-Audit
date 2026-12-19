@@ -551,7 +551,7 @@ cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serv
 | Item | Result |
 |---|---|
 | Endpoint auth verdicts (historical corpus) | 398 records, **0 false-safe** |
-| Candidate/probe consistency | **128/128 = 100%** (candidates are validated against the probe report, so this is constructive; recall did not drop) |
+| Candidate/probe consistency | **120/128 = 93.75%** (candidates are validated against the probe report, so this is a constructive consistency figure, **not a recall metric**; the old 128/128 figure is retired) |
 | Payload viability, fixture corpus (10 chains) | **10/10**, zero false shown |
 | Payload viability, real repository chains (10) | **9/10 = 90%**, zero false flows (one 12-hop chain still lost) |
 | Dead-chain pruning (8 guarded chains + 5 real chains) | **13/13 = 100%** |

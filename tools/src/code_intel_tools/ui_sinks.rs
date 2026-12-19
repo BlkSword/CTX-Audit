@@ -11,7 +11,17 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 /// 需要识别的属性/调用形式：(needle, kind, context_hint)
-const ATTR_SINKS: [(&str, &str, &str); 11] = [
+const ATTR_SINKS: [(&str, &str, &str); 21] = [
+    ("th:onclick", "xss", "template_attr"),
+    ("onclick", "xss", "template_attr"),
+    ("onerror", "xss", "template_attr"),
+    ("th:inline", "xss", "template_attr"),
+    ("outerHTML", "xss", "script"),
+    ("[innerHTML]", "xss", "template_attr"),
+    ("ng-bind-html", "xss", "template_attr"),
+    (".html(", "xss", "script"),
+    ("srcdoc", "xss", "template_attr"),
+    ("th:attr", "xss", "template_attr"),
     ("v-html", "xss", "template_attr"),
     (":href", "url_binding", "template_attr"),
     (":src", "url_binding", "template_attr"),
@@ -65,10 +75,27 @@ fn is_ui_file(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     [
         ".vue", ".html", ".htm", ".svelte", ".tsx", ".jsx", ".hbs", ".twig", ".jinja",
-        ".j2", ".ejs", ".pug",
+        ".j2", ".ejs", ".pug", ".ftl", ".jsp", ".js",
     ]
     .iter()
     .any(|ext| p.ends_with(ext))
+}
+
+/// 第三方库/压缩产物不作为应用 sink 证据：`.min.js`、`/libs/`、`/vendor/` 等。
+/// 这些是前端依赖自带 DOM 写入，不是审计目标的应用代码。
+fn is_vendor_ui_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    if p.ends_with(".min.js") || p.contains("-min.js") {
+        return true;
+    }
+    let segments: Vec<&str> = p.split('/').collect();
+    if segments.iter().any(|s| matches!(*s, "libs" | "lib" | "vendor" | "third-party" | "third_party" | "node_modules" | "dist" | "bower_components")) {
+        return true;
+    }
+    let name = segments.last().copied().unwrap_or("");
+    ["jquery", "bootstrap", "vue.", "vue-", "react.", "react-", "echarts", "layui", "layer.", "layer-", "three.", "moment", "highlight", "summernote", "cropper", "select2", "ztree", "fileinput", "sparkline", "jsonview"]
+        .iter()
+        .any(|pre| name.starts_with(pre))
 }
 
 fn is_comment_line(trimmed: &str) -> bool {
@@ -182,6 +209,28 @@ fn scan_line(line: &str, in_script: bool, mustache_ok: bool) -> Vec<(String, Str
         if (*needle == "th:href" || *needle == "th:src") && v.trim().starts_with("@{") && !v.contains("${") {
             continue;
         }
+        // 事件处理器（onclick=/onerror=/th:onclick）：只有拼接/插值/变量绑定才算动态注入；
+        // 静态 `onclick="return false"`、纯函数名不是 sink。
+        if matches!(*needle, "onclick" | "onerror" | "th:onclick" | "th:attr" | "th:inline" | "srcdoc") {
+            // Thymeleaf 转义内联 `[[${...}]]` 会 HTML 转义，不算非转义注入；`[(${...})]` 或裸 `${}` 才算。
+            let escaped_inline = v.contains("[[${") && !v.contains("[(${");
+            let raw_marker = v.contains("[(${") || (v.contains("${") && !escaped_inline) || v.contains("{{") || v.contains("`");
+            let concat = v.contains("+ ") || v.contains("+=") || v.contains("' +") || v.contains("'+");
+            let data_ref = v.contains("row.") || v.contains("item.") || v.contains("data.");
+            if !(raw_marker || concat || data_ref) {
+                continue;
+            }
+            if escaped_inline && !concat && !data_ref {
+                continue;
+            }
+        }
+        // `onclick=` must not match `th:onclick=` twice: skip when prefix is `th:` for the plain needle.
+        if *needle == "onclick" {
+            let pos = find_attr(line, needle).unwrap_or(0);
+            if line[..pos].ends_with("th:") || line[..pos].ends_with("v-") {
+                continue;
+            }
+        }
         let ctx = if *hint == "script" { "script" } else { hint };
         out.push((kind.to_string(), needle.to_string(), v, ctx.to_string()));
     }
@@ -233,7 +282,7 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
     let mut with_guard = 0usize;
 
     for (path, content) in loaded.files.iter() {
-        if !is_ui_file(path) {
+        if !is_ui_file(path) || is_vendor_ui_path(path) {
             continue;
         }
         files_scanned += 1;
@@ -268,20 +317,27 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
             for (kind, sink, expr, ctx) in scan_line(trimmed, in_script, mustache_ok) {
                 let literal = is_literal_expr(&expr);
                 let expr_guard = SANITIZERS.iter().any(|s| expr.contains(*s));
-                let guard = expr_guard || file_guard.is_some();
+                // 守卫分两档：表达式内直接净化（强：killed_at=guard）；同文件出现净化器（弱：
+                // 文件级出现 ≠ 支配该 sink——RuoYi index.html 的 escapeHtml 曾把 13 条 menu.url
+                // 候选整文件误标 sanitized）。弱守卫不杀候选，只降为 heuristic 并留 caveat。
+                let strong_guard = expr_guard;
+                let weak_file_guard = !expr_guard && file_guard.is_some();
+                let guard = expr_guard || weak_file_guard;
                 let guard_scope = if expr_guard {
                     "expression"
-                } else if file_guard.is_some() {
+                } else if weak_file_guard {
                     "file"
                 } else {
                     ""
                 };
-                let (tier, killed_at) = if literal {
-                    ("heuristic", Value::Null)
-                } else if guard {
-                    ("heuristic", json!("guard"))
+                let (tier, killed_at, tier_basis) = if literal {
+                    ("heuristic", Value::Null, "literal")
+                } else if strong_guard {
+                    ("heuristic", json!("guard"), "sanitized")
+                } else if weak_file_guard {
+                    ("heuristic", Value::Null, "file_level_guard_not_dominated")
                 } else {
-                    ("structural", Value::Null)
+                    ("structural", Value::Null, "unprotected_template")
                 };
                 *by_kind.entry(kind.clone()).or_default() += 1;
                 *by_tier.entry(tier.to_string()).or_default() += 1;
@@ -297,13 +353,13 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                     "context": ctx,
                     "expr": expr.chars().take(160).collect::<String>(),
                     "controllability": if literal { "literal" } else { "template_binding" },
-                    "guard": { "present": guard, "kind": file_guard.unwrap_or(""), "scope": guard_scope },
+                    "guard": { "present": guard, "kind": file_guard.unwrap_or(""), "scope": guard_scope, "dominates": strong_guard },
                     "evidence": {
-                        "passed": if literal { vec!["locus"] } else { vec!["locus", "control"] },
+                        "passed": if literal { vec!["locus"] } else if strong_guard { vec!["locus"] } else { vec!["locus", "control"] },
                         "killed_at": killed_at,
                         "tier": tier,
-                        "tier_basis": if literal { "literal" } else if guard { "sanitized" } else { "unprotected_template" },
-                        "note": "模板感知：区分 script/模板区，模板区解析属性与 mustache 插值；守卫分表达式内与同文件两档",
+                        "tier_basis": tier_basis,
+                        "note": "模板感知：区分 script/模板区，模板区解析属性与 mustache 插值；守卫分表达式内（强）与同文件（弱，不杀候选）两档",
                     },
                 }));
                 if limit > 0 && candidates.len() >= limit {
@@ -335,7 +391,8 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
         "by_tier": by_tier,
         "with_guard": with_guard,
         "items": candidates,
-        "note": "模板/前端 sink 证据面：模板识别为轻量解析（script/模板区、属性、插值），非完整模板 AST",
+        "note": "模板/前端 sink 证据面：模板识别为轻量解析（script/模板区、属性、插值、事件处理器、JS/DOM 拼接），非完整模板 AST；文件级净化器只是弱守卫，不杀候选",
+        "guard_policy": "expression=strong(killed_at=guard); file=weak(file_level_guard_not_dominated, tier=heuristic, killed_at=null)",
     }))
 }
 

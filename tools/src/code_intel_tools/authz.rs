@@ -315,6 +315,8 @@ fn scoping_present(body: &[&str]) -> bool {
 /// 并如实上报 `total_hits` / `truncated_at_limit`（不静默截断）。
 pub fn authz_candidates_report(project: &Path, limit: usize) -> Result<Value, String> {
     let loaded = super::index::load_files(project);
+    let id = super::index::build_id(&loaded.files);
+    let permission = missing_permission_candidates(project, &loaded.files, &id, limit);
     let mut files_scanned = 0usize;
     let mut items: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<(String, u64)> = BTreeSet::new();
@@ -426,6 +428,156 @@ pub fn authz_candidates_report(project: &Path, limit: usize) -> Result<Value, St
         "limit": limit,
         "truncated_at_limit": truncated_at_limit,
         "index_truncated_at_limit": loaded.truncated_at_limit,
-        "note": "启发式证据面：路径参数 + 按 id 取对象 + 未见归属/作用域线索；未建模资源归属，候选需人工判定",
+        // 新增独立 section（不改既有 items/candidates 语义）：缺权限注解 / 仅全局鉴权的方法级事实。
+        "permission_candidates": permission,
+        "note": "启发式证据面：路径参数 + 按 id 取对象 + 未见归属/作用域线索；未建模资源归属，候选需人工判定。permission_candidates 另列方法级缺权限注解事实",
     }))
+}
+
+/// 缺权限注解证据面（RuoYi 盲区：authz 只报 IDOR、不报 `@RequiresPermissions` 缺失）。
+///
+/// 判定只读端点表已经落好的事实字段（同一份 `compute_routes`，与 `explain_route`/链档同源）：
+/// - `annotation_state == "absent"`：映射行/方法/类窗口内没有生效的鉴权/权限注解；
+/// - 默认只收**未覆盖**端点（`no_global_config_found` / `no_global_match_found` /
+///   `excluded_from_interceptor` / `coverage_unknown`），或**已被全局规则覆盖但没有任何方法级注解**的端点
+///   （`covered_by_global_config` 等）：后者单列为 `covered_by_global_config_no_annotation`，
+///   它是“缺细粒度权限”的事实线索，不是未鉴权。
+/// - `present_without_consumer` 单独列出：写了注解但项目里找不到消费者。
+///
+/// 这是**事实证据**，不是漏洞判定；`evidence.tier` 固定 `heuristic`。
+/// 从映射注解行往下找最近的 handler 方法定义：返回 (定义行, 方法名)。
+/// 跳过注解行/注释；兼容 Java 的多行签名与 JS/TS 的 `export async function GET(`/`const GET =`。
+fn handler_after_mapping(content: &str, map_line: usize) -> Option<(u64, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let start = map_line.min(lines.len());
+    for i in start..lines.len().min(start + 16) {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with('@') || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") || t.starts_with("return") {
+            continue;
+        }
+        // Java/TS 方法：标识符紧跟 `(`，且同行或下一行有 `{`（或 `throws` 后另有 `{`）
+        let before = t.split('(').next().unwrap_or("");
+        let name = before
+            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or("");
+        if name.is_empty() || name.len() < 2 || matches!(name, "if" | "for" | "while" | "switch" | "catch" | "new" | "return") {
+            continue;
+        }
+        let rest = t.splitn(2, '(').nth(1).unwrap_or("");
+        let has_body = t.contains('{') || lines.get(i + 1).map(|n| n.trim().starts_with('{')).unwrap_or(false);
+        if rest.contains(')') && has_body {
+            return Some(((i + 1) as u64, name.to_string()));
+        }
+    }
+    None
+}
+
+fn missing_permission_candidates(project: &Path, files: &[(String, String)], id: &str, limit: usize) -> Value {
+    let filter = super::routes::RouteFilter::default();
+    let table = super::routes::compute_routes(project, files, id, false, &filter, false);
+    let all = table
+        .data
+        .get("routes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut items: Vec<Value> = Vec::new();
+    let mut by_state: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_coverage: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_class: std::collections::BTreeMap<String, usize> = Default::default();
+    for r in all.iter() {
+        if r.get("scope").and_then(|v| v.as_str()) != Some("method") {
+            continue;
+        }
+        if r.get("not_an_endpoint").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let state = r.get("annotation_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+        if state != "absent" && state != "present_without_consumer" {
+            continue;
+        }
+        let cov = r.get("global_coverage").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+        // 只看“方法级没有权限注解”的端点：被全局门覆盖的也收，但要分桶。
+        let covered = matches!(
+            cov.as_str(),
+            "covered_by_global_config" | "covered_by_middleware" | "covered_by_internal_auth" | "covered_by_annotation"
+        );
+        let classification = if state == "present_without_consumer" {
+            "annotation_without_consumer"
+        } else if covered {
+            "covered_by_global_config_no_annotation"
+        } else if cov == "permitted_by_global_config" {
+            // 显式放行（permitAll/anon）：是公开端点，单独分桶，不能混进“没有全局门”。
+            "explicitly_permitted_no_annotation"
+        } else {
+            "no_global_guard_no_annotation"
+        };
+        *by_state.entry(state.to_string()).or_default() += 1;
+        *by_coverage.entry(cov.clone()).or_default() += 1;
+        let file = r.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        let map_line = r.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let (handler, handler_line) = files
+            .iter()
+            .find(|(p, _)| p == file)
+            .and_then(|(_, c)| handler_after_mapping(c, map_line))
+            .map(|(l, n)| (Some(n), Some(l)))
+            .unwrap_or((None, None));
+        *by_class.entry(classification.to_string()).or_default() += 1;
+        items.push(json!({
+            "kind": "missing_permission_annotation",
+            "classification": classification,
+            "file": r.get("file").cloned().unwrap_or(Value::Null),
+            "line": r.get("line").cloned().unwrap_or(Value::Null),
+            "handler": handler,
+            "handler_line": handler_line.map(|l| json!(l)).unwrap_or(Value::Null),
+            "route": r.get("route").cloned().unwrap_or(Value::Null),
+            "http_method": r.get("http_method").cloned().unwrap_or(Value::Null),
+            "annotation_absent": state == "absent",
+            "annotation_state": state,
+            "annotations_present": r.get("annotations_present").cloned().unwrap_or(json!([])),
+            "annotation_effective_by": r.get("annotation_effective_by").cloned().unwrap_or(Value::Null),
+            "global_coverage": cov,
+            "internal_auth_via": r.get("internal_auth_via").cloned().unwrap_or(Value::Null),
+            "coverage_caveat": r.get("coverage_caveat").cloned().unwrap_or(Value::Null),
+            "evidence": {
+                "tier": "heuristic",
+                "killed_at": Value::Null,
+                "annotation_state": state,
+                "basis": "auth_annotations_near+annotation_effective+aspect_backed+global_coverage",
+                "note": "窗口内未读到生效的鉴权/权限注解；不等于无鉴权（可能由全局配置/中间件/helper 覆盖）；缺细粒度权限注解是事实线索，需人工判定",
+            },
+        }));
+    }
+    // 确定性排序：未覆盖优先，其次覆盖分桶，再按 (file,line)。
+    let rank = |it: &Value| match it.get("classification").and_then(|v| v.as_str()).unwrap_or("") {
+        "no_global_guard_no_annotation" => 0u8,
+        "annotation_without_consumer" => 1,
+        "covered_by_global_config_no_annotation" => 2,
+        "explicitly_permitted_no_annotation" => 3,
+        _ => 4,
+    };
+    items.sort_by_key(|it| {
+        (
+            rank(it),
+            it.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            it.get("line").and_then(|v| v.as_u64()).unwrap_or(0),
+        )
+    });
+    let total = items.len();
+    let truncated = limit > 0 && total > limit;
+    if limit > 0 {
+        items.truncate(limit);
+    }
+    json!({
+        "schema": "authz-permission-candidates/v1",
+        "candidates": items.len(),
+        "items": items,
+        "total_hits": total,
+        "truncated_at_limit": truncated,
+        "by_state": by_state,
+        "by_coverage": by_coverage,
+        "by_classification": by_class,
+        "note": "方法级缺权限注解证据（heuristic）：只读端点表 annotation_state 事实；覆盖状态与缺注解须一起读；“缺注解”不是漏洞结论",
+    })
 }

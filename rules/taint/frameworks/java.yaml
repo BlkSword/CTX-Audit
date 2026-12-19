@@ -613,6 +613,11 @@ sinks:
       - "logger"
       - "LOG"
       - "LOGGER"
+      # RuoYi 等项目的日志门面/工具：LogUtils.info / auditLogger / auditLog / LOG
+      - "LogUtils"
+      - "auditLogger"
+      - "auditLog"
+      - "LOG"
     patterns:
       - ".info"
       - ".warn"
@@ -620,6 +625,13 @@ sinks:
       - ".debug"
       - ".trace"
       - ".fatal"
+      - ".info("
+      - ".warn("
+      - ".error("
+      - ".debug("
+      - ".trace("
+      - ".fatal("
+      - ".getBlock("
     exact_matches:
       - "log.info"
       - "logger.info"
@@ -628,7 +640,13 @@ sinks:
       - "logger.debug"
       - "LOG.info"
       - "LOGGER.warn"
-    languages: ["java"]
+      - "LogUtils.info"
+      - "LogUtils.warn"
+      - "LogUtils.error"
+      - "LogUtils.getBlock"
+      - "logger.info"
+      - "log.error"
+    languages: ["java", "kt"]
     vulnerability_type: "LogInjection"
     severity: "Medium"
     cwe_id: "CWE-117"

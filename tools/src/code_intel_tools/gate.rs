@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const GATE_SCHEMA: &str = "gate/v1";
-const SENSITIVE_KINDS: [&str; 18] = [
+const SENSITIVE_KINDS: [&str; 19] = [
     "exec",
     "eval",
     "deserialize",
@@ -44,6 +44,8 @@ const SENSITIVE_KINDS: [&str; 18] = [
     "ognl",
     "groovy",
     "classloader",
+    // 2026-12-19：XSS 进链层（模板/前端非转义输出），闸门同步认它
+    "xss",
 ];
 
 fn fnv64(s: &str) -> u64 {

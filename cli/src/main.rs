@@ -635,6 +635,10 @@ enum Commands {
         #[arg(long)]
         handler: Option<String>,
 
+        /// HTTP 方法过滤（可选；区分同路径的 GET/POST 等）
+        #[arg(long)]
+        method: Option<String>,
+
         /// 断言：covered | uncovered | permitted | any（不匹配则退出码 1）
         #[arg(long, value_name = "EXPECT")]
         assert: Option<String>,
@@ -1213,10 +1217,11 @@ async fn async_main() -> Result<()> {
             route,
             file,
             handler,
+            method,
             assert,
             output,
         } => {
-            commands::explain_route::execute(path, route, file, handler, assert, output).await
+            commands::explain_route::execute(path, route, file, handler, method, assert, output).await
         }
 
         Commands::DiffRoutes {

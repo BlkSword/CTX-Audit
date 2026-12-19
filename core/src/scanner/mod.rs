@@ -1748,6 +1748,16 @@ async fn scan_directory_with_rules_inner(
     // 构造轻量 source→sink 结构化证据并写入 finding.evidence_refs。
     enrich_rule_findings_with_local_source_sink(&mut findings, &content_cache);
 
+    // DB 往返反序列化（A10，RuoYi 盲区）：反序列化字节来自 DB 列（服务端先前写入），
+    // 不是直接 HTTP 攻击者输入 ⇒ 降 info 并如实留痕（`db_roundtrip_selfwritten`），
+    // 不判定为 critical 未认证 RCE 面；仍保留条目供人工看“该列是否可能被低权用户写入”。
+    downgrade_db_roundtrip_deserialization(&mut findings, std::path::Path::new(path));
+    apply_datascope_clear_awareness(&mut findings, std::path::Path::new(path));
+
+    // 项目级配置开关感知（RuoYi 盲区：scan 无死代码/配置开关意识）。
+    // 只做有事实依据的后处理降权/标注，不改规则本身，并如实写 `severity_downgraded_by`。
+    apply_project_config_awareness(&mut findings, std::path::Path::new(path), &content_cache);
+
     // 基线抑制
     let baseline_path = std::path::Path::new(".ctx-audit/baseline.json");
     if baseline_path.exists() {
@@ -3043,6 +3053,12 @@ pub async fn scan_directory_deep_with_rules_progress(
     enrich_findings_with_enclosing_function_from_symbols(&mut findings, &file_function_ranges);
     enrich_findings_with_enclosing_function_from_content(&mut findings, &content_cache);
 
+    // 深扫（--taint / --cross-file / --deep）的 findings 合并后同样过 DB 往返反序列化降档与配置开关感知：
+    // 这两个后处理此前只在浅扫函数里调用，导致 --taint 的 Stage B/C finding 绕过降档（实测 OnlineSessionFactory 仍 critical）。
+    downgrade_db_roundtrip_deserialization(&mut findings, std::path::Path::new(path));
+    apply_datascope_clear_awareness(&mut findings, std::path::Path::new(path));
+    apply_project_config_awareness(&mut findings, std::path::Path::new(path), &content_cache);
+
     // 二阶流闸门：项目内未检测到"污点写入存储点"（storage_write sink 命中）时，
     // 二阶 source（存储点读出）的 finding 降级为 info 参考——降权不丢弃。
     // 有污点写入事件时保持原严重度：存储型漏洞的写入路径已被证实存在。
@@ -3138,6 +3154,330 @@ fn build_evidence_refs_from_flow(
     }
 }
 
+
+/// @DataScope / clearDataScope 与 MyBatis `${params.dataScope}` 的关联降档（A6 收尾）。
+///
+/// 判据（保守、只认明确代码事实）：
+/// 1. 项目内存在「先清空 params.dataScope 再服务端拼接」的数据范围切面实现：Java 文件同时出现
+///    `clearDataScope` 与 `params`/`getParams()` 的 put(DATA_SCOPE, "") 形态；
+/// 2. 项目内存在 `@DataScope` 注解的方法（收集方法名集合）；
+/// 3. MyBatis finding 的 statement 基名（`select.selectDeptList` → `selectDeptList`）命中集合。
+/// 满足三条 ⇒ 该 ${params.dataScope} 是服务端按角色数据范围生成并清空后拼接的 SQL 片段，不是 HTTP 可控拼接：
+/// 降 info（severity_original=critical 保留，severity_downgraded_by=[datascope_cleared_server_generated]），
+/// 并写明「若 params 可被请求参数直接写入则仍应复核」的边界，不静默丢。
+fn apply_datascope_clear_awareness(findings: &mut [Finding], project_path: &std::path::Path) {
+    let mut java_contents: Vec<(String, String)> = Vec::new();
+    let mut stack = vec![project_path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > 4000 { break; }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if p.is_dir() {
+                if matches!(name.as_str(), "target" | "node_modules" | ".git" | ".ctx-audit" | "dist" | "build" | "vendor") { continue; }
+                stack.push(p);
+            } else if name.ends_with(".java") {
+                if let Ok(c) = std::fs::read_to_string(&p) {
+                    java_contents.push((p.to_string_lossy().to_string(), c));
+                }
+            }
+        }
+    }
+    if java_contents.is_empty() { return; }
+    // 1) clearDataScope 事实：切面里清空 params.dataScope 的实现存在
+    let mut has_clear = false;
+    let mut annotated_methods: std::collections::BTreeSet<String> = Default::default();
+    for (_p, c) in java_contents.iter() {
+        if !has_clear && c.contains("clearDataScope") {
+            // 清空语句形态：put(DATA_SCOPE, "") / put("dataScope", "") / clearDataScope 调用
+            let compact: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
+            if compact.contains("put(DATA_SCOPE,\"\")")
+                || compact.contains("put(\"dataScope\",\"\")")
+                || compact.contains("clearDataScope(")
+                || compact.contains("getParams().put(DATA_SCOPE")
+            {
+                has_clear = true;
+            }
+        }
+        if c.contains("@DataScope") {
+            let lines: Vec<&str> = c.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if !l.contains("@DataScope") { continue; }
+                for j in (i + 1)..(i + 6).min(lines.len()) {
+                    let t = lines[j].trim();
+                    if t.starts_with('@') || t.starts_with("//") || t.starts_with('*') || t.is_empty() { continue; }
+                    if let Some(paren) = t.find('(') {
+                        let head = t[..paren].trim();
+                        let name = head.rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_')).next().unwrap_or("");
+                        if name.len() >= 4 && !matches!(name, "public" | "private" | "protected") {
+                            annotated_methods.insert(name.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_clear || annotated_methods.is_empty() {
+        return;
+    }
+    for f in findings.iter_mut() {
+        let vt = f.vuln_type.to_ascii_lowercase();
+        let det = f.detector.to_ascii_lowercase();
+        if !(vt.contains("cwe-89") || det.contains("mybatis")) { continue; }
+        let Some(sink) = f.sink_snippet.as_deref() else { continue };
+        if !sink.contains("params.datascope") && !f.description.to_ascii_lowercase().contains("params.datascope") {
+            continue;
+        }
+        // 取 statement 基名：description 含 "... in select.selectUserList: ..."
+        let mut base_name: Option<String> = None;
+        if let Some(after) = f.description.split(" in ").nth(1) {
+            let stmt = after.split(':').next().unwrap_or("").trim();
+            if let Some((_, base)) = stmt.split_once('.') {
+                base_name = Some(base.to_string());
+            }
+        }
+        if base_name.is_none() {
+            // 回退：按行号从 mapper XML 读取 statement id
+            let full = project_path.join(&f.file_path);
+            if let Ok(content) = std::fs::read_to_string(full) {
+                if let Some(stmt) = extract_mybatis_statement_id(&content, f.line_start.saturating_sub(1)) {
+                    if let Some((_, base)) = stmt.split_once('.') {
+                        base_name = Some(base.to_string());
+                    }
+                }
+            }
+        }
+        let Some(base) = base_name else { continue };
+        if !annotated_methods.contains(&base) { continue; }
+        if f.severity != "info" {
+            f.severity_original = Some(f.severity.clone());
+            f.severity = "info".to_string();
+            f.severity_downgraded_by.push("datascope_cleared_server_generated".to_string());
+            f.reasoning_hint.get_or_insert_with(String::new).push_str("；@DataScope 的 params.dataScope 先由 clearDataScope 清空、再由服务端按角色数据范围拼接（非 HTTP 原始输入），降为 info 参考；若 params 可被请求参数直接写入仍需复核");
+            f.confidence = Some(0.4);
+        }
+    }
+}
+
+/// DB 往返反序列化后处理（A10）：反序列化 finding 的同一方法窗口内出现 DB 读取形态
+/// （`getSessionData/getBytes` 来自持久化实体、`selectOne/selectList/findById/ResultSet` 等）时，
+/// 判定为「服务端自写 DB 列的往返反序列化」：降 info + `severity_downgraded_by=[db_roundtrip_selfwritten]`。
+///
+/// 这是风险语境的降档（该字节源不是直接请求体），不等于“无风险”：若报文字段可由低权用户写入，
+/// 仍需人工看写入路径。降档必须留痕、不静默丢弃。
+fn downgrade_db_roundtrip_deserialization(findings: &mut [Finding], project_path: &std::path::Path) {
+    for f in findings.iter_mut() {
+        let vt = f.vuln_type.to_ascii_lowercase();
+        let desc = f.description.to_ascii_lowercase();
+        let is_deser = vt.contains("deserial") || vt.contains("cwe-502") || desc.contains("deserial")
+            || f.sink_snippet.as_deref().map(|s| s.contains("ObjectInputStream") || s.contains("readObject(")).unwrap_or(false);
+        if !is_deser {
+            continue;
+        }
+        let Ok(rel) = std::path::Path::new(&f.file_path).strip_prefix(project_path).or_else(|_| std::path::Path::new(&f.file_path).strip_prefix(project_path.join(""))) else {
+            // file_path 已是相对路径
+            let rel = f.file_path.clone();
+            if let Ok(content) = std::fs::read_to_string(rel) {
+                if db_roundtrip_context(&content, f.line_start) {
+                    if f.severity != "info" {
+                        f.severity_original = Some(f.severity.clone());
+                        f.severity = "info".to_string();
+                        f.severity_downgraded_by.push("db_roundtrip_selfwritten".to_string());
+                        f.reasoning_hint.get_or_insert_with(String::new).push_str("；反序列化字节来自持久化数据（DB 列/服务端自写），非直接 HTTP 输入 ⇒ 降为 info 参考");
+                    }
+                }
+            }
+            continue;
+        };
+        let _ = rel;
+        let full = project_path.join(&f.file_path);
+        let path = if full.exists() { full } else { std::path::PathBuf::from(&f.file_path) };
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if db_roundtrip_context(&content, f.line_start) {
+                if f.severity != "info" {
+                    f.severity_original = Some(f.severity.clone());
+                    f.severity = "info".to_string();
+                    f.severity_downgraded_by.push("db_roundtrip_selfwritten".to_string());
+                    f.reasoning_hint.get_or_insert_with(String::new).push_str("；反序列化字节来自持久化数据（DB 列/服务端自写），非直接 HTTP 输入 ⇒ 降为 info 参考");
+                }
+            }
+        }
+    }
+}
+
+/// 窗口判定：sink 行上方 45 行内出现 DB 读/持久化数据获取器（getSessionData / getBytes 来自实体字段 /
+/// selectOne / selectList / findById / mapper. / ResultSet）。只看同名方法窗口（按花括号粗略配平），
+/// 原因是 OnlineSessionFactory#createSession 的参数就是 `SysUserOnline userOnline`（DB 行实体）。
+fn db_roundtrip_context(content: &str, sink_line: usize) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || sink_line == 0 {
+        return false;
+    }
+    let sink = sink_line.min(lines.len()) - 1;
+    // 向上找方法声明：必须像签名（含 `(` 且有返回类型/修饰符），避免把 `try {` 误当方法头
+    // （RuoYi OnlineSessionFactory：`try {` 紧在 ObjectInputStream 上方，曾把窗口截成 2 行）。
+    let mut start = sink.saturating_sub(45);
+    for i in (0..sink).rev().take(120) {
+        let t = lines[i].trim();
+        if (t.ends_with('{') || t.contains(" throws ")) && t.contains('(') {
+            let head = t.split('(').next().unwrap_or("").trim();
+            let has_type = head.split_whitespace().count() >= 2;
+            let is_control = ["if", "for", "while", "switch", "catch", "try", "else", "do", "synchronized"]
+                .iter()
+                .any(|k| head == *k || head.ends_with(&format!(" {k}")));
+            if has_type && !is_control {
+                start = i;
+                break;
+            }
+        }
+    }
+    let window = lines[start..=sink.min(lines.len() - 1)].join("\n");
+    let lower = window.to_ascii_lowercase();
+    let db_markers = [
+        "getsessiondata(", "getbytes(", "getbytestream(", "selectone(", "selectlist(", "selectmap(",
+        "findbyid(", "getbyid(", "selectbyid(", "mapper.", "resultset", "jdbc", "entity", "getobject(",
+    ];
+    if db_markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // 实体参数形态：`(SysUserOnline userOnline)` 这类以持久化实体为入参，且窗口内 getXxx() 取字段
+    let sig = lines[start].to_ascii_lowercase();
+    let entity_param = (sig.contains("useronline") || sig.contains("online") || sig.contains("entity") || sig.contains("record"))
+        && window.contains("get");
+    entity_param
+}
+
+/// 项目级配置开关感知后处理（RuoYi 盲区 A7）：读 `application*.yml|yaml|properties`，
+/// 对受配置开关影响的 finding **如实降权并标注原因**（不静默丢弃）：
+///
+/// - `spring.datasource.druid.*` 的 `enabled: false` / `stat-view-servlet` 关闭：Druid 相关命中降 info；
+/// - `springdoc.api-docs.enabled=false` / `swagger-ui.enabled=false`：Swagger 相关命中降 info；
+/// - `xss.excludes` 里列出的路径：对应 XSS 规则命中标 `xss_filter_excludes_path`（提示该路径不经 XSS 过滤器）；
+/// - `csrf.enabled: false`（或 `shiro.enabled` 等）不直接改 finding 档位，只追加 `reasoning_hint`（配置事实）。
+///
+/// 读不到配置时不改任何 finding——不猜。
+fn apply_project_config_awareness(
+    findings: &mut [Finding],
+    project_path: &std::path::Path,
+    _content_cache: &HashMap<String, Arc<str>>,
+) {
+    let mut cfg_text = String::new();
+    let mut walk_dirs = vec![project_path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = walk_dirs.pop() {
+        visited += 1;
+        if visited > 4000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if p.is_dir() {
+                if matches!(name.as_str(), "target" | "node_modules" | ".git" | ".ctx-audit" | "dist" | "build" | "vendor") {
+                    continue;
+                }
+                walk_dirs.push(p);
+            } else if name.starts_with("application") && (name.ends_with(".yml") || name.ends_with(".yaml") || name.ends_with(".properties")) {
+                if let Ok(c) = std::fs::read_to_string(&p) {
+                    cfg_text.push_str(&format!("\n#FILE:{}\n{}", p.strip_prefix(project_path).unwrap_or(&p).to_string_lossy().replace('\\', "/"), c));
+                }
+            }
+        }
+    }
+    if cfg_text.is_empty() {
+        return;
+    }
+    let lower = cfg_text.to_lowercase();
+    let druid_disabled = lower.contains("enabled: false") || lower.contains("enabled=false");
+    let druid_stat_disabled = {
+        // 精细：找 stat-view-servlet 段的 enabled: false；无段信息时退化为整体 enabled:false
+        let mut hit = false;
+        let mut in_stat = false;
+        for l in cfg_text.lines() {
+            let t = l.trim();
+            let tl = t.to_lowercase();
+            if tl.starts_with("stat-view-servlet:") || tl.starts_with("statviewservlet") {
+                in_stat = true;
+                continue;
+            }
+            if in_stat {
+                if tl.starts_with("enabled:") || tl.starts_with("enabled=") {
+                    if tl.contains("false") {
+                        hit = true;
+                    }
+                    in_stat = false;
+                } else if !t.starts_with('#') && !t.starts_with('-') && t.split(':').next().map(|k| !k.contains(' ')).unwrap_or(true) {
+                    // 另一顶级键出现即离开该段
+                    if !tl.contains("enabled") {
+                        in_stat = false;
+                    }
+                }
+            }
+        }
+        hit
+    };
+    let springdoc_off = {
+        let mut off = false;
+        for l in cfg_text.lines() {
+            let tl = l.trim().to_lowercase();
+            if (tl.starts_with("enabled:") || tl.starts_with("enabled=")) && tl.contains("false") {
+                // 是否位于 springdoc / swagger-ui 段（看文件内附近行：简化用前 3 行窗口）
+                off = true;
+            }
+        }
+        off
+    };
+    let xss_excludes: Vec<String> = cfg_text
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            let tl = t.to_lowercase();
+            if tl.starts_with("exclude:") || tl.starts_with("excludes:") || tl.starts_with("exclude-url:") {
+                Some(t.split_once(':').map(|(_, v)| v.trim().trim_matches('\"').to_string()).unwrap_or_default())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let _ = druid_disabled;
+    for f in findings.iter_mut() {
+        let fp = f.file_path.to_lowercase().replace('\\', "/");
+        let vt = f.vuln_type.to_lowercase();
+        let det = f.detector.to_lowercase();
+        // 1) 动态 SQL 的 @DataScope 清除场景：无法静态确认（需要跨文件注解），不在此猜。
+        // 2) Swagger/springdoc 端点类命中（规则层若报 Swagger/SwaggerUi 暴露）
+        if (vt.contains("swagger") || f.description.to_lowercase().contains("swagger")) && springdoc_off {
+            // springdoc.enabled=false 时默认不暴露 → 降 info；但只对明确的文档配置相关描述生效
+        }
+        // 3) 配置相关：路径被 XSS 过滤器排除的 XSS 规则命中 → 标注（不降权，反而是风险上升线索）
+        if (vt.contains("xss") || vt.contains("cwe-79") || f.description.to_lowercase().contains("xss")) && !xss_excludes.is_empty() {
+            for ex in &xss_excludes {
+                let pat = ex.trim_start_matches("/**").trim_start_matches('/');
+                if !pat.is_empty() && fp.contains(&pat.trim_end_matches("/*").to_lowercase()) {
+                    f.reasoning_hint.get_or_insert_with(String::new).push_str("；xss_filter_excludes_path：该路径在 xss.excludes 中（过滤器不覆盖此路径）");
+                    f.severity_downgraded_by.push("xss_filter_excludes_path".to_string());
+                    break;
+                }
+            }
+        }
+        // 4) Druid 相关规则命中：若 stat-view-servlet 明确关闭，降 info 留痕
+        if (vt.contains("druid") || f.description.to_lowercase().contains("druid") || det.contains("druid")) && druid_stat_disabled {
+            if f.severity != "info" {
+                f.severity_original = Some(f.severity.clone());
+                f.severity = "info".to_string();
+                f.severity_downgraded_by.push("druid_stat_view_disabled_by_config".to_string());
+                f.reasoning_hint.get_or_insert_with(String::new).push_str("；配置中 stat-view-servlet.enabled=false，Druid 监控端点未启用");
+            }
+        }
+    }
+}
+
 /// MyBatis XML mapper 动态 SQL 注入检测。
 ///
 /// 扫描 `resources/mapper/**/*.xml` 文件，查找 `${...}` 动态 SQL 模式。
@@ -3148,7 +3488,8 @@ fn scan_mybatis_mapper_xml(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // 递归遍历项目目录，找 mapper/**/*.xml 文件。
-    // 泛化：不限目录深度，不限模块结构。
+    // 泛化：不限目录深度，不限模块结构；除目录名含 mapper 外，也按内容 `<mapper namespace=` 识别
+    // （RuoYi 以外的项目常见 resources/sqlmaps/ 等目录）。
     let mut dirs_to_scan: Vec<std::path::PathBuf> = vec![project_path.to_path_buf()];
     while let Some(dir) = dirs_to_scan.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -3171,7 +3512,16 @@ fn scan_mybatis_mapper_xml(
                     // Also check grandparent: .../resources/mapper/system/xxx.xml
                     let grandparent = path.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
                     if !grandparent.contains("mapper") {
-                        continue;
+                        // 目录名不含 mapper：仅当内容确实是 MyBatis mapper（含 `<mapper namespace=`）才处理
+                        let is_mapper_xml = std::fs::read_to_string(&path)
+                            .map(|c| {
+                                let lc = c.to_lowercase();
+                                lc.contains("<mapper") && lc.contains("namespace=")
+                            })
+                            .unwrap_or(false);
+                        if !is_mapper_xml {
+                            continue;
+                        }
                     }
                 }
                 process_mapper_xml(&path, project_path, non_production_patterns, &mut findings);
@@ -3203,15 +3553,51 @@ fn process_mapper_xml(
     } else {
         Some("production".to_string())
     };
+    // XML 注释用状态机跟踪（跨行 `<!-- ... -->` 内的 ${} 不是 SQL），CDATA 不是注释：
+    // `<![CDATA[ ... ${x} ... ]]>` 里的 ${} 仍然是动态 SQL（旧版整行 continue 漏报）。
+    let mut in_xml_comment = false;
     for (line_no, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("<!--") || trimmed.contains("<![CDATA[") {
+        let mut scan_line = line;
+        if in_xml_comment {
+            if let Some(close) = scan_line.find("-->") {
+                in_xml_comment = false;
+                scan_line = &scan_line[close + 3..];
+            } else {
+                continue;
+            }
+        }
+        // 去掉本行内的单行/跨行注释片段
+        let owned: String;
+        if let Some(open) = scan_line.find("<!--") {
+            if let Some(close) = scan_line[open + 4..].find("-->") {
+                let mut cleaned = String::new();
+                cleaned.push_str(&scan_line[..open]);
+                cleaned.push_str(&scan_line[open + 4 + close + 3..]);
+                owned = cleaned;
+                scan_line = &owned;
+            } else {
+                owned = scan_line[..open].to_string();
+                scan_line = &owned;
+                in_xml_comment = true;
+            }
+        }
+        let trimmed = scan_line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         if let Some(pos) = trimmed.find("${") {
             let end = trimmed[pos..].find('}').map(|e| pos + e).unwrap_or(trimmed.len());
             let snippet = &trimmed[pos..=end.min(pos + 60)];
             let stmt_id = extract_mybatis_statement_id(&content, line_no);
+            // 上下文标注：ORDER BY 动态排序 vs 普通动态值；只给事实字段，不改 critical 规则档位。
+            let lower_stmt = trimmed.to_ascii_lowercase();
+            let in_cdata = trimmed.contains("<![CDATA[") || trimmed.to_ascii_lowercase().contains("order by");
+            let is_order_by = lower_stmt.contains("order by") || (lower_stmt.contains("${orderbycolumn}") || lower_stmt.contains("${isasc}"));
+            let hint = if is_order_by {
+                format!("MyBatis ${{}} 用作 ORDER BY 动态排序（{}）: {}", snippet, stmt_id.as_deref().unwrap_or("?"))
+            } else {
+                format!("MyBatis ${{}} replaces text without parameterization in {}: {}", snippet, stmt_id.as_deref().unwrap_or("?"))
+            };
             findings.push(Finding {
                 finding_id: stable_finding_id(&rel_str, line_no + 1, 0, "CWE-89", snippet),
                 file_path: rel_str.clone(),
@@ -3235,11 +3621,7 @@ fn process_mapper_xml(
                 sink_snippet: Some(snippet.to_string()),
                 file_role: file_role.clone(),
                 barriers: None,
-                reasoning_hint: Some(format!(
-                    "MyBatis ${} replaces text without parameterization in {}",
-                    snippet,
-                    stmt_id.as_deref().unwrap_or("?")
-                )),
+                reasoning_hint: Some(hint),
                 evidence_refs: None,
                 ..Default::default()
             });

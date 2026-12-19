@@ -187,7 +187,7 @@ fn push_route(
 /// 免得"换了实现反而丢了原来能认出来的路由"。
 pub(crate) fn has_syntax_scanner(path: &str) -> bool {
     let ext = path.rsplit('.').next().unwrap_or("");
-    matches!(ext, "go" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx")
+    matches!(ext, "go" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "kt" | "kts" | "rb")
 }
 
 /// 语法级扫描：Go（gin 风格 Group）、JS/TS（Express 风格 use/mount）、Python（Flask 装饰器）。
@@ -209,7 +209,9 @@ pub(crate) fn scan_non_java_routes_with_prefix(
     let ext = path.rsplit('.').next().unwrap_or("");
     let is_go = ext == "go";
     let is_py = ext == "py";
-    if !(is_go || is_py || matches!(ext, "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx")) {
+    let is_kt = ext == "kt" || ext == "kts";
+    let is_rb = ext == "rb";
+    if !(is_go || is_py || is_kt || is_rb || matches!(ext, "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx")) {
         return Vec::new();
     }
     let mut prefixes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -284,6 +286,10 @@ pub(crate) fn scan_non_java_routes_with_prefix(
     }
 
     // 路由声明
+    // Kotlin Ktor 的块级前缀栈：（深度, 前缀）。routing { 压空串层；route("/p") { 压带前缀层；
+    // 逐行维护花括号深度，深度回退时弹栈（同一行内的 get(...) { } 自闭合不会误弹外层）。
+    let mut ktor_stack: Vec<(i32, String)> = Vec::new();
+    let mut ktor_depth: i32 = 0;
     for (idx, line) in code.iter().enumerate() {
         let t = line.trim();
         if t.is_empty() || is_import_or_package_line(t) {
@@ -291,6 +297,97 @@ pub(crate) fn scan_non_java_routes_with_prefix(
         }
         let raw_line = raw.get(idx).copied().unwrap_or("");
         let ln = (idx + 1) as u32;
+
+        // Kotlin Ktor：routing { get("/x") { ... } } / route("/api") { get("/u") { ... } }。
+        if is_kt {
+            let has_ktor = content.contains("routing {") || content.contains("routing{") || content.contains("routing(");
+            if has_ktor {
+                let code_str = raw_line;
+                let trimmed_code = code_str.trim();
+                let open = trimmed_code.chars().filter(|c| *c == '{').count() as i32;
+                let close = trimmed_code.chars().filter(|c| *c == '}').count() as i32;
+                // 先决定本行新开的块（在旧深度上判断）
+                let mut new_blocks: Vec<(i32, String)> = Vec::new();
+                if trimmed_code.contains("routing") && trimmed_code.contains('{') {
+                    new_blocks.push((ktor_depth + 1, String::new()));
+                }
+                if let Some(rpos) = trimmed_code.find("route(") {
+                    let pre = trimmed_code[..rpos].trim_end();
+                    let boundary = pre.is_empty() || pre.ends_with('{') || pre.ends_with('}') || pre.ends_with(';');
+                    let recv_ident = pre.chars().last().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+                    if boundary && !recv_ident {
+                        if let Some(p) = literal_in(&trimmed_code[rpos..]) {
+                            if trimmed_code.contains('{') {
+                                let base = ktor_stack.last().map(|(_, p)| p.clone()).unwrap_or_default();
+                                let full = join_route_path(if base.is_empty() { None } else { Some(&base) }, &p);
+                                new_blocks.push((ktor_depth + 1, full));
+                            }
+                        }
+                    }
+                }
+                // 动词声明：当前（尚未弹栈）的栈顶前缀
+                let in_routing = !ktor_stack.is_empty();
+                if in_routing {
+                    let prefix = ktor_stack.last().map(|(_, p)| p.clone()).unwrap_or_default();
+                    for (kw, m) in [("get(", "GET"), ("post(", "POST"), ("put(", "PUT"), ("delete(", "DELETE"), ("patch(", "PATCH")] {
+                        let mut search = 0usize;
+                        while let Some(rel) = trimmed_code[search..].find(kw) {
+                            let kpos = search + rel;
+                            let pre = trimmed_code[..kpos].trim_end();
+                            let boundary_ok = pre.is_empty() || pre.ends_with('{') || pre.ends_with('}') || pre.ends_with(';') || pre.ends_with("else") || pre.ends_with(")");
+                            // 排除 `x.get(`（接收者标识符紧邻）与 `client.get(` / `http.get(` 之类
+                            let recv_ident = pre.chars().last().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+                            if boundary_ok && !recv_ident {
+                                if let Some(p) = literal_in(&trimmed_code[kpos..]) {
+                                    let full = join_route_path(if prefix.is_empty() { None } else { Some(&prefix) }, &p);
+                                    push_route(&mut out, ln, t, Some(m), full, &p, role, "syntax_scan");
+                                }
+                            }
+                            search = kpos + kw.len();
+                        }
+                    }
+                }
+                // 更新深度：先把新块压栈，再按闭合后的深度弹栈
+                ktor_depth += open - close;
+                for nb in new_blocks { ktor_stack.push(nb); }
+                // 本行可能既有开又有闭（单行自闭合）：弹掉深度大于当前深度的层
+                while let Some((d, _)) = ktor_stack.last() {
+                    if *d > ktor_depth { ktor_stack.pop(); } else { break; }
+                }
+                // 清理：closed routing block 时栈空
+            }
+            continue;
+        }
+
+        // Rails（routes.rb）：`get '/x' => 'c#a'` / `post '/y', to: '...'` / `resources :users`。
+        // 方法级行号；resources 只记 restful 前缀（ANY 展开 GET/POST/PUT/PATCH/DELETE 常见映射）。
+        if is_rb {
+            let tt = t.trim_start_matches('.');
+            let mut matched = false;
+            for (kw, m) in [("get ", "GET"), ("post ", "POST"), ("put ", "PUT"), ("patch ", "PATCH"), ("delete ", "DELETE")] {
+                if let Some(rest) = tt.strip_prefix(kw) {
+                    if tt.starts_with("get '/") || tt.starts_with("get \"/") || tt.starts_with("post '/") || tt.starts_with("post \"/") || tt.starts_with("put '/") || tt.starts_with("put \"/") || tt.starts_with("patch '/") || tt.starts_with("patch \"/") || tt.starts_with("delete '/") || tt.starts_with("delete \"/") || rest.starts_with("/") {
+                        if let Some(p) = literal_in(&tt[kw.len()..]) {
+                            push_route(&mut out, ln, t, Some(m), p.clone(), &p, role, "syntax_scan");
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if !matched {
+                if let Some(rest) = tt.strip_prefix("resources :") {
+                    let name = rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                    if !name.is_empty() {
+                        let base = format!("/{}", name);
+                        for (suffix, m) in [("", "GET"), ("/new", "GET"), ("/:id", "GET"), ("/:id/edit", "GET"), ("", "POST"), ("/:id", "PATCH"), ("/:id", "PUT"), ("/:id", "DELETE")] {
+                            if suffix.is_empty() && m != "GET" { /* POST same path */ }
+                            push_route(&mut out, ln, t, Some(m), format!("{}{}", base, suffix), &base, role, "syntax_scan");
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         // Python：装饰器
         if is_py {
@@ -338,8 +435,28 @@ pub(crate) fn scan_non_java_routes_with_prefix(
             }
         }
 
-        // Python 只认装饰器声明（`@app.route` / `@bp.get` …）；`x.get('/p')` 不是路由
+        // Python 只认装饰器声明（`@app.route` / `@bp.get` …）；`x.get('/p')` 不是路由。
+        // 例外：Django `urls.py` 的 `path('x/', view)` / `re_path(...)` / `url(...)` 不是装饰器。
         if is_py {
+            let is_urls_file = path.rsplit('/').next().map(|n| n == "urls.py" || n.ends_with("urls.py")).unwrap_or(false) || content.contains("urlpatterns");
+            if is_urls_file && !t.starts_with('@') {
+                for (kw, _) in [("path(", "GET"), ("re_path(", "GET"), ("url(", "GET")] {
+                    if let Some(pos) = t.find(kw) {
+                        // 跳过函数定义 `def path(` 以及 `from django.urls import path` 等 import 行
+                        let pre = t[..pos].trim_end();
+                        if pre.ends_with("def") || t.starts_with("from ") || t.starts_with("import ") {
+                            continue;
+                        }
+                        if let Some(seg) = raw_line.get(raw_line.find(kw).map(|p| p + kw.len()).unwrap_or(0)..) {
+                            if let Some(p) = literal_in(seg) {
+                                let full = if p.starts_with('/') { p.clone() } else { format!("/{}", p) };
+                                push_route(&mut out, ln, t, Some("ANY"), full, &p, role, "syntax_scan");
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             continue;
         }
         let Some((recv, verb, _)) = parse_call_head(t) else {

@@ -241,14 +241,16 @@ fn build_pre(files: &[(String, String)]) -> Pre {
         .par_iter()
         .map(|(path, content)| {
             let lang = language_of(path);
-            if skipped_path(path) || !matches!(lang, "js" | "ts" | "java" | "py" | "go") {
+            if skipped_path(path) || !matches!(lang, "js" | "ts" | "java" | "py" | "go" | "c") {
                 return Extracted {
                     defs: Vec::new(),
                     calls: Vec::new(),
                 };
             }
+            // 与 probe/file_cache 同源：用 definitions_multi 补齐多行签名定义（私有 helper 常见形态）。
+            // 旧版 chain::definitions 要求同一行含 `(` `)` `{`，多行签名不入图 ⇒ 私有 helper 不建边。
             Extracted {
-                defs: definitions(content, lang),
+                defs: super::probe::definitions_multi(content, lang),
                 calls: calls(content),
             }
         })
@@ -429,6 +431,8 @@ fn entry_index(pre: &Pre, entries: &[Value]) -> BTreeMap<(usize, u32), Value> {
             "annotation_kind": e.get("annotation_kind").cloned().unwrap_or(Value::Null),
             "annotation_priority": e.get("annotation_priority").cloned().unwrap_or(Value::Null),
             "auth": auth_label,
+            // 方法级鉴权注解证据（与 auth 全局判定并列；RuoYi 盲区：@RequiresPermissions 不进链档）
+            "entry_auth_annotation": e.get("entry_auth_annotation").cloned().unwrap_or(Value::Null),
         });
         out.insert((fi, dl), info);
     }
@@ -2122,6 +2126,7 @@ fn injection_kind(kind: &str) -> bool {
         kind,
         "exec" | "eval" | "sql" | "template" | "ssrf" | "file_write" | "jndi"
             | "redirect" | "header_injection" | "spel" | "script_engine" | "ognl" | "groovy" | "classloader"
+            | "xss"
     )
 }
 
@@ -2130,7 +2135,7 @@ fn sensitive(kind: &str) -> bool {
         kind,
         "exec" | "eval" | "deserialize" | "reflect" | "module_access" | "template" | "sql"
             | "file_write" | "jndi" | "ssrf" | "xml_parse" | "redirect" | "header_injection"
-            | "spel" | "script_engine" | "ognl" | "groovy" | "classloader"
+            | "spel" | "script_engine" | "ognl" | "groovy" | "classloader" | "xss"
     )
 }
 
@@ -2146,6 +2151,7 @@ fn chain_score(c: &Value) -> i32 {
         "sql" | "file_write" => 20,
         "xml_parse" => 25,
         "header_injection" => 12,
+        "xss" => 18,
         "ssrf" | "redirect" => 8,
         _ => 0,
     };
@@ -2238,6 +2244,26 @@ pub(crate) fn candidates(
             }
         }
     }
+    // 方法级鉴权注解证据（RuoYi 盲区）：与 auth 并列写入 entry.entry_auth_annotation，
+    // 形态 {"annotation":"RequiresPermissions","state":"covered|aspect|present_without_consumer"}。
+    // 只在 project 可用时计算（与 guard 同源的 compute_routes）。
+    if let Some(root) = project {
+        let ann_map = super::chain::auth_annotation_map(root, files, &format!("ann:{}", files.len()));
+        if !ann_map.is_empty() {
+            for e in all_entries.iter_mut() {
+                if let (Some(f), Some(l)) = (e.get("file").and_then(|v| v.as_str()), e.get("line").and_then(|v| v.as_u64())) {
+                    if let Some((ann, state)) = ann_map.get(&(f.to_string(), l as u32)) {
+                        if let Some(o) = e.as_object_mut() {
+                            o.insert(
+                                "entry_auth_annotation".to_string(),
+                                json!({"annotation": ann, "state": state}),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let t0 = Instant::now();
     let pre = build_pre(files);
@@ -2263,8 +2289,9 @@ pub(crate) fn candidates(
                 break;
             }
             let path = &pre.paths[fi];
-            // 只对 Java 库补库级入口（JS/Python/Go 的入口启发式已单独处理，避免污染）
-            let lang_ok = path.ends_with(".java");
+            // 库级入口：Java 库 + C/C++（无可路由表的库代码按 request-facing 函数名收口；
+            // JS/Python/Go 的入口启发式已单独处理，避免污染）。
+            let lang_ok = path.ends_with(".java") || matches!(path.rsplit('.').next().unwrap_or(""), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
             if !lang_ok {
                 continue;
             }
@@ -2779,7 +2806,9 @@ pub(crate) fn candidates(
                     "grammar_safe": grammar_safe,
                     "receiver_type": recv_type,
                     "receiver_type_source": recv_type_source,
-                    "meaning": "locus=能定位函数/入口；symbol=汇可解析；reach=链条边有调用证据；guard=无阻断/相关守卫；control=外部可控；argument=非常量目标；tier=confirmed|structural|heuristic",
+                    "entry_auth": auth_v,
+                    "entry_auth_annotation": entry_info.get("entry_auth_annotation").cloned().unwrap_or(Value::Null),
+                    "meaning": "locus=能定位函数/入口；symbol=汇可解析；reach=链条边有调用证据；guard=无阻断/相关守卫；control=外部可控；argument=非常量目标；tier=confirmed|structural|heuristic；entry_auth=全局覆盖判定，entry_auth_annotation=方法级鉴权注解证据",
                 },
             }));
         } else {

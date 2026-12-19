@@ -50,7 +50,7 @@ scripts/
   browser-smoke.mjs       无头浏览器冒烟（CDP，零依赖）
   e2e.mjs                 端到端 API 检查
 tests/
-  actions.test.mjs        动作目录 / argv / 参数校验（6）
+  actions.test.mjs        动作目录 / argv / 参数校验（8）
   sessions.test.mjs       会话存储（7）
   loop-guard.test.mjs     重复推理 trip-wire（4，实现位于 experimental/harness）
   api.test.mjs            控制台 API ↔ 引擎契约（1，Linux 上运行 fake engine）

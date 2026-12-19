@@ -1753,6 +1753,52 @@ impl AstTaintAnalyzer {
                     }
                 }
             }
+
+            // 变更器（mutator）接收者传播：`sb.append(user)` / `list.add(user)` / `sb.append("x").append(user)`。
+            // 旧版对 Call 不修改接收者状态 ⇒ StringBuilder 先物化再交给 logger 的链（RuoYi RY-09：
+            // sb.append(username) → LogUtils.getBlock(sb.toString()) → logger）漏报；这里把被污染实参
+            // 归并到接收者变量（取点号前根名），后续 `logger.info(sb.toString())` 就能沿污点传播命中日志 sink。
+            if let Some(ref recv) = call.receiver {
+                const MUTATORS: [&str; 10] = [
+                    "append", "appendAll", "add", "addAll", "offer", "put", "push", "write", "format", "insert",
+                ];
+                if MUTATORS.iter().any(|m| call.callee == *m) {
+                    let root = recv.split('.').next().unwrap_or(recv.as_str()).trim();
+                    if !root.is_empty() {
+                        let mut sources: Vec<(String, String)> = Vec::new();
+                        for arg in &call.arguments {
+                            for v in &arg.referenced_vars {
+                                if self.is_var_tainted_cpg(v, state, alias_map) {
+                                    sources.push((v.clone(), arg.text.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((src_var, arg_text)) = sources.first() {
+                            let src_path = AccessPath::from_dotted(src_var);
+                            if let Some(src_vt) = state.find_taint_for_path(&src_path).cloned() {
+                                let already = state
+                                    .find_taint_for_path(&AccessPath::from_dotted(root))
+                                    .map(|vt| !vt.sanitized)
+                                    .unwrap_or(false);
+                                if !already {
+                                    let mut steps = src_vt.propagation_steps.clone();
+                                    steps.push(PropagationStep {
+                                        step_type: PropagationStepType::CallPropagation,
+                                        from_var: Some(src_var.clone()),
+                                        to_var: Some(root.to_string()),
+                                        line: call.line,
+                                        code_snippet: Some(format!("{}.{}({})", root, call.callee, arg_text.chars().take(80).collect::<String>())),
+                                        function_name: Some(call.callee.clone()),
+                                    });
+                                    let vt = super::cpg::VarTaintState::from_taint(src_vt.source_line, src_vt.source_var.clone(), steps);
+                                    state.insert_var(root.to_string(), vt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -2699,6 +2745,50 @@ impl AstTaintAnalyzer {
                             code_snippet: Some(node.code.clone()),
                             function_name: Some(call.callee.clone()),
                         });
+                    }
+                }
+            }
+            // 变更器接收者传播（非 CPG 路径）：与 transfer_call_cpg 同口径，见那里注释。
+            if let Some(ref recv) = call.receiver {
+                const MUTATORS: [&str; 10] = [
+                    "append", "appendAll", "add", "addAll", "offer", "put", "push", "write", "format", "insert",
+                ];
+                if MUTATORS.iter().any(|m| call.callee == *m) {
+                    let root = recv.split('.').next().unwrap_or(recv.as_str()).trim();
+                    if !root.is_empty() {
+                        let mut first: Option<(String, String)> = None;
+                        for arg in &call.arguments {
+                            if let Some(v) = arg.referenced_vars.iter().find(|v| self.is_var_tainted(v, state, alias_map)) {
+                                first = Some((v.clone(), arg.text.clone()));
+                                break;
+                            }
+                        }
+                        if let Some((src_var, arg_text)) = first {
+                            let already = state.get(root).map(|i| !i.sanitized).unwrap_or(false);
+                            if !already {
+                                if let Some(src_info) = self.resolve_tainted_var(&src_var, state, alias_map).and_then(|r| state.get(&r).cloned()) {
+                                    let mut steps = src_info.propagation_steps.clone();
+                                    steps.push(PropagationStep {
+                                        step_type: PropagationStepType::CallPropagation,
+                                        from_var: Some(src_var.clone()),
+                                        to_var: Some(root.to_string()),
+                                        line: call.line,
+                                        code_snippet: Some(format!("{}.{}({})", root, call.callee, arg_text.chars().take(80).collect::<String>())),
+                                        function_name: Some(call.callee.clone()),
+                                    });
+                                    state.insert(
+                                        root.to_string(),
+                                        TaintInfo {
+                                            source_line: src_info.source_line,
+                                            source_var: src_info.source_var.clone(),
+                                            sanitized: false,
+                                            sanitizer: None,
+                                            propagation_steps: steps,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
