@@ -200,10 +200,39 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         // UI 排序：只把“非转义输出型”强汇（th:utext / v-html / dangerouslySetInnerHTML 等）放 P1；
         // `.html(`、事件属性、动态 th:href 等混有大量字面量/静态绑定假阳性，降 P2/P3，
         // 让真实模板 XSS（如 notice/view.html:48 的 th:utext）排在 P1 前列。
-        let strong_xss_sink = matches!(
-            sink,
-            "th:utext" | "v-html" | "dangerouslySetInnerHTML" | "[innerHTML]" | "ng-bind-html" | "{@html" | "|safe" | "innerHTML" | "outerHTML"
-        );
+        let context = it["context"].as_str().unwrap_or("");
+        // 强汇（非转义输出）：模板/前端固有 sink。但 `innerHTML`/`outerHTML` 在 .js 的常量/库式
+        // 拼接（如 resize-tabs.js:1 的 outerHTML 属性赋值）会抢 P1：JS 上下文的 innerHTML/outerHTML
+        // 仅在带 `+`/插值/数据引用时才视为强（RuoYi b45 实测 resize-tabs.js:1 抢 T001 的教训）。
+        let strong_xss_sink = match sink {
+            "th:utext" | "v-html" | "dangerouslySetInnerHTML" | "[innerHTML]" | "ng-bind-html" | "{@html" | "|safe" => true,
+            "innerHTML" | "outerHTML" => {
+                let expr = it["expr"].as_str().unwrap_or("");
+                // 脚本区（.js）的 innerHTML/outerHTML：仅当表达式显示“动态数据/拼接”信号（`+`、`${`、row./data./item./result./value/变量名）才进 P1；
+                // 否则（纯字面量、库函数里的表达式片段如 resize-tabs.js 的 `h.$dropdown.find(`）降 P2。
+                // 模板区（.html/.vue）仍按原有规则视为强汇。
+                if context != "script" { true } else {
+                    expr.contains('+') || expr.contains("${") || expr.contains("row.") || expr.contains("data.") || expr.contains("item.") || expr.contains("result.") || expr.contains("value") || expr.contains("var ") || expr.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                }
+            }
+            // js_sprintf_html / js_attr_concat：新捕获的 JS 模板拼接族（RY-04 形态），但 RuoYi 实测
+            // 结构性 20 条会把两条真实 XSS 挤出首屏（b50：view.html:48→T010、notice.html:111→T009）。
+            // 统一留在 P2（structural），待人工/证据进一步收敛；P1 只留“已确认口径”的强形态。
+            "sprintf" | "attr_concat" => false,
+            "onclick" | "onerror" if context == "js_string_concat" => {
+                // JS 字符串拼接内联事件（RY-02 形态）：只有引用“文本型字段”（title/name/content/msg 等）才算
+                // 可逃逸引号的高风险形态 → P1；`row.userId`/`row.noticeId` 这类数值 id 拼接是 RuoYi
+                // 全站模板的常态（b46 实测 53 条 P1，把 view.html:48 挤到 T022），降 P2。
+                let expr = it["expr"].as_str().unwrap_or("");
+                let text_field = ["Title", "title", "Content", "content", "Message", "message", "msg", "remark", "Remark", "memo", "info"]
+                    .iter()
+                    .any(|t| expr.contains(t));
+                let name_field = (expr.contains("Name") || expr.contains("name"))
+                    && !expr.contains("tableName") && !expr.contains("columnName") && !expr.contains("fieldName");
+                text_field || name_field
+            }
+            _ => false,
+        };
         let p = if tier == "confirmed" {
             1u8
         } else if kind == "xss" && strong_xss_sink && tier == "structural" {
@@ -226,6 +255,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "file": it["file"].clone(),
             "line": it["line"].clone(),
             "sink": it["sink"].clone(),
+            "context": it["context"].clone(),
             "expr": truncate_str(it["expr"].as_str().unwrap_or(""), 140),
             "xss_filter_excluded": xss_excluded,
             "config_refs": if xss_excluded { json!(["xss_filter_excludes_path"]) } else { json!([]) },
@@ -236,8 +266,18 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             },
             "why": if kind == "xss" && strong_xss_sink && xss_excluded {
                 "非转义输出型强汇 + 该模板在 xss.excludes 排除路径内：XSS 过滤器不覆盖，优先核对数据来源与写入权限"
+            } else if kind == "xss" && strong_xss_sink && context == "js_string_concat" {
+                "JS 字符串拼接内联事件处理器（onclick/onerror）且表达式引用行数据：拼接引号可逃逸 → XSS（需人工确认字段来源/转义）"
+            } else if kind == "xss" && strong_xss_sink && context == "js_sprintf_html" {
+                "JS sprintf/format 把数据填入 HTML 标签（%s 占位）：不做 HTML 转义 → 结构性 XSS（RY-04 形态，需人工确认字段来源/转义）"
+            } else if kind == "xss" && strong_xss_sink && context == "js_attr_concat" {
+                "JS 属性值拼接（class/css/href 等）且 RHS 引用数据：可闭合属性逃逸 → 属性注入 XSS（需人工确认字段来源/转义）"
             } else if kind == "xss" && strong_xss_sink {
                 "非转义输出型强汇（th:utext/v-html 等）：模板不会自动转义，优先核对数据来源与写入权限"
+            } else if kind == "xss" && context == "js_sprintf_html" {
+                "JS sprintf/format 把数据填入 HTML 标签（%s 占位）：未做 HTML 转义。P2 结构性候选（RuoYi 同类 20+ 条，需人工确认字段是否文本类/可被低权写入；RY-04 的 ry-ui.js:547 即此类）"
+            } else if kind == "xss" && context == "js_attr_concat" {
+                "JS 属性值拼接（class/css/href 等）且 RHS 引用数据：可闭合属性逃逸。P2 结构性候选（需人工确认字段来源/转义；RY-04 的 listClass 拼接即此类）"
             } else {
                 "模板/前端 sink 未命中表达式内强守卫；该族假阳性较多，需人工确认表达式是否为动态绑定与可达"
             },
@@ -609,6 +649,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
 /// 用已知真值（历史审计 findings，`audit-truth/v1`）评估 triage 的召回/精度（评测闭环，不是 CI）。
 /// truth: `{schema, findings:[{id,title?,match_any:[substr,...]}]}`；lead 的 JSON（file/route/fact/kind/...）
 /// 任一 match_any 子串命中即算该 finding 被覆盖。输出 per-finding 命中明细与汇总 recall/precision。
+///
+/// **强/弱命中分档（2026-12-20）**：findings 可带可选 `match_strong_any:[substr,...]`——命中任一强模式为
+/// `strong_hit`（强证据：如 ui xss 结构性、scan AstTaintScanner 等）；仅命中泛化 `match_any` 者为 `weak_hit`
+/// （如 url_binding 同文件、permission 同文件、同文件 Prototype Pollution）。未给强模式的 finding 全部按 strong 计（兼容旧真值）。
 pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let leads = data["leads"].as_array().cloned().unwrap_or_default();
     let truth_items = truth["findings"].as_array().cloned().unwrap_or_default();
@@ -621,36 +665,51 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     };
     let mut per_finding: Vec<Value> = Vec::new();
     let mut matched_count = 0usize;
+    let mut strong_count = 0usize;
     let mut in_returned_count = 0usize;
     let mut any_truth_lead_ids: std::collections::BTreeSet<String> = Default::default();
+    let mut any_strong_lead_ids: std::collections::BTreeSet<String> = Default::default();
     let mut matched_sources: std::collections::BTreeMap<String, usize> = Default::default();
     for t in truth_items.iter() {
         let tid = t["id"].as_str().unwrap_or("");
         let pats: Vec<String> = t["match_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        let strong_pats: Vec<String> = t["match_strong_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        // 有 match_strong_any 字段（即使空数组）→ 按强模式判定；无该字段（旧真值）→ 全部按强计（兼容）。
+        let has_strong_spec = t.get("match_strong_any").is_some();
         let mut hits: Vec<Value> = Vec::new();
-        for (i, l) in leads.iter().enumerate() {
+        let mut strong_hits = 0usize;
+        for l in leads.iter() {
             let blob = lead_blob(l);
-            if pats.iter().any(|p| blob.contains(p.as_str())) {
+            let any_hit = pats.iter().any(|p| blob.contains(p.as_str()));
+            let strong_hit = if has_strong_spec { strong_pats.iter().any(|p| blob.contains(p.as_str())) } else { any_hit };
+            if any_hit || strong_hit {
                 any_truth_lead_ids.insert(l["id"].as_str().unwrap_or("").to_string());
-                let _ = i;
+                if strong_hit {
+                    strong_hits += 1;
+                    any_strong_lead_ids.insert(l["id"].as_str().unwrap_or("").to_string());
+                }
                 *matched_sources.entry(l["source"].as_str().unwrap_or("?").to_string()).or_default() += 1;
-                hits.push(json!({"triage_id": l["id"], "priority": l["priority"], "source": l["source"], "kind": l["kind"], "evidence_class": l["evidence_class"], "file": l["file"], "line": l["line"], "route": l["route"]}));
+                hits.push(json!({"triage_id": l["id"], "priority": l["priority"], "source": l["source"], "kind": l["kind"], "evidence_class": l["evidence_class"], "file": l["file"], "line": l["line"], "hit_strength": if strong_hit { "strong" } else { "weak" }}));
             }
         }
         // best priority = 最小 P 数字
         let best = hits.iter().filter_map(|h| h["priority"].as_str()).min().map(|s| s.to_string());
         let matched = !hits.is_empty();
+        let strong_matched = strong_hits > 0;
         if matched { matched_count += 1; }
+        if strong_matched { strong_count += 1; }
         if hits.iter().any(|h| h["triage_id"].as_str().map(|s| s.starts_with('T')).unwrap_or(false)) { in_returned_count += 1; }
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
         for h in hits.iter() { *m.entry(h["source"].as_str().unwrap_or("?").to_string()).or_default() += 1; }
-        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "best_priority": best, "matched_by_sources": m,
-            "hits": hits, "match_any": pats}));
+        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "matched_strong": strong_matched, "strong_hits": strong_hits, "weak_hits": hits.len().saturating_sub(strong_hits), "best_priority": best, "matched_by_sources": m,
+            "hits": hits, "match_any": pats, "match_strong_any": strong_pats}));
     }
     let total = truth_items.len();
     let returned = leads.len();
     let precision = if returned > 0 { (any_truth_lead_ids.len() as f64) / (returned as f64) } else { 0.0 };
+    let strong_precision = if returned > 0 { (any_strong_lead_ids.len() as f64) / (returned as f64) } else { 0.0 };
     let recall = if total > 0 { (matched_count as f64) / (total as f64) } else { 0.0 };
+    let strong_recall = if total > 0 { (strong_count as f64) / (total as f64) } else { 0.0 };
     json!({
         "schema": "triage-truth-eval/v1",
         "truth_target": truth["target"].clone(),
@@ -658,14 +717,19 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         "leads_returned": returned,
         "leads_total": data["counts"]["leads_total"].clone(),
         "matched_findings": matched_count,
+        "matched_strong_findings": strong_count,
         "matched_in_returned": in_returned_count,
         "missed": total.saturating_sub(matched_count),
+        "missed_strong": total.saturating_sub(strong_count),
         "recall": format!("{:.2}", recall).parse::<f64>().unwrap_or(0.0),
+        "strong_recall": format!("{:.2}", strong_recall).parse::<f64>().unwrap_or(0.0),
         "returned_leads_matching_truth": any_truth_lead_ids.len(),
+        "returned_leads_matching_strong_truth": any_strong_lead_ids.len(),
         "returned_precision_against_truth": format!("{:.2}", precision).parse::<f64>().unwrap_or(0.0),
+        "returned_precision_against_strong_truth": format!("{:.2}", strong_precision).parse::<f64>().unwrap_or(0.0),
         "matched_lead_sources": matched_sources,
         "per_finding": per_finding,
-        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
+        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit），仅 match_any 命中为弱证据（weak_hit）；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
     })
 }
 

@@ -472,6 +472,10 @@ enum Commands {
         #[arg(long)]
         strict_sinks: bool,
 
+        /// 严格注解模式：方法级权限注解从 covered→absent 也阻断（默认仅 warn 提示）
+        #[arg(long)]
+        strict_annotations: bool,
+
         /// 豁免规则 JSON（也可放 <head>/.ctx-audit/gate-allow.json 自动加载）
         #[arg(long, value_name = "FILE")]
         allow: Option<String>,
@@ -1218,6 +1222,7 @@ async fn async_main() -> Result<()> {
             no_fail_on_block,
             git,
             strict_sinks,
+            strict_annotations,
             allow,
             cache_dir,
             light,
@@ -1230,6 +1235,7 @@ async fn async_main() -> Result<()> {
                 !no_fail_on_block,
                 git,
                 strict_sinks,
+                strict_annotations,
                 allow,
                 cache_dir,
                 light,

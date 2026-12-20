@@ -124,6 +124,33 @@ fn is_literal_expr(expr: &str) -> bool {
 }
 
 /// 取属性名之后的取值文本：支持 `attr="..."`、`attr={'...'}`、`attr={{...}}`、`attr={"..."}`。
+/// 找赋值语句的 '='：跳过字符串字面量（含转义）内的 '='（如 `'<a class="..."'`、`onclick="..."`），
+/// 避免把字符串里的属性 `=` 误当 JS 赋值；同时排除 `==`/`!=`/`<=`/`>=`/`=>`。
+fn find_assignment_eq(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' { i += 2; continue; }
+            if b == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' { quote = Some(b); i += 1; continue; }
+        if b == b'=' {
+            let prev = if i == 0 { 0 } else { bytes[i - 1] };
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn attr_value(line: &str, attr: &str) -> Option<String> {
     let pos = find_attr(line, attr)?;
     let mut rest = &line[pos + attr.len()..];
@@ -250,6 +277,56 @@ fn scan_line(line: &str, in_script: bool, mustache_ok: bool) -> Vec<(String, Str
             }
         }
     }
+    // JS 字符串拼接 HTML 的事件处理器（RY-02 形态）：
+    //   actions.push('<a ... onclick="showReadUsers(\'' + row.noticeId + '\', \'' + row.noticeTitle + '\')">...')
+    // 在脚本区里 onclick= 不是 HTML 属性而是 JS 字符串内容——此前完全看漏。判据：
+    // ① 行内出现 on<event>= 片段（含转义引号拼接形态）；② 同一片段里有数据引用（row./item./data./...）；
+    // ③ 该行是字符串拼接（出现 + 或 '< / "< 的 HTML 字面量片段）。纯静态按钮字符串不报。
+    if in_script {
+        const EVENTS: [&str; 8] = ["onclick=", "onerror=", "onmouseover=", "onfocus=", "onblur=", "onchange=", "onload=", "onsubmit="];
+        if let Some(pos) = EVENTS.iter().filter_map(|e| line.find(e)).min() {
+            let tail = &line[pos..];
+            let data_ref = ["dict.", "row.", "item.", "record.", "data.", "result.", "res.", "user.", "msg.", "noticeTitle", "title", "content", "value"]
+                .iter()
+                .any(|t| tail.contains(t));
+            let concat = tail.contains("+ ") || tail.contains("+")
+                || line.contains("'+ ") || line.contains("'+'") || line.contains("\"+ ") || line.contains("+ \"");
+            let html_string = line.contains("'<") || line.contains("\"<") || line.contains("`<");
+            if data_ref && concat && html_string {
+                let expr = tail.chars().take(160).collect::<String>();
+                let sink = if tail.contains("onclick") { "onclick" } else if tail.contains("onerror") { "onerror" } else { "js_html_event" };
+                out.push(("xss".to_string(), sink.to_string(), expr, "js_string_concat".to_string()));
+            }
+        }
+        // JS sprintf/模板函数把数据填进 HTML（RY-04：$.common.sprintf("<span class='%s'>%s</span>", cssClass, dict.dictLabel)）：
+        // 行内出现 sprintf( + HTML 标签字面量 + %s/%d 占位 + 数据引用（dict./row./item./data./record./value）→ 结构性 XSS。
+        // 纯静态 sprintf 格式化（无数据引用）不报。
+        if line.contains("sprintf(") || line.contains("format(") {
+            let html_literal = line.contains("\"<") || line.contains("'<") || line.contains("`<");
+            let placeholder = line.contains("%s") || line.contains("%d");
+            let data_ref = ["dict.", "row.", "item.", "record.", "data.", "result.", "value", "user.", "msg"].iter().any(|t| line.contains(t));
+            if html_literal && placeholder && data_ref {
+                let expr = line.trim().chars().take(160).collect::<String>();
+                out.push(("xss".to_string(), "sprintf".to_string(), expr, "js_sprintf_html".to_string()));
+            }
+        }
+        // JS 属性值拼接：var listClass = "badge badge-" + dict.listClass; 这类“变量名带 attr 语义”
+        // （class/css/style/href/src/url/attr/id/title）且 RHS 含拼接 + 数据引用 → 属性注入候选（RY-04 的 listClass/cssClass 形态）。
+        if let Some(eq) = find_assignment_eq(line) {
+            let lhs_raw = line[..eq].trim();
+            let lhs = lhs_raw.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')).next().unwrap_or("").to_ascii_lowercase();
+            let lhs_attr = ["class", "css", "style", "href", "src", "url", "attr", "title"].iter().any(|k| lhs.contains(k));
+            if lhs_attr {
+                let rhs = &line[eq + 1..];
+                let data_ref = ["dict.", "row.", "item.", "record.", "data.", "result.", "value", "user.", "msg"].iter().any(|t| rhs.contains(t));
+                if data_ref && rhs.contains('+') {
+                    let expr = line.trim().chars().take(160).collect::<String>();
+                    out.push(("xss".to_string(), "attr_concat".to_string(), expr, "js_attr_concat".to_string()));
+                }
+            }
+        }
+    }
+
     // JSX 花括号属性：href={x} / src={x}（仅在非脚本区或 JSX 文件里出现）
     for (needle, kind) in [("href={", "url_binding"), ("src={", "url_binding")] {
         if let Some(pos) = line.find(needle) {
@@ -287,7 +364,10 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
         }
         files_scanned += 1;
         let file_guard = SANITIZERS.iter().find(|s| content.contains(**s)).copied();
-        let jsx_like = path.ends_with(".tsx") || path.ends_with(".jsx");
+        // .js/.mjs 文件本身就是脚本（JS 字符串拼接 HTML 的检测需要 in_script=true）；
+        // tsx/jsx 也按脚本处理。此前仅 tsx/jsx 置 in_script，.js 里的 onclick 字符串拼接（RY-02 形态）
+        // 既不进 ATTR_SINKS（非脚本区）也不进 JS-concat 检测 → 漏报。
+        let jsx_like = path.ends_with(".tsx") || path.ends_with(".jsx") || path.ends_with(".js") || path.ends_with(".mjs");
         let mut in_script = jsx_like;
         let mut in_style = false;
         for (idx, raw) in content.lines().enumerate() {

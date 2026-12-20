@@ -335,6 +335,7 @@ fn diff_fields(
     base: &Snapshot,
     head: &Snapshot,
     strict_sinks: bool,
+    strict_annotations: bool,
 ) -> (
     Vec<String>,
     Vec<String>,
@@ -405,10 +406,11 @@ fn diff_fields(
                 let bclass = ba["classification"].as_str().unwrap_or("");
                 let hclass = ha["classification"].as_str().unwrap_or("");
                 if bstate == "covered" && hstate == "absent" {
+                    // 默认 warn（提示人工确认）；`--strict-annotations` 时升级为 block（CI 硬门禁）。
                     verdicts.push(verdict(
                         "annotation_regression",
-                        "warn",
-                        "既有入口：方法级权限注解从有到无",
+                        if strict_annotations { "block" } else { "warn" },
+                        if strict_annotations { "既有入口：方法级权限注解从有到无（严格模式阻断）" } else { "既有入口：方法级权限注解从有到无" },
                         format!("{} annotation covered -> absent（base {} / head {}）", key, bclass, hclass),
                         json!({"route": key, "entry": info, "base_annotation": ba, "head_annotation": ha}),
                     ));
@@ -543,6 +545,8 @@ fn diff_fields(
 pub struct GateOptions {
     /// 受保护接口新增危险汇也阻断（默认只拦未鉴权入口 + shown 链）
     pub strict_sinks: bool,
+    /// 方法级权限注解回退（covered→absent）也阻断（默认仅 warn；CI 严格门禁时用）
+    pub strict_annotations: bool,
     /// 豁免规则 JSON（也可放在 <head>/.ctx-audit/gate-allow.json 自动加载）
     pub allow_path: Option<std::path::PathBuf>,
     /// 快照缓存目录（CI 里对 base/head 分别缓存可把冷启动降到热启动）
@@ -853,7 +857,7 @@ pub fn gate_report_with_options(
     let bsnap = bsnap?;
     let hsnap = hsnap?;
     let (added, modified, deleted, mut verdicts) =
-        diff_fields(&bsnap, &hsnap, opts.strict_sinks);
+        diff_fields(&bsnap, &hsnap, opts.strict_sinks, opts.strict_annotations);
     let waivers = load_waivers(head, opts.allow_path.as_deref());
     let mut waived_count = 0usize;
     for v in verdicts.iter_mut() {
@@ -910,6 +914,7 @@ pub fn gate_report_with_options(
                 .filter(|v| v["severity"].as_str() == Some("waived"))
                 .count(),
             "strict_sinks": opts.strict_sinks,
+            "strict_annotations": opts.strict_annotations,
             "light": opts.light,
             "cache_dir": opts.cache_dir.as_ref().map(|p| p.display().to_string()),
             "exit_code": if blocks > 0 { 2 } else { 0 },
@@ -1128,7 +1133,7 @@ public class AdminController {
         let strict = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: true, allow_path: None, cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: true, strict_annotations: false, allow_path: None, cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         let kinds: Vec<&str> = strict["verdicts"]
@@ -1192,7 +1197,7 @@ public class B {
         let r = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: false, strict_annotations: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         assert_eq!(r["summary"]["blocks"], 0);

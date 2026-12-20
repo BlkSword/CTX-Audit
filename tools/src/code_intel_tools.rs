@@ -476,6 +476,7 @@ impl CodeIntelTool {
                 str_param("base", "基线源码目录或 git ref（相对 project 根）", true),
                 str_param("head", "变更后源码目录或 git ref（相对 project 根）", true),
                 bool_param("strict_sinks", "受保护接口新增危险汇也阻断"),
+        bool_param("strict_annotations", "方法级权限注解回退（covered→absent）也阻断（默认仅 warn）"),
                 bool_param("light", "轻量快照（只做路由/守卫/汇，不做反向可达 BFS）"),
             ],
             IntelKind::CandidateChains => vec![
@@ -3418,6 +3419,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 };
                 let opts = gate::GateOptions {
                     strict_sinks: input["strict_sinks"].as_bool().unwrap_or(false),
+        strict_annotations: input["strict_annotations"].as_bool().unwrap_or(false),
                     allow_path: None,
                     cache_dir: None,
                     cache_keys: None,
