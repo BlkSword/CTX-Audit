@@ -51,6 +51,24 @@ fn xss_excludes_match(excludes: &str, file_or_route: &str, is_route: bool) -> bo
     false
 }
 
+/// 演示/测试用控制器（路径含 demo/ 或文件名/类名含 Demo/Test）：类内无任何权限注解时，
+/// 缺注解大概率是“演示代码随包发布”的事实，而非细粒度权限遗漏。只做路径/命名事实标注。
+fn is_demo_or_test_controller_file(file: &str) -> bool {
+    let p = file.replace('\\', "/").to_ascii_lowercase();
+    p.contains("/demo/") || p.contains("/test/") || p.contains("testcontroller") || p.contains("democontroller") || p.contains("demotable")
+        || p.contains("demoform") || p.contains("demooperate") || p.contains("demodialog") || p.contains("demoreport") || p.contains("demoicon")
+}
+
+/// API 文档端点（springdoc/springfox/swagger 自动注册）的路由判断。
+fn is_api_doc_route(route: &str) -> bool {
+    route.starts_with("/v3/api-docs") || route.starts_with("/v2/api-docs") || route.starts_with("/swagger-ui") || route.starts_with("/swagger-resources")
+}
+
+/// 状态修改型 HTTP 方法（CSRF 适用面）：POST/PUT/DELETE/PATCH。
+fn is_state_changing_method(m: &str) -> bool {
+    matches!(m.to_ascii_uppercase().as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
+}
+
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
     let cap = if limit == 0 { 200usize } else { limit.clamp(1, 400) };
@@ -88,6 +106,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let cfg_xss_enabled = config_facts["summary"]["xss_enabled"].as_str() == Some("true");
     let cfg_xss_excludes = config_facts["summary"]["xss_excludes"]["value"].as_str().unwrap_or("").to_string();
     let cfg_druid_enabled = config_facts["summary"]["druid_stat_view_enabled"]["value"].as_str() == Some("true");
+    let cfg_springdoc_enabled = config_facts["summary"]["springdoc_swagger_enabled"]["value"].as_str() == Some("true");
+    let cfg_csrf_disabled = config_facts["summary"]["csrf_enabled"].as_str() == Some("false");
 
     // ── 5) 待看条目汇总 ─────────────────────────────────────────────────────
     // 排序口径（2026-12-20 调整，依据 b25/b26 实测）：
@@ -103,7 +123,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         let peer = it["file_has_peer_annotations"].as_bool().unwrap_or(false);
         let peers = it["same_file_auth_annotations"].as_u64().unwrap_or(0);
         // 类内不对称：同一控制器里别的方法带权限注解而本方法没有 → 升一档（事实标注，不是结论）。
-        let p = match class {
+        let mut p = match class {
             "no_global_guard_no_annotation" | "annotation_without_consumer" => 1u8,
             "covered_by_global_config_no_annotation" if peer => 2u8,
             _ if peer && class != "explicitly_permitted_no_annotation" => 2u8,
@@ -111,16 +131,35 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         };
         let method = it["http_method"].as_str().unwrap_or("ANY");
         let route = it["route"].as_str().unwrap_or("");
+        let cfile = it["file"].as_str().unwrap_or("");
         // 事实联动：该端点是否落在“启用中的 Druid 监控台”路径上（配置事实 → 权限事实）。
         let is_druid_route = cfg_druid_enabled && (route == "/druid/*" || route == "/druid" || route.starts_with("/druid/"));
+        // API 文档端点（springdoc/swagger 自动注册）与配置开关互指；这些是低危信息暴露事实，保持 P3。
+        let is_api_doc = is_api_doc_route(route);
+        // 演示/测试控制器：全文件无任何权限注解、且路径/命名属 demo/test → 作为单独一类事实（P2），
+        // 与“生产控制器缺细节权限”区分开（RuoYi /test/user/** 之类）。
+        // 注意（b36 实测）：演示/测试控制器不能升 P2——RuoYi 有 92 个 demo 端点，
+        // 会把 26 条类内不对称 permission 与 28 条 ui structural 一起挤出首屏；保持 P3，
+        // 仅用下方 authz_category 汇总 lead 单独呈现该类事实。
+        let demo_ctrl = !peer && is_demo_or_test_controller_file(cfile);
+        let state_changing = is_state_changing_method(method);
+        let mut config_refs: Vec<&str> = Vec::new();
+        if is_druid_route { config_refs.push("druid_console_enabled"); }
+        if is_api_doc && cfg_springdoc_enabled { config_refs.push("springdoc_swagger_enabled"); }
+        if state_changing && cfg_csrf_disabled { config_refs.push("csrf_disabled_by_config"); }
+        if demo_ctrl { config_refs.push("demo_test_controller_no_annotations"); }
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
             "source": "permission",
             "evidence_class": "fact",
             "kind": "missing_permission_annotation",
-            "config_refs": if is_druid_route { json!(["druid_console_enabled"]) } else { json!([]) },
+            "config_refs": json!(config_refs),
             "druid_console_route": is_druid_route,
+            "api_doc_route": is_api_doc,
+            "state_changing": state_changing,
+            "csrf_off_applies": state_changing && cfg_csrf_disabled,
+            "demo_or_test_controller": demo_ctrl,
             "file": it["file"].clone(),
             "line": it["line"].clone(),
             "handler": it["handler"].clone(),
@@ -130,6 +169,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "fact": format!("{class} · annotation_state={} · global_coverage={}{}", it["annotation_state"].as_str().unwrap_or("unknown"), it["global_coverage"].as_str().unwrap_or("unknown"), if peer { format!(" · 同文件另有 {peers} 处权限注解（类内不对称）") } else { String::new() }),
             "why": if is_druid_route {
                 "Druid StatViewServlet 端点（配置 statViewServlet.enabled=true）仅靠全局门覆盖、无方法级权限注解；结合 druid_console_enabled 事实（login-username/allow 空）核对是否任意登录用户可达"
+            } else if is_api_doc {
+                "API 文档端点（springdoc/swagger 由依赖自动注册）：仅靠全局门覆盖、无方法级权限注解；结合 springdoc_swagger_enabled 事实核对是否仅登录级可达"
+            } else if demo_ctrl {
+                "演示/测试控制器（路径或类名含 demo/test）且全文件无任何权限注解：生产环境默认随包发布时通常仅需登录（演示代码，按加固/设计遗留处理，不是生产权限遗漏）"
             } else { match class {
                 "no_global_guard_no_annotation" => "未覆盖且方法级无生效权限注解（最高优先核对）",
                 "annotation_without_consumer" => "方法上有注解但全仓未找到生效消费者（注解可能是装饰）",
@@ -249,6 +292,21 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             .filter(|l| l["druid_console_route"].as_bool() == Some(true))
             .map(|l| json!({"source": l["source"], "route": l["route"], "method": l["method"], "file": l["file"], "line": l["line"], "classification": l["classification"]}))
             .collect();
+        let linked_api_docs: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["api_doc_route"].as_bool() == Some(true))
+            .map(|l| json!({"source": l["source"], "route": l["route"], "method": l["method"], "file": l["file"], "line": l["line"], "classification": l["classification"], "priority": l["priority"]}))
+            .collect();
+        let linked_csrf_state: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["csrf_off_applies"].as_bool() == Some(true))
+            .map(|l| json!({"source": l["source"], "route": l["route"], "method": l["method"], "file": l["file"], "line": l["line"], "classification": l["classification"], "priority": l["priority"]}))
+            .collect();
+        let linked_demo: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["demo_or_test_controller"].as_bool() == Some(true))
+            .map(|l| json!({"source": l["source"], "route": l["route"], "method": l["method"], "file": l["file"], "line": l["line"], "handler": l["handler"], "priority": l["priority"]}))
+            .collect();
         let cfg_file = |key: &str| -> (String, u64) {
             let v = &summary[key];
             (v["file"].as_str().unwrap_or("").to_string(), v["line"].as_u64().unwrap_or(0))
@@ -281,8 +339,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "priority": "P2", "priority_rank": 2u8, "source": "config", "evidence_class": "fact",
                     "kind": "csrf_disabled_by_config",
                     "file": it["file"].clone(), "line": it["line"].clone(),
-                    "fact": "csrf.enabled=false（CSRF 防护未启用）",
-                    "why": "配置事实：状态修改型端点可能缺少 CSRF 防护（取决于实际部署与过滤链）；需结合端点表核对",
+                    "fact": format!("csrf.enabled=false（CSRF 防护未启用）；端点表中状态修改型（POST/PUT/DELETE/PATCH）且缺方法级权限注解的端点 {} 条", linked_csrf_state.len()),
+                    "linked_leads": linked_csrf_state.clone(),
+                    "linked_count": linked_csrf_state.len(),
+                    "why": if linked_csrf_state.is_empty() {
+                        "配置事实：状态修改型端点可能缺少 CSRF 防护；端点表中未找到匹配的状态修改型待核端点（可能已注解或未登记），仍须结合实际部署核对"
+                    } else {
+                        "配置事实：状态修改型（POST/PUT/DELETE/PATCH）且缺方法级权限注解的端点见 linked_leads（仅全局门或放行）；CSRF 关闭时这些端点是否依赖其它防护须人工核对（不单独构成漏洞）"
+                    },
                     "refute": format!("ctx-audit triage . --limit 0  # see facts.config"),
                 }));
             }
@@ -312,9 +376,37 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "priority": "P3", "priority_rank": 3u8, "source": "config", "evidence_class": "fact",
                 "kind": "springdoc_swagger_enabled",
                 "file": f, "line": l,
-                "fact": "springdoc.swagger-ui.enabled=true（API 文档/UI 启用）",
-                "why": "配置事实：API 文档端点由依赖自动注册；是否仅登录级可达见 /v3/api-docs 覆盖判定",
+                "fact": format!("springdoc.swagger-ui.enabled=true（API 文档/UI 启用）；端点表中 API 文档端点 {} 条", linked_api_docs.len()),
+                "linked_leads": linked_api_docs.clone(),
+                "linked_count": linked_api_docs.len(),
+                "why": if linked_api_docs.is_empty() {
+                    "配置事实：API 文档端点由依赖自动注册；端点表未登记 /v3/api-docs 等（可能依赖清单未识别或未启用），须核对覆盖判定"
+                } else {
+                    "配置事实：API 文档端点已登记（见 linked_leads，仅全局门覆盖/无方法级权限注解）：核对是否仅登录级可达（springdoc 绕过细粒度权限）"
+                },
                 "refute": "ctx-audit explain-route . /v3/api-docs",
+            }));
+        }
+    }
+
+    // ── 5c) 类内注解类别事实：演示/测试控制器（全文件无权限注解） ─────────────
+    {
+        let demo: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["demo_or_test_controller"].as_bool() == Some(true))
+            .map(|l| json!({"route": l["route"], "method": l["method"], "handler": l["handler"], "file": l["file"], "line": l["line"], "priority": l["priority"]}))
+            .collect();
+        let demo_files: std::collections::BTreeSet<String> = demo.iter().filter_map(|l| l["file"].as_str().map(|s| s.to_string())).collect();
+        if !demo.is_empty() {
+            leads.push(json!({
+                "priority": "P3", "priority_rank": 3u8, "source": "authz_category", "evidence_class": "fact",
+                "kind": "demo_test_controller_no_annotations",
+                "file": demo[0]["file"].clone(), "line": demo[0]["line"].clone(),
+                "fact": format!("演示/测试控制器 {} 个文件 / {} 个端点：全文件无任何权限注解（路径或命名含 demo/test）", demo_files.len(), demo.len()),
+                "linked_leads": demo.clone(),
+                "linked_count": demo.len(),
+                "why": "事实分类：这些端点来自 demo/test 控制器且全文件无权限注解——若生产环境默认随包发布则通常仅需登录（按加固/设计遗留处理），不应与生产控制器缺细粒度权限混为一谈",
+                "refute": "ctx-audit triage . --limit 0 -o json  # filter source=permission & demo_or_test_controller=true",
             }));
         }
     }
@@ -391,7 +483,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     }
 
     // 确定性排序：优先级 → 来源顺序（permission < ui < chain < scan）→ 文件 → 行 → 标题
-    let src_rank = |s: &str| match s { "permission" => 0u8, "config" => 0, "ui" => 1, "chain" => 2, "scan" => 3, _ => 4 };
+    let src_rank = |s: &str| match s { "permission" => 0u8, "config" => 0, "authz_category" => 0, "ui" => 1, "chain" => 2, "scan" => 3, _ => 4 };
     leads.sort_by(|a, b| {
         let ka = a["priority_rank"].as_u64().unwrap_or(3);
         let kb = b["priority_rank"].as_u64().unwrap_or(3);
