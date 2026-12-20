@@ -46,6 +46,7 @@ pub mod ui_sinks;
 pub mod authz;
 pub mod drift;
 pub mod triage;
+pub mod config_facts;
 pub mod harness;
 pub mod probe;
 pub mod ssa;

@@ -63,6 +63,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let chains = chain_report["chains"].as_array().cloned().unwrap_or_default();
     let chain_funnel = chain_report["funnel"].clone();
 
+    // ── 4b) 配置事实（xss.excludes / csrf / druid statView / springdoc 开关） ──
+    let config_facts = super::config_facts::project_config_facts(project);
+
     // ── 5) 待看条目汇总 ─────────────────────────────────────────────────────
     // 排序口径（2026-12-20 调整，依据 b25/b26 实测）：
     //  · P1 = 真实发现级：ui 非转义强汇（th:utext 等）、confirmed 链、scan critical/high、缺注解里“未覆盖且无注解”；
@@ -193,6 +196,67 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         }));
     }
 
+    // ── 5b) 配置事实 → leads（只报读到的开关；P2 配置事实，不是漏洞结论） ────
+    {
+        let summary = &config_facts["summary"];
+        let cfg_file = |key: &str| -> (String, u64) {
+            let v = &summary[key];
+            (v["file"].as_str().unwrap_or("").to_string(), v["line"].as_u64().unwrap_or(0))
+        };
+        if summary["xss_enabled"].as_str() == Some("true") {
+            if let Some(ex) = summary["xss_excludes"].as_object() {
+                let ex_file = ex.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                let ex_line = ex.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ex_val = ex.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                leads.push(json!({
+                    "priority": "P2", "priority_rank": 2u8, "source": "config", "evidence_class": "fact",
+                    "kind": "xss_filter_excludes_path",
+                    "file": ex_file, "line": ex_line,
+                    "fact": format!("xss.enabled=true 但 excludes={ex_val}（这些路径不过 XSS 过滤器）"),
+                    "why": "XSS 过滤器排除路径是存储型 XSS 的可达前提：须结合被排除路径上的 th:utext/非转义输出（见 ui leads）人工核对",
+                    "refute": format!("sed -n '{ex_line},{}p' {ex_file}", ex_line + 8),
+                }));
+            }
+        }
+        if summary["csrf_enabled"].as_str() == Some("false") {
+            // csrf.enabled 这一项只存了值，没有 file/line；从 items 里找
+            if let Some(it) = config_facts["items"].as_array().and_then(|a| a.iter().find(|x| x["path"].as_str().map(|p| p.to_ascii_lowercase().ends_with("csrf.enabled")).unwrap_or(false))) {
+                leads.push(json!({
+                    "priority": "P2", "priority_rank": 2u8, "source": "config", "evidence_class": "fact",
+                    "kind": "csrf_disabled_by_config",
+                    "file": it["file"].clone(), "line": it["line"].clone(),
+                    "fact": "csrf.enabled=false（CSRF 防护未启用）",
+                    "why": "配置事实：状态修改型端点可能缺少 CSRF 防护（取决于实际部署与过滤链）；需结合端点表核对",
+                    "refute": format!("ctx-audit triage . --limit 0  # see facts.config"),
+                }));
+            }
+        }
+        if summary["druid_stat_view_enabled"]["value"].as_str() == Some("true") {
+            let (f, l) = cfg_file("druid_stat_view_enabled");
+            let user = summary["druid_login_username"]["value"].as_str().unwrap_or("");
+            let allow = summary["druid_allow"]["value"].as_str().unwrap_or("");
+            leads.push(json!({
+                "priority": "P2", "priority_rank": 2u8, "source": "config", "evidence_class": "fact",
+                "kind": "druid_console_enabled",
+                "file": f, "line": l,
+                "fact": format!("statViewServlet.enabled=true · login-username={user} · allow={}（空=允许所有访问）", if allow.is_empty() { "<空>" } else { allow }),
+                "why": "Druid 监控台启用且 allow 为空：若全局门只到登录级，任意登录用户可达 /druid/*（配置事实，需结合 /druid/* 覆盖与口令核对）",
+                "refute": format!("ctx-audit explain-route . /druid/*"),
+            }));
+        }
+        if summary["springdoc_swagger_enabled"]["value"].as_str() == Some("true") {
+            let (f, l) = cfg_file("springdoc_swagger_enabled");
+            leads.push(json!({
+                "priority": "P3", "priority_rank": 3u8, "source": "config", "evidence_class": "fact",
+                "kind": "springdoc_swagger_enabled",
+                "file": f, "line": l,
+                "fact": "springdoc.swagger-ui.enabled=true（API 文档/UI 启用）",
+                "why": "配置事实：API 文档端点由依赖自动注册；是否仅登录级可达见 /v3/api-docs 覆盖判定",
+                "refute": "ctx-audit explain-route . /v3/api-docs",
+            }));
+        }
+    }
+
     // 可选：规则/污点扫描（默认不跑，避免把分诊变成慢路径）。
     let mut scan_section: Value = Value::Null;
     let mut scan_count = 0usize;
@@ -265,7 +329,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     }
 
     // 确定性排序：优先级 → 来源顺序（permission < ui < chain < scan）→ 文件 → 行 → 标题
-    let src_rank = |s: &str| match s { "permission" => 0u8, "ui" => 1, "chain" => 2, "scan" => 3, _ => 4 };
+    let src_rank = |s: &str| match s { "permission" => 0u8, "config" => 0, "ui" => 1, "chain" => 2, "scan" => 3, _ => 4 };
     leads.sort_by(|a, b| {
         let ka = a["priority_rank"].as_u64().unwrap_or(3);
         let kb = b["priority_rank"].as_u64().unwrap_or(3);
@@ -322,6 +386,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             },
             "ui": { "candidates": ui["candidates"].clone(), "by_kind": ui["by_kind"].clone(), "by_tier": ui["by_tier"].clone() },
             "chains": { "funnel": chain_funnel, "total": chains.len() },
+            "config": config_facts,
             "scan": scan_opt,
             "scan_errors": scan_errors,
         },
@@ -340,6 +405,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "facts 只陈述引擎读到/没读到的事实；absent 注解不等于未授权",
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
+            "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
             "模板 XSS 目前只在 ui 证据面（不进链层）；日志/跨方法污点见 scan --taint 覆盖边界",
         ],
     });
@@ -379,6 +445,19 @@ pub fn triage_markdown(v: &Value) -> String {
         v["counts"]["leads_total"].as_u64().unwrap_or(0),
         v["counts"]["leads_returned"].as_u64().unwrap_or(0),
     ));
+    if let Some(sm) = v["facts"]["config"]["summary"].as_object() {
+        let mut bits: Vec<String> = Vec::new();
+        for (k, val) in sm.iter() {
+            if val.is_null() { continue; }
+            if let Some(scalar) = val.as_str() { bits.push(format!("{k}={scalar}")); }
+            else if let Some(o) = val.as_object() {
+                bits.push(format!("{k}={}（{}:{}）", o.get("value").and_then(|x| x.as_str()).unwrap_or(""), o.get("file").and_then(|x| x.as_str()).unwrap_or(""), o.get("line").and_then(|x| x.as_u64()).unwrap_or(0)));
+            }
+        }
+        if !bits.is_empty() {
+            s.push_str(&format!("- 配置事实: {}\n\n", bits.join(" · ")));
+        }
+    }
     s.push_str("| 优先级 | 来源 | 证据类别 | 位置 | 是什么 | 为什么 | 证伪/下一步 |\n|---|---|---|---|---|---|---|\n");
     if let Some(items) = v["leads"].as_array() {
         for it in items {

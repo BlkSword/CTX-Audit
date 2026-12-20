@@ -221,7 +221,10 @@ pub(crate) fn compute_routes(
                 routes.push(route);
                 tp_count += 1;
             }
-            if (low.ends_with(".xml") || low.ends_with(".gradle") || low.ends_with(".kts")) && (c_low.contains("springdoc") || c_low.contains("springfox") || c_low.contains("swagger-ui") || c_low.contains("knife4j")) {
+            // 依赖/构建清单文件才作为 springdoc/springfox/swagger 端点的合成依据；logback.xml 等
+            // 运行配置里的 logger 名（`org.springdoc` 等）不是依赖声明，曾把 logback.xml:80 误合成 /v3/api-docs、/swagger-ui/**。
+            let is_dep_manifest = low.ends_with(".gradle") || low.ends_with(".kts") || low.ends_with("pom.xml") || low.ends_with("build.gradle") || low.contains("/pom.xml") || low.contains("build.gradle");
+            if is_dep_manifest && (c_low.contains("springdoc") || c_low.contains("springfox") || c_low.contains("swagger-ui") || c_low.contains("knife4j")) {
                 let is_springdoc = c_low.contains("springdoc") || c_low.contains("knife4j");
                 let mut items = vec![];
                 if is_springdoc { items.push(("/v3/api-docs", "GET")); items.push(("/swagger-ui/**", "GET")); }
