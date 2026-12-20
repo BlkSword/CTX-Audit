@@ -838,11 +838,35 @@ pub(crate) fn scan_sinks_with(
                                 }
                             }
                             // xss：模板/前端非转义输出必须带数据来源/表达式绑定或事件处理器里引用变量；
-                            // 纯常量写入（`el.innerHTML = "<div>"`、`onclick="return false"`）不是候选。
+                            // 纯常量写入（`el.innerHTML = "<div>"`、`innerHTML = '<b>hello</b>'`、
+                            // `onclick="return false"`）不是候选。
+                            // 关键：`innerHTML = '<b>hello</b>'` 含单引号，不能因“有引号”就当动态。
                             if *kind == "xss" {
                                 let lower_raw = raw.to_ascii_lowercase();
-                                let dynamic_var = raw.contains("${") || raw.contains("{{") || raw.contains("[(${")
-                                    || raw.contains("+ ") || raw.contains("+=") || raw.contains("`")
+                                // 去掉字符串字面量内容（保留字符串外的代码）用于“是否有变量/表达式”判定。
+                                fn strip_str(s: &str) -> String {
+                                    let mut out = String::new();
+                                    let mut q: Option<char> = None;
+                                    let mut it = s.chars().peekable();
+                                    while let Some(c) = it.next() {
+                                        match q {
+                                            Some(qc) => {
+                                                if c == '\\' { it.next(); continue; }
+                                                if c == qc { q = None; }
+                                            }
+                                            None => {
+                                                if c == '\'' || c == '"' { q = Some(c); continue; }
+                                                out.push(c);
+                                            }
+                                        }
+                                    }
+                                    out
+                                }
+                                // 明确动态形态：插值语法、反引号模板串、+ 拼接、+= 、请求取值访问器。
+                                let dynamic_syntax = raw.contains("${") || raw.contains("{{{") || raw.contains("[(${")
+                                    || raw.contains("{{ ")
+                                    || raw.contains("`") || raw.contains("+=") || raw.contains("+ ")
+                                    || strip_str(raw).contains('+')
                                     || lower_raw.contains("req.") || lower_raw.contains("request.")
                                     || lower_raw.contains("params.") || lower_raw.contains("query.")
                                     || lower_raw.contains("body.") || lower_raw.contains("result.")
@@ -850,14 +874,15 @@ pub(crate) fn scan_sinks_with(
                                     || lower_raw.contains("item.") || lower_raw.contains("userinput")
                                     || lower_raw.contains("user.") || lower_raw.contains("content")
                                     || lower_raw.contains("title") || lower_raw.contains("message");
-                                // 直接给变量名/表达式绑定（如 `v-html="html"`、`th:utext="${x}"`）也算动态
-                                let quoted_attr = raw.contains("=\"");
-                                if !dynamic_var && !quoted_attr {
-                                    continue;
-                                }
-                                // 模板默认转义：纯静态属性值（不含插值/绑定变量）不算
-                                let sets_static = raw.contains("innerHTML = \"<") || raw.contains("innerHTML=\"<");
-                                if sets_static {
+                                // 赋值/属性绑定：`innerHTML = html`、`v-html="html"` 等右侧（或引号内）
+                                // 去掉字面量后仍有标识符 → 变量绑定；纯常量（`'<b>hello</b>'`）无标识符 → 非动态。
+                                let rhs_ident = {
+                                    let after_eq: String = if let Some(eq) = raw.find('=') { raw[eq + 1..].to_string() } else { String::new() };
+                                    let tail = strip_str(&after_eq);
+                                    tail.chars().any(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                                };
+                                let dynamic_var = dynamic_syntax || rhs_ident;
+                                if !dynamic_var {
                                     continue;
                                 }
                             }

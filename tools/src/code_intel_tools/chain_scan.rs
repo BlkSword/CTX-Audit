@@ -400,8 +400,13 @@ fn entry_index(pre: &Pre, entries: &[Value]) -> BTreeMap<(usize, u32), Value> {
         let lookup_name = e.get("handler").and_then(|v| v.as_str()).unwrap_or(route);
         let dl = def_line_of(&pre.defs[fi], lookup_name, 0)
             .or_else(|| {
-                // 注解在方法上方：取映射行之后最近的函数定义
-                pre.def_lines[fi].iter().copied().find(|l| *l > line)
+                // 路由行本身即函数定义（Express 内联 `router.get('/x', function handler(req){...})`）
+                pre.def_lines[fi].iter().copied().find(|l| *l == line)
+            })
+            .or_else(|| {
+                // 注解在方法上方：取映射行之后最近的函数定义（有界：14 行内；
+                // 避免内联匿名 handler 落到下一个无关函数上，造成 entry 错配/漏配）
+                pre.def_lines[fi].iter().copied().find(|l| *l > line && *l <= line.saturating_add(14))
             })
             .or_else(|| enclosing_line(&pre.def_lines[fi], line))
             .or(Some(line));
@@ -791,29 +796,78 @@ fn push_param(seg: &str, out: &mut Vec<String>) {
     out.push(name);
 }
 
-/// 在 handler 到 sink 之间找"从请求参数派生出来的变量"（简易 def-use）。
+/// 在 handler 到 sink 之间找“从请求参数派生出来的变量”（简易 def-use）。
+///
+/// 支持两类绑定：`const name = rhs`（lhs 末标识符）与 `const { name, age: a } = rhs`（解构，
+/// 取 `{...}` 内的本地绑定名）——Express/Koa/Next 的 `const { name } = req.query/body` 是
+/// 最常见的数据来源形态；旧版 lhs 取到 `}` 为空，导致 request_sourced 对这类 handler 恒假。
+/// 赋值符判定排除 `==`/`===`/`<=`/`>=`/`!=`/`=>`，避免把条件表达式当赋源。
 fn derived_from_params(content: &str, start_line: u32, end_line: u32, params: &[String]) -> BTreeSet<String> {
     let mut derived: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<&str> = content.lines().collect();
     for i in start_line.saturating_sub(1) as usize..(end_line as usize).min(lines.len()) {
         let line = lines[i];
-        if let Some(eq) = line.find('=') {
-            let lhs: String = line[..eq]
-                .trim()
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let rhs = &line[eq + 1..];
-            if !lhs.is_empty()
-                && (params.iter().any(|p| rhs.contains(p.as_str()))
-                    || derived.iter().any(|d| rhs.contains(d.as_str())))
-            {
-                derived.insert(lhs);
+        // 找真正的赋值 '='：前一个字符不是 = ! < >（排除比较/箭头）
+        let bytes = line.as_bytes();
+        let eq = line.char_indices().find_map(|(idx, ch)| {
+            if ch != '=' { return None; }
+            let prev = if idx == 0 { None } else { Some(bytes[idx - 1] as char) };
+            let next = bytes.get(idx + 1).copied().map(|b| b as char);
+            if matches!(prev, Some('=') | Some('!') | Some('<') | Some('>')) || next == Some('=') || next == Some('>') {
+                None
+            } else {
+                Some(idx)
             }
+        });
+        let Some(eq) = eq else { continue };
+        let rhs = &line[eq + 1..];
+        let direct_param = params.iter().any(|p| rhs.contains(p.as_str()))
+            || derived.iter().any(|d| rhs.contains(d.as_str()));
+        if !direct_param {
+            continue;
+        }
+        let lhs = line[..eq].trim();
+        // 解构绑定：`const { a, b: c } = ...` / `const [a, b] = ...`
+        if let Some(open) = lhs.find('{') {
+            if let Some(close) = lhs[open..].find('}') {
+                let inner = &lhs[open + 1..open + close];
+                for part in inner.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() { continue; }
+                    if let Some(rest) = p.strip_prefix("...") {
+                        let rest = rest.trim();
+                        if !rest.is_empty() { derived.insert(rest.to_string()); }
+                        continue;
+                    }
+                    let no_default = p.split('=').next().unwrap_or(p).trim();
+                    let alias = no_default.split(':').nth(1).unwrap_or(no_default).trim();
+                    if !alias.is_empty() && alias.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                        derived.insert(alias.to_string());
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(open) = lhs.find('[') {
+            let lhs_tail = &lhs[open..];
+            for part in lhs_tail.trim_matches(|c| c == '[' || c == ']').split(',') {
+                let p = part.trim();
+                if !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                    derived.insert(p.to_string());
+                }
+            }
+            continue;
+        }
+        let lhs_name: String = lhs
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !lhs_name.is_empty() && !matches!(lhs_name.as_str(), "if" | "for" | "while" | "switch" | "return") {
+            derived.insert(lhs_name);
         }
     }
     derived
@@ -841,9 +895,14 @@ fn request_sourced(sink_expr: &str, sink_def_sig: &str, context: &str, steps: &[
     }
     // Python 等无签名注解：只认明确的请求取值访问器（避免把 HttpRequest 之类的
     // 上游 HTTP 客户端误判为请求输入）
-    const ACCESSORS: [&str; 8] = [
+    const ACCESSORS: [&str; 25] = [
         "request.args", "request.form", "request.get_json", "request.query",
         "request.json", "request.values", "request.headers", "request.data",
+        // JS/TS（Express/Koa/Next/Cloudflare Workers）：
+        "req.query", "req.params", "req.body", "req.cookies", "req.headers",
+        "request.query", "request.params", "request.body", "request.cookies", "request.headers",
+        "ctx.query", "ctx.params", "ctx.request.body", "event.queryparameters", "event.pathparameters",
+        "event.body", "params.id",
     ];
     let ctx = context.to_ascii_lowercase();
     if ACCESSORS.iter().any(|t| ctx.contains(t)) {
@@ -2997,6 +3056,31 @@ mod guard_block_tests {
 #[cfg(test)]
 mod literal_tests {
     use super::*;
+
+    #[test]
+    fn derived_from_params_tracks_destructuring_and_assignments() {
+        // Express/Next 常见：`const { name } = req.query`、`const q = req.body.q`；
+        // 旧版解构 lhs 取到 `}` 截断为空 → 派生集丢失 → control 门恒 unknown。
+        let src = "function handler(req, res) {\n  const { name, age: years } = req.query;\n  const q = req.body.q;\n  el.innerHTML = q;\n  if (name == 'x') {}\n}";
+        let params = vec!["req".to_string(), "res".to_string()];
+        let derived = derived_from_params(src, 1, 6, &params);
+        assert!(derived.contains("name"), "derived={derived:?}");
+        assert!(derived.contains("years"), "derived={derived:?}");
+        assert!(derived.contains("q"), "derived={derived:?}");
+        assert!(!derived.contains("if"), "comparison must not be treated as assignment: {derived:?}");
+        // 比较表达式 `name == 'x'` 不应产生派生变量
+        assert!(!derived.contains("x"));
+    }
+
+    #[test]
+    fn request_sourced_recognises_js_request_accessors() {
+        let empty: Vec<Value> = Vec::new();
+        assert!(request_sourced("req.query.name", "handler(req, res)", "", &empty));
+        assert!(request_sourced("x", "handler(req, res)", "const q = req.body.q", &empty));
+        assert!(request_sourced("event.queryParameters.id", "handler(event)", "", &empty));
+        // 非请求来源不误判
+        assert!(!request_sourced("data.name", "handler(data)", "const s = data.name", &empty));
+    }
 
     #[test]
     fn test_escaped_quotes_are_literal() {

@@ -138,3 +138,62 @@ pub fn load_rules_from_dir<P: AsRef<Path>>(path: P) -> Result<Vec<Rule>> {
 
     Ok(rules)
 }
+
+#[cfg(test)]
+mod compile_gate_tests {
+    use super::*;
+
+    /// 规则编译门禁：仓库内全部模式规则 YAML 必须可解析、每条 regx pattern 必须可编译。
+    /// 教训：unsafe-redirect.yaml 曾因双反斜杠+括号不配对静默失效（编译失败只 eprintln 后跳过）。
+    /// 在 cargo test 中直接扫 ../rules 目录（相对 core crate），避免依赖 cwd。
+    #[test]
+    fn every_pattern_rule_compiles_and_count_does_not_drop() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("rules");
+        assert!(dir.is_dir(), "rules dir missing: {dir:?}");
+        let mut total_rules = 0usize;
+        let mut regex_rules = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = WalkDir::new(&dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        files.sort();
+        for f in &files {
+            let Some(ext) = f.extension().and_then(|e| e.to_str()) else { continue };
+            if ext != "yaml" && ext != "yml" { continue; }
+            if is_non_rule_file(f) { continue; }
+            let content = fs::read_to_string(f).unwrap_or_default();
+            let mut rules: Vec<Rule> = Vec::new();
+            if let Ok(set) = serde_yaml::from_str::<RuleSet>(&content) {
+                rules.extend(set.rules);
+            } else if let Ok(rule) = serde_yaml::from_str::<Rule>(&content) {
+                rules.push(rule);
+            } else {
+                errors.push(format!("{}: YAML parse failed (looks_like_rule={})", f.display(), content.contains("rules:") || content.contains("\nid:")));
+                continue;
+            }
+            for rule in rules {
+                total_rules += 1;
+                if let Some(ref p) = rule.pattern {
+                    regex_rules += 1;
+                    if let Err(e) = regex::Regex::new(p) {
+                        errors.push(format!("{} / {}: invalid pattern: {e}", f.display(), rule.id));
+                    }
+                }
+                if let Some(ref pats) = rule.patterns {
+                    for lp in pats {
+                        regex_rules += 1;
+                        if let Err(e) = regex::Regex::new(&lp.pattern) {
+                            errors.push(format!("{} / {} [{}]: invalid pattern: {e}", f.display(), rule.id, lp.language));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "rule compile gate failed:\n{}", errors.join("\n"));
+        assert!(total_rules >= 60, "too few pattern rules parsed ({total_rules}); loader may be dropping files");
+        assert!(regex_rules >= 60, "too few regex patterns checked ({regex_rules})");
+    }
+}
