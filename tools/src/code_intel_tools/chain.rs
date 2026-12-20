@@ -506,6 +506,33 @@ fn is_error_handler_line(raw: &str) -> bool {
         || t.starts_with("//")
 }
 
+/// 第三方/打包前端库（vendor JS）：jQuery、Bootstrap、Summernote、highlight、cropper 等
+/// 随模板分发的浏览器端库不应成为链汇候选——它们不是应用自己写的危险输出，
+/// 其 innerHTML/file 写入是库内部实现；否则每个 RuoYi 式后台都会被 vendor JS 刷屏。
+/// 与 ui_sinks::is_vendor_ui_path 同口径（libs/lib/vendor/dist/node_modules 等段、*.min.js、常见库前缀）。
+/// 注意：仅用于链层汇候选过滤，不改 scan/ui 证据面（ui 由 is_vendor_ui_path 自行过滤）。
+pub(crate) fn is_vendor_browser_js(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    if p.ends_with(".min.js") || p.contains("-min.js") {
+        return true;
+    }
+    let segments: Vec<&str> = p.split('/').collect();
+    if segments.iter().any(|s| {
+        matches!(*s, "libs" | "lib" | "vendor" | "third-party" | "third_party" | "node_modules" | "dist" | "bower_components")
+    }) {
+        return true;
+    }
+    let name = segments.last().copied().unwrap_or("");
+    [
+        "jquery", "bootstrap", "vue.", "vue-", "react.", "react-", "echarts", "layui", "layer.", "layer-",
+        "three.", "moment", "highlight", "summernote", "cropper", "select2", "ztree", "fileinput",
+        "datatables", "tinymce", "ckeditor", "quill", "axios", "lodash", "popper", "sweetalert",
+        "fontawesome", "polyfill",
+    ]
+    .iter()
+    .any(|pre| name.starts_with(pre))
+}
+
 /// 浏览器侧的文件。
 ///
 /// 前端 `fetch(url)` 是浏览器发起的请求，不是服务端 SSRF；把它当 ssrf 汇
@@ -772,6 +799,11 @@ pub(crate) fn scan_sinks_with(
             let mut local: Vec<Value> = Vec::new();
             let lang = chain_language_of(path);
             if !matches!(lang, "js" | "ts" | "java" | "py" | "go" | "c") {
+                return local;
+            }
+            // 第三方/打包前端库不作为链层汇来源（vendor JS 的 innerHTML/写入是库实现，
+            // 串到 Java 路由上会形成 "vendor 解释器 → 业务路由" 的伪入口归因）。
+            if matches!(lang, "js" | "ts") && is_vendor_browser_js(path) {
                 return local;
             }
             for (idx, raw) in content.lines().enumerate() {
