@@ -130,6 +130,9 @@ fn find_assignment_eq(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    // JSX/TSX 标签深度：`<Tag attr={...}>` 里的 '=' 是 JSX 属性而非 JS 赋值（rallly/answer 实测：
+    // 否则 `href={...}`/`src={...}` 会被当 attr_concat 假命中）。
+    let mut tag_depth: i32 = 0;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
@@ -139,7 +142,24 @@ fn find_assignment_eq(line: &str) -> Option<usize> {
             continue;
         }
         if b == b'\'' || b == b'"' || b == b'`' { quote = Some(b); i += 1; continue; }
-        if b == b'=' {
+        if b == b'<' {
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if next != b'=' && next != b'<' {
+                tag_depth += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'>' && tag_depth > 0 {
+            // 跳过 `=>` 的 '>'；`>=` 等比较不会出现在标签内
+            let prev = if i == 0 { 0 } else { bytes[i - 1] };
+            if prev != b'=' {
+                tag_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'=' && tag_depth == 0 {
             let prev = if i == 0 { 0 } else { bytes[i - 1] };
             let next = bytes.get(i + 1).copied().unwrap_or(0);
             if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
@@ -149,6 +169,64 @@ fn find_assignment_eq(line: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// 去掉字符串字面量与模板字面量的静态片段（保留 `${...}` 插值内容），用于判断“动态值”是否可能携带 URL 协议。
+/// 例：`` `/login?redirectTo=${encodeURIComponent(pathname)}` `` → `encodeURIComponent(pathname)`（固定相对路径前缀，协议不可控）；
+///     `linkToApp("/new", { ref })` → `linkToApp(, { ref })`（函数名 link 不是 URL 字段）。
+fn strip_string_static(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' { i += 2; continue; }
+            if b == q { quote = None; i += 1; continue; }
+            if q == b'`' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                // 保留模板插值：拷贝 `${...}`（平衡花括号，简化处理）
+                let mut depth = 0i32;
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => { depth -= 1; if depth == 0 { break; } }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                out.push(' ');
+                out.push_str(&expr[i + 2..j.min(bytes.len())]);
+                out.push(' ');
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' { quote = Some(b); i += 1; continue; }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// 动态表达式中是否出现 URL 语义字段：url/Url/URL/href/Href/redirect/Redirect/src/Src 子串；
+/// `link`/`Link` 仅按标识符/成员边界匹配（`link.href`、`.link` 算，`linkToApp(` 不算）。
+fn has_url_field(s: &str) -> bool {
+    if ["url", "Url", "URL", "href", "Href", "redirect", "Redirect", "src", "Src"].iter().any(|t| s.contains(t)) {
+        return true;
+    }
+    // `link`/`Link`：camelCase 后缀（inviteLink/adminLink/pollLink）与成员（link.href）算 URL 字段；
+    // 函数名 `linkToApp(...)`/`link(` 不算（b62 实测：rallly `linkToApp("/new")` 函数名曾被误当 URL 字段）。
+    if s.contains("link") || s.contains("Link") {
+        let is_fn_name = s.contains("linkTo") || s.contains("LinkTo") || s.contains("link(") || s.contains("Link(");
+        if !is_fn_name {
+            return true;
+        }
+    }
+    false
 }
 
 fn attr_value(line: &str, attr: &str) -> Option<String> {
@@ -315,7 +393,9 @@ fn scan_line(line: &str, in_script: bool, mustache_ok: bool) -> Vec<(String, Str
         if let Some(eq) = find_assignment_eq(line) {
             let lhs_raw = line[..eq].trim();
             let lhs = lhs_raw.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')).next().unwrap_or("").to_ascii_lowercase();
-            let lhs_attr = ["class", "css", "style", "href", "src", "url", "attr", "title"].iter().any(|k| lhs.contains(k));
+            // LHS 仅认“属性语义变量名”（listClass/cssClass/className/style/href/src/url/attr/title/…）；
+            // 且必须是整词后缀/驼峰片段，避免 `classification`/`classify` 等无关变量名误中。
+            let lhs_attr = ["class", "css", "style", "href", "src", "url", "attr", "title"].iter().any(|k| lhs == *k || lhs.ends_with(k) || (k.len() >= 4 && lhs.contains(k)));
             if lhs_attr {
                 let rhs = &line[eq + 1..];
                 let data_ref = ["dict.", "row.", "item.", "record.", "data.", "result.", "value", "user.", "msg"].iter().any(|t| rhs.contains(t));
@@ -428,8 +508,10 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                 // 文件级 escapeHtml 等 HTML 转义**不改变 javascript:/data: 协议**——弱守卫不能把它降 heuristic。
                 // 判据只看表达式（避免 index.html 里静态 `href="http://doc…"` 误当守卫）。
                 let url_scheme_unbounded = kind == "url_binding" && {
-                    let e = expr.as_str();
-                    let url_field = ["url", "Url", "URL", "target", "href", "src", "link", "Link", "redirect", "url("].iter().any(|k| e.contains(k));
+                    // 只看“动态值”部分：去掉字符串字面量与模板静态片段（固定 `/login?...` 前缀、`linkToApp("/new")` 的函数名都不算 URL 可携带协议）。
+                    let stripped = strip_string_static(expr.as_str());
+                    let e = stripped.as_str();
+                    let url_field = has_url_field(e) || e.contains("target") || e.contains("url(");
                     let scheme_guard = ["startsWith", "http://", "https://", "new URL", "URL(", "isSafeUrl", "sanitizeUrl", "allowSchemes"].iter().any(|k| e.contains(k));
                     url_field && !scheme_guard
                 };

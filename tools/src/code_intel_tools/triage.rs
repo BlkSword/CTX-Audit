@@ -683,6 +683,9 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let mut matched_count = 0usize;
     let mut strong_count = 0usize;
     let mut in_returned_count = 0usize;
+    // 证据面口径：`evidence_expected=false` 的发现（如仅配置/口令策略类）不计入“应有强证据”分母。
+    let mut evidence_expected_total = 0usize;
+    let mut strong_evidence_expected = 0usize;
     let mut any_truth_lead_ids: std::collections::BTreeSet<String> = Default::default();
     let mut any_strong_lead_ids: std::collections::BTreeSet<String> = Default::default();
     let mut matched_sources: std::collections::BTreeMap<String, usize> = Default::default();
@@ -712,12 +715,17 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         let best = hits.iter().filter_map(|h| h["priority"].as_str()).min().map(|s| s.to_string());
         let matched = !hits.is_empty();
         let strong_matched = strong_hits > 0;
+        let evidence_expected = t.get("evidence_expected").and_then(|v| v.as_bool()).unwrap_or(true);
         if matched { matched_count += 1; }
         if strong_matched { strong_count += 1; }
+        if evidence_expected {
+            evidence_expected_total += 1;
+            if strong_matched { strong_evidence_expected += 1; }
+        }
         if hits.iter().any(|h| h["triage_id"].as_str().map(|s| s.starts_with('T')).unwrap_or(false)) { in_returned_count += 1; }
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
         for h in hits.iter() { *m.entry(h["source"].as_str().unwrap_or("?").to_string()).or_default() += 1; }
-        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "matched_strong": strong_matched, "strong_hits": strong_hits, "weak_hits": hits.len().saturating_sub(strong_hits), "best_priority": best, "matched_by_sources": m,
+        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "matched_strong": strong_matched, "evidence_expected": evidence_expected, "strong_hits": strong_hits, "weak_hits": hits.len().saturating_sub(strong_hits), "best_priority": best, "matched_by_sources": m,
             "hits": hits, "match_any": pats, "match_strong_any": strong_pats}));
     }
     let total = truth_items.len();
@@ -726,6 +734,7 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let strong_precision = if returned > 0 { (any_strong_lead_ids.len() as f64) / (returned as f64) } else { 0.0 };
     let recall = if total > 0 { (matched_count as f64) / (total as f64) } else { 0.0 };
     let strong_recall = if total > 0 { (strong_count as f64) / (total as f64) } else { 0.0 };
+    let strong_recall_evidence_expected = if evidence_expected_total > 0 { (strong_evidence_expected as f64) / (evidence_expected_total as f64) } else { 0.0 };
     json!({
         "schema": "triage-truth-eval/v1",
         "truth_target": truth["target"].clone(),
@@ -739,13 +748,16 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         "missed_strong": total.saturating_sub(strong_count),
         "recall": format!("{:.2}", recall).parse::<f64>().unwrap_or(0.0),
         "strong_recall": format!("{:.2}", strong_recall).parse::<f64>().unwrap_or(0.0),
+        "evidence_expected_findings": evidence_expected_total,
+        "strong_matched_evidence_expected": strong_evidence_expected,
+        "strong_recall_evidence_expected": format!("{:.2}", strong_recall_evidence_expected).parse::<f64>().unwrap_or(0.0),
         "returned_leads_matching_truth": any_truth_lead_ids.len(),
         "returned_leads_matching_strong_truth": any_strong_lead_ids.len(),
         "returned_precision_against_truth": format!("{:.2}", precision).parse::<f64>().unwrap_or(0.0),
         "returned_precision_against_strong_truth": format!("{:.2}", strong_precision).parse::<f64>().unwrap_or(0.0),
         "matched_lead_sources": matched_sources,
         "per_finding": per_finding,
-        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit），仅 match_any 命中为弱证据（weak_hit）；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
+        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit），仅 match_any 命中为弱证据（weak_hit）；evidence_expected=false 的发现（如配置/口令策略类）不计入 strong_recall_evidence_expected 分母；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
     })
 }
 
