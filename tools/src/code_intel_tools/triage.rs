@@ -31,6 +31,26 @@ fn truncate_str(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
 }
 
+/// xss.excludes 模式（如 `/system/notice/*`）是否覆盖给定文件（模板路径）或路由。
+/// 只做模式→路径的保守匹配（去掉尾部 `*`/`/` 后检查 `/templates<prefix>` 或路由前缀）。
+fn xss_excludes_match(excludes: &str, file_or_route: &str, is_route: bool) -> bool {
+    let target = file_or_route.replace('\\', "/");
+    for pat in excludes.split(',') {
+        let p = pat.trim();
+        if p.is_empty() { continue; }
+        let prefix = p.trim_end_matches('*').trim_end_matches('/');
+        if prefix.is_empty() { continue; }
+        if is_route {
+            if target == prefix || target.starts_with(&format!("{prefix}/")) || target.starts_with(&format!("{prefix}*")) {
+                return true;
+            }
+        } else if target.contains(&format!("/templates{prefix}")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
     let cap = if limit == 0 { 200usize } else { limit.clamp(1, 400) };
@@ -65,6 +85,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
 
     // ── 4b) 配置事实（xss.excludes / csrf / druid statView / springdoc 开关） ──
     let config_facts = super::config_facts::project_config_facts(project);
+    let cfg_xss_enabled = config_facts["summary"]["xss_enabled"].as_str() == Some("true");
+    let cfg_xss_excludes = config_facts["summary"]["xss_excludes"]["value"].as_str().unwrap_or("").to_string();
+    let cfg_druid_enabled = config_facts["summary"]["druid_stat_view_enabled"]["value"].as_str() == Some("true");
 
     // ── 5) 待看条目汇总 ─────────────────────────────────────────────────────
     // 排序口径（2026-12-20 调整，依据 b25/b26 实测）：
@@ -88,12 +111,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         };
         let method = it["http_method"].as_str().unwrap_or("ANY");
         let route = it["route"].as_str().unwrap_or("");
+        // 事实联动：该端点是否落在“启用中的 Druid 监控台”路径上（配置事实 → 权限事实）。
+        let is_druid_route = cfg_druid_enabled && (route == "/druid/*" || route == "/druid" || route.starts_with("/druid/"));
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
             "source": "permission",
             "evidence_class": "fact",
             "kind": "missing_permission_annotation",
+            "config_refs": if is_druid_route { json!(["druid_console_enabled"]) } else { json!([]) },
+            "druid_console_route": is_druid_route,
             "file": it["file"].clone(),
             "line": it["line"].clone(),
             "handler": it["handler"].clone(),
@@ -101,14 +128,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "route": it["route"].clone(),
             "method": it["http_method"].clone(),
             "fact": format!("{class} · annotation_state={} · global_coverage={}{}", it["annotation_state"].as_str().unwrap_or("unknown"), it["global_coverage"].as_str().unwrap_or("unknown"), if peer { format!(" · 同文件另有 {peers} 处权限注解（类内不对称）") } else { String::new() }),
-            "why": match class {
+            "why": if is_druid_route {
+                "Druid StatViewServlet 端点（配置 statViewServlet.enabled=true）仅靠全局门覆盖、无方法级权限注解；结合 druid_console_enabled 事实（login-username/allow 空）核对是否任意登录用户可达"
+            } else { match class {
                 "no_global_guard_no_annotation" => "未覆盖且方法级无生效权限注解（最高优先核对）",
                 "annotation_without_consumer" => "方法上有注解但全仓未找到生效消费者（注解可能是装饰）",
                 "covered_by_global_config_no_annotation" if peer => "仅靠全局门覆盖、无方法级权限注解；但同一控制器其它方法带权限注解（类内不对称，优先核对）",
                 "covered_by_global_config_no_annotation" => "仅靠全局门覆盖、无方法级权限注解（缺细粒度权限线索，不是未鉴权）",
                 "explicitly_permitted_no_annotation" => "全局配置显式放行（permitAll/anon），无方法级注解",
                 _ => "缺权限注解的事实线索",
-            },
+            } },
             "file_has_peer_annotations": peer,
             "same_file_auth_annotations": peers,
             "refute": format!("ctx-audit explain-route . {route} --method {method}"),
@@ -138,6 +167,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         };
         let file = it["file"].as_str().unwrap_or("");
         let line = it["line"].as_u64().unwrap_or(0);
+        // 事实联动：该模板是否落在 xss.excludes 排除路径内（过滤器不覆盖 ⇒ 存储型 XSS 前提成立）。
+        let xss_excluded = cfg_xss_enabled && kind == "xss" && xss_excludes_match(&cfg_xss_excludes, file, false);
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
@@ -148,8 +179,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "line": it["line"].clone(),
             "sink": it["sink"].clone(),
             "expr": truncate_str(it["expr"].as_str().unwrap_or(""), 140),
-            "fact": format!("tier={tier} · kill={} · guard={}", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none")),
-            "why": if kind == "xss" && strong_xss_sink {
+            "xss_filter_excluded": xss_excluded,
+            "config_refs": if xss_excluded { json!(["xss_filter_excludes_path"]) } else { json!([]) },
+            "fact": if xss_excluded {
+                format!("tier={tier} · kill={} · guard={} · xss.enabled=true 且该文件在 xss.excludes({}) 内（过滤器不覆盖）", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none"), cfg_xss_excludes)
+            } else {
+                format!("tier={tier} · kill={} · guard={}", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none"))
+            },
+            "why": if kind == "xss" && strong_xss_sink && xss_excluded {
+                "非转义输出型强汇 + 该模板在 xss.excludes 排除路径内：XSS 过滤器不覆盖，优先核对数据来源与写入权限"
+            } else if kind == "xss" && strong_xss_sink {
                 "非转义输出型强汇（th:utext/v-html 等）：模板不会自动转义，优先核对数据来源与写入权限"
             } else {
                 "模板/前端 sink 未命中表达式内强守卫；该族假阳性较多，需人工确认表达式是否为动态绑定与可达"
@@ -199,6 +238,17 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     // ── 5b) 配置事实 → leads（只报读到的开关；P2 配置事实，不是漏洞结论） ────
     {
         let summary = &config_facts["summary"];
+        // 反向引用：把受该配置事实影响/关联的 ui/permission leads 标出来（证据↔事实互指）。
+        let linked_xss: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["xss_filter_excluded"].as_bool() == Some(true))
+            .map(|l| json!({"source": l["source"], "file": l["file"], "line": l["line"], "kind": l["kind"], "sink": l["sink"]}))
+            .collect();
+        let linked_druid: Vec<Value> = leads
+            .iter()
+            .filter(|l| l["druid_console_route"].as_bool() == Some(true))
+            .map(|l| json!({"source": l["source"], "route": l["route"], "method": l["method"], "file": l["file"], "line": l["line"], "classification": l["classification"]}))
+            .collect();
         let cfg_file = |key: &str| -> (String, u64) {
             let v = &summary[key];
             (v["file"].as_str().unwrap_or("").to_string(), v["line"].as_u64().unwrap_or(0))
@@ -213,7 +263,13 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "kind": "xss_filter_excludes_path",
                     "file": ex_file, "line": ex_line,
                     "fact": format!("xss.enabled=true 但 excludes={ex_val}（这些路径不过 XSS 过滤器）"),
-                    "why": "XSS 过滤器排除路径是存储型 XSS 的可达前提：须结合被排除路径上的 th:utext/非转义输出（见 ui leads）人工核对",
+                    "linked_leads": linked_xss.clone(),
+                    "linked_count": linked_xss.len(),
+                    "why": if linked_xss.is_empty() {
+                        "XSS 过滤器排除路径是存储型 XSS 的可达前提：当前未发现匹配的强汇/模板线索，仍须结合被排除路径上的输出点人工核对"
+                    } else {
+                        "XSS 过滤器排除路径是存储型 XSS 的可达前提：已关联到同路径下的 ui 候选（见 linked_leads），优先核对数据来源与写入权限"
+                    },
                     "refute": format!("sed -n '{ex_line},{}p' {ex_file}", ex_line + 8),
                 }));
             }
@@ -240,7 +296,13 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "kind": "druid_console_enabled",
                 "file": f, "line": l,
                 "fact": format!("statViewServlet.enabled=true · login-username={user} · allow={}（空=允许所有访问）", if allow.is_empty() { "<空>" } else { allow }),
-                "why": "Druid 监控台启用且 allow 为空：若全局门只到登录级，任意登录用户可达 /druid/*（配置事实，需结合 /druid/* 覆盖与口令核对）",
+                "linked_leads": linked_druid.clone(),
+                "linked_count": linked_druid.len(),
+                "why": if linked_druid.is_empty() {
+                    "Druid 监控台启用且 allow 为空：若全局门只到登录级，任意登录用户可达 /druid/*（配置事实，未在端点表找到 /druid/* 记录，需确认登记来源）"
+                } else {
+                    "Druid 监控台启用且 allow 为空，且端点表有 /druid/* 记录（仅全局门覆盖/无方法级注解，见 linked_leads）：若全局门只到登录级，任意登录用户可达"
+                },
                 "refute": format!("ctx-audit explain-route . /druid/*"),
             }));
         }
