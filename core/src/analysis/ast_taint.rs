@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::analysis::alias::{detect_all_aliases, AccessPath, AliasMap};
-use crate::analysis::async_flow::{self, CallbackTaintHint};
+use crate::analysis::async_flow::{self, CallbackHintType, CallbackTaintHint};
 use crate::analysis::enhanced_dataflow::{EdgeType, EnhancedFlowGraph, EnhancedFlowNode, EnhancedNodeType};
 use crate::analysis::taint::{
     FlowLocation, FlowNode, FlowNodeType, PropagationStep, PropagationStepType, Severity,
@@ -208,7 +208,7 @@ impl AstTaintAnalyzer {
     /// 根据文件扩展名推断语言标识
     ///
     /// 返回与规则 YAML 中 `languages` 字段一致的值，例如 "rust"、"go"、"java"。
-    fn detect_language(file_path: &str) -> String {
+    pub(crate) fn detect_language(file_path: &str) -> String {
         let ext = std::path::Path::new(file_path)
             .extension()
             .and_then(|e| e.to_str())
@@ -498,8 +498,10 @@ impl AstTaintAnalyzer {
         });
 
         if let Some((_tree, _symbols, functions, file_assignments, file_calls)) = extracted {
-            let callback_hints = async_flow::detect_callback_hints(content);
             let language = Self::detect_language(&file_path_str);
+            let mut callback_hints = async_flow::detect_callback_hints(content);
+            // A8：匿名内部类/回调体捕获外层入口参数的提示（TimerTask.run 等）。
+            callback_hints.extend(detect_captured_param_hints(content, &functions, &language));
             let instance_sources =
                 self.collect_instance_attribute_sources(&file_assignments, &language);
 
@@ -621,6 +623,133 @@ impl AstTaintAnalyzer {
         report
     }
 
+}
+
+/// 构造器/入口方法的参数是否属于“外部可影响”的授予器（供匿名内部类/回调捕获变量建模）。
+/// 仅用于 `captured_param_hints`：不改变普通函数的 source 语义。
+pub(crate) fn is_external_capable_param(namespace: &str, name: &str) -> bool {
+    let ns = namespace.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase();
+    // HTTP 控制器/登录/注册/密码校验等 web 入口
+    if ns.contains("controller") || ns.contains("login") || ns.contains("register") || ns.contains("password") || ns.contains("auth") {
+        return true;
+    }
+    if n.contains("controller") || n.contains("login") || n.contains("register") || n.contains("password") {
+        return true;
+    }
+    // 典型 web 入口方法名
+    matches!(n.as_str(), "login" | "dologin" | "ajaxlogin" | "register" | "validate" | "handle" | "dohandle" | "service")
+}
+
+/// 检测匿名内部类/回调体中“捕获外层入口参数”的污点提示（A8 收尾：RY-09 TimerTask.run 形态）。
+///
+/// `content` 为整份文件；`functions` 为解析出的函数体列表（含 run）。对每个顶层入口方法（或其签名里
+/// 出现 HTTP 参数类型/注解的方法）声明的方法参数：若该参数名出现在其内部嵌套函数/匿名类的函数体
+/// （如 `run`）中，则对该嵌套函数生成一条 `CallbackHintType::CapturedParam` 提示（起始行=嵌套函数
+/// 首行），使该函数的污点分析把捕获参数当作推测性 source（`(callback param)` 降级语义，避免
+/// 高估为已确认注入）。返回的提示按嵌套函数分组使用。
+pub fn detect_captured_param_hints(content: &str, functions: &[crate::ast::symbol::FunctionBody], language: &str) -> Vec<CallbackTaintHint> {
+    let mut hints: Vec<CallbackTaintHint> = Vec::new();
+    if !(language.eq_ignore_ascii_case("java") || language.eq_ignore_ascii_case("kt") || language.eq_ignore_ascii_case("kts")) {
+        return hints;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    for func in functions {
+        // 顶层方法：start_line 在文件中的签名行；只处理方法（有括号、非匿名内部类自身的 run）
+        if func.name == "run" || func.name.is_empty() {
+            continue;
+        }
+        let sig_line = func.start_line.saturating_sub(1) as usize;
+        if sig_line >= lines.len() {
+            continue;
+        }
+        let sig = lines[sig_line];
+        let lower_sig = sig.to_ascii_lowercase();
+        let http_typed = ["httpservletrequest", "servletrequest", "requestbody", "requestparam", "pathvariable", "@request", "loginbody", "loginbody"]
+            .iter()
+            .any(|t| lower_sig.contains(t));
+        let params = params_from_signature(sig);
+        if params.is_empty() {
+            continue;
+        }
+        for nested in functions {
+            if nested.name == func.name || nested.start_line == func.start_line {
+                continue;
+            }
+            // 嵌套（匿名内部类/回调/局部函数）：起点在父函数内，且 body 行数更小/位于其范围
+            if nested.start_line < func.start_line || nested.end_line > func.end_line {
+                continue;
+            }
+            let body = nested.body_text.as_str();
+            for p in &params {
+                // 参数名做词边界匹配（避免 username 命中 usernameX）
+                if !body_mentions_ident(body, p) {
+                    continue;
+                }
+                hints.push(CallbackTaintHint {
+                    param_name: p.clone(),
+                    callback_start_line: nested.start_line,
+                    hint_type: CallbackHintType::CapturedParam,
+                });
+            }
+        }
+        let _ = http_typed;
+    }
+    hints
+}
+
+/// 从一行签名（可能带注解/泛型）里解析形参名（简化版：与 chain_scan 的 params_of 同口径）。
+fn params_from_signature(sig: &str) -> Vec<String> {
+    let Some(open) = sig.find('(') else { return Vec::new() };
+    let Some(close) = sig[open..].find(')').map(|i| open + i) else { return Vec::new() };
+    let inner = &sig[open + 1..close];
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '[' | '{' => { depth += 1; cur.push(ch); }
+            '>' | ']' | '}' => { depth -= 1; cur.push(ch); }
+            ',' if depth == 0 => {
+                if let Some(p) = last_ident(&cur) { out.push(p); }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if let Some(p) = last_ident(&cur) { out.push(p); }
+    out.into_iter().filter(|p| !matches!(p.as_str(), "self" | "cls" | "this" | "super" | "String" | "Object" | "int" | "long" | "boolean" | "final")).collect()
+}
+
+fn last_ident(seg: &str) -> Option<String> {
+    let seg = seg.trim();
+    if seg.is_empty() { return None; }
+    // 去掉注解、默认值、泛型参数等；取末尾标识符
+    let s = seg.split('=').next().unwrap_or(seg).trim();
+    let s = if let Some(idx) = s.rfind(')') { &s[idx + 1..] } else { s };
+    let name: String = s.chars().rev().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect::<Vec<_>>().into_iter().rev().collect();
+    if name.is_empty() || name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) { return None; }
+    Some(name)
+}
+
+fn body_mentions_ident(body: &str, ident: &str) -> bool {
+    if ident.is_empty() { return false; }
+    // 说明：调用方传入 nested.body_text（只含嵌套函数体），故仅需词边界匹配。
+    let bytes = body.as_bytes();
+    let needles = ident.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = body[start..].find(ident) {
+        let idx = start + pos;
+        let end = idx + needles.len();
+        let before_ok = idx == 0 || { let c = bytes[idx - 1] as char; !(c.is_alphanumeric() || c == '_' || c == '$') };
+        let after_ok = end >= bytes.len() || { let c = bytes[end] as char; !(c.is_alphanumeric() || c == '_' || c == '$') };
+        if before_ok && after_ok { return true; }
+        start = idx + 1;
+    }
+    false
+}
+
+impl AstTaintAnalyzer {
     /// 前向污点传播（worklist 算法）
     ///
     /// `line_offset` 用于将函数体内部相对行号转换为文件绝对行号，

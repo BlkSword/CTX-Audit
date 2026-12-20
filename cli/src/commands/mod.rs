@@ -27,3 +27,4 @@ pub mod watch;
 pub mod workflow;
 pub mod poc;
 pub mod autopilot;
+pub mod triage;

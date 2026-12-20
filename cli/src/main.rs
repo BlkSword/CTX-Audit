@@ -725,6 +725,25 @@ enum Commands {
         output: String,
     },
 
+    /// 统一分诊板：覆盖/缺权限注解事实 + 链/ui/可选 scan 线索，按优先级排序（不判决）
+    Triage {
+        /// 项目路径
+        #[arg(value_name = "PATH")]
+        path: String,
+
+        /// 条数上限（0=全部，内部上限 400）
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+
+        /// 可选：同时跑规则/污点扫描（rules|taint|deep），结果并入 leads（默认不跑）
+        #[arg(long)]
+        scan: Option<String>,
+
+        /// 输出格式 (json, md)
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+
     /// 规则管理
     ///
     /// 列出、验证自定义检测规则
@@ -1173,6 +1192,9 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,
+        Commands::Triage { path, limit, scan, output } => {
+            commands::triage::execute(path, limit, scan, output).await
+        }
         Commands::Authz { path, limit, output } => commands::authz::execute(path, limit, output).await,
         Commands::DriftSignals { base, head, limit, output } => {
             commands::drift::execute(base, head, limit, output).await

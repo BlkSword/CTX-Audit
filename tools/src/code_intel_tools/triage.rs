@@ -1,0 +1,378 @@
+// Copyright 2026 CTX-Audit
+// SPDX-License-Identifier: Apache-2.0
+
+//! 统一分诊板（`ctx-audit triage`）：把引擎给的**事实**与**线索**分栏摆在同一屏。
+//!
+//! 设计取舍（2026-12-20）：引擎当前的价值已经从“候选链自动发现”转向“鉴权/覆盖事实 + 证据留痕”；
+//! 但此前这些信号散在 `audit`（覆盖）、`authz --permission`（缺注解事实）、`ui`（模板 sink）、
+//! `chain`（候选链）、`scan`（规则/污点）五处，调用方需要自己拼。
+//! 本模块只做**汇总 + 统一排序 + 标注证据类别**，不新增判断逻辑：
+//!
+//! - `facts`：可枚举、可证伪的确定性事实（端点覆盖数字、方法级权限注解缺口分桶、边界声明）；
+//! - `leads`：按优先级排好的待看条目——每条带 `evidence_class`（`fact`=事实线索；`lead`=启发式候选）、
+//!   `why`（为什么排在这）、`refute`（怎么证伪/下一步命令）；
+//! - `scan`：可选（`--scan rules|taint|deep`），复用 `scan_tool::scan_report`，不进默认路径。
+//!
+//! 明确不做：不把 `heuristic`/`structural` 叫“漏洞”；不把 `killed_at` 条目混进 leads；
+//! 不因为 `annotation_state=absent` 就当“未授权”。
+
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn priority_label(p: u8) -> &'static str {
+    match p {
+        1 => "P1",
+        2 => "P2",
+        _ => "P3",
+    }
+}
+
+fn truncate_str(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}
+
+/// 统一分诊报告（CLI `ctx-audit triage` 共用）。
+pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
+    let cap = if limit == 0 { 200usize } else { limit.clamp(1, 400) };
+    // ── 1) 覆盖/鉴权事实（audit_bundle 同一份端点表） ─────────────────────
+    let bundle = super::audit_bundle(project)?;
+    let cov = &bundle["coverage"];
+    let method_routes = cov["method_routes"].as_u64().unwrap_or(0);
+    let by_verdict = cov["by_verdict"].clone();
+    let covered = by_verdict["covered_by_global_config"].as_u64().unwrap_or(0);
+    let permitted = by_verdict["permitted_by_global_config"].as_u64().unwrap_or(0);
+    let unknown = by_verdict["coverage_unknown"].as_u64().unwrap_or(0)
+        + by_verdict["framework_not_modeled"].as_u64().unwrap_or(0)
+        + by_verdict["ambiguous_across_chains"].as_u64().unwrap_or(0);
+
+    // ── 2) 缺权限注解事实面（authz permission_candidates；limit=0 全量） ────
+    let authz = super::authz::authz_candidates_report(project, 0)?;
+    let perm = authz.get("permission_candidates").cloned().unwrap_or(Value::Null);
+    let perm_items = perm["items"].as_array().cloned().unwrap_or_default();
+    let perm_by_class = perm["by_classification"].clone();
+    let perm_by_cov = perm["by_coverage"].clone();
+    let perm_total = perm["total_hits"].as_u64().unwrap_or(0);
+
+    // ── 3) 模板/前端 sink 证据面（ui；limit=0 全量） ────────────────────────
+    let ui = super::ui_sinks::ui_candidates_report(project, 0)?;
+    let ui_items = ui["items"].as_array().cloned().unwrap_or_default();
+    let ui_total = ui["candidates"].as_u64().unwrap_or(0);
+
+    // ── 4) 候选链（chain；limit=0 全部） ────────────────────────────────────
+    let chain_report = super::chain_candidates_report(project, 0, None, None, None, true, None)?;
+    let chains = chain_report["chains"].as_array().cloned().unwrap_or_default();
+    let chain_funnel = chain_report["funnel"].clone();
+
+    // ── 5) 待看条目汇总 ─────────────────────────────────────────────────────
+    // 排序口径（2026-12-20 调整，依据 b25/b26 实测）：
+    //  · P1 = 真实发现级：ui 非转义强汇（th:utext 等）、confirmed 链、scan critical/high、缺注解里“未覆盖且无注解”；
+    //  · P2 = 结构性线索：缺注解其他分桶、structural/heuristic ui、带入口的链（含 killed 的仅作线索）、scan medium；
+    //  · P3 = 弱线索/仅事实：无入口链、scan low/info。
+    // 注意：RuoYi 的缺注解 152 条里 147 条属于“仅全局门覆盖、无方法级注解”（covered_by_global_config_no_annotation），
+    // 若都放 P2，会把真正的结构性候选（如 onerror 拼接）挤到返回上限之外 → 因此这些分桶降 P3；
+    // 只有真正未覆盖且无注解/注解无消费者才升 P1。显式放行（permitAll/anon）也降 P3。
+    let mut leads: Vec<Value> = Vec::new();
+    for it in perm_items.iter() {
+        let class = it["classification"].as_str().unwrap_or("");
+        let p = match class {
+            "no_global_guard_no_annotation" | "annotation_without_consumer" => 1u8,
+            "covered_by_global_config_no_annotation" => 3u8,
+            _ => 3u8,
+        };
+        let method = it["http_method"].as_str().unwrap_or("ANY");
+        let route = it["route"].as_str().unwrap_or("");
+        leads.push(json!({
+            "priority": priority_label(p),
+            "priority_rank": p,
+            "source": "permission",
+            "evidence_class": "fact",
+            "kind": "missing_permission_annotation",
+            "file": it["file"].clone(),
+            "line": it["line"].clone(),
+            "handler": it["handler"].clone(),
+            "handler_line": it["handler_line"].clone(),
+            "route": it["route"].clone(),
+            "method": it["http_method"].clone(),
+            "fact": format!("{class} · annotation_state={} · global_coverage={}", it["annotation_state"].as_str().unwrap_or("unknown"), it["global_coverage"].as_str().unwrap_or("unknown")),
+            "why": match class {
+                "no_global_guard_no_annotation" => "未覆盖且方法级无生效权限注解（最高优先核对）",
+                "annotation_without_consumer" => "方法上有注解但全仓未找到生效消费者（注解可能是装饰）",
+                "covered_by_global_config_no_annotation" => "仅靠全局门覆盖、无方法级权限注解（缺细粒度权限线索，不是未鉴权）",
+                "explicitly_permitted_no_annotation" => "全局配置显式放行（permitAll/anon），无方法级注解",
+                _ => "缺权限注解的事实线索",
+            },
+            "refute": format!("ctx-audit explain-route . {route} --method {method}"),
+            "evidence": it["evidence"].clone(),
+            "classification": it["classification"].clone(),
+        }));
+    }
+    for it in ui_items.iter() {
+        let tier = it["evidence"]["tier"].as_str().unwrap_or("heuristic");
+        let kind = it["kind"].as_str().unwrap_or("");
+        let sink = it["sink"].as_str().unwrap_or("");
+        // UI 排序：只把“非转义输出型”强汇（th:utext / v-html / dangerouslySetInnerHTML 等）放 P1；
+        // `.html(`、事件属性、动态 th:href 等混有大量字面量/静态绑定假阳性，降 P2/P3，
+        // 让真实模板 XSS（如 notice/view.html:48 的 th:utext）排在 P1 前列。
+        let strong_xss_sink = matches!(
+            sink,
+            "th:utext" | "v-html" | "dangerouslySetInnerHTML" | "[innerHTML]" | "ng-bind-html" | "{@html" | "|safe" | "innerHTML" | "outerHTML"
+        );
+        let p = if tier == "confirmed" {
+            1u8
+        } else if kind == "xss" && strong_xss_sink && tier == "structural" {
+            1u8
+        } else if tier == "structural" {
+            2u8
+        } else {
+            3u8
+        };
+        let file = it["file"].as_str().unwrap_or("");
+        let line = it["line"].as_u64().unwrap_or(0);
+        leads.push(json!({
+            "priority": priority_label(p),
+            "priority_rank": p,
+            "source": "ui",
+            "evidence_class": "lead",
+            "kind": kind,
+            "file": it["file"].clone(),
+            "line": it["line"].clone(),
+            "sink": it["sink"].clone(),
+            "expr": truncate_str(it["expr"].as_str().unwrap_or(""), 140),
+            "fact": format!("tier={tier} · kill={} · guard={}", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none")),
+            "why": if kind == "xss" && strong_xss_sink {
+                "非转义输出型强汇（th:utext/v-html 等）：模板不会自动转义，优先核对数据来源与写入权限"
+            } else {
+                "模板/前端 sink 未命中表达式内强守卫；该族假阳性较多，需人工确认表达式是否为动态绑定与可达"
+            },
+            "refute": format!("ctx-audit ui . --limit 0  # then sed -n '{line},{}p' {file}", line + 12),
+            "evidence": it["evidence"].clone(),
+        }));
+    }
+    for c in chains.iter() {
+        let ev = &c["evidence"];
+        let tier = ev["tier"].as_str().unwrap_or(c["tier"].as_str().unwrap_or("heuristic"));
+        let killed = ev["killed_at"].as_str().unwrap_or("");
+        let entry = &c["entry"];
+        let route = entry["route"].as_str().unwrap_or("");
+        let has_entry = !route.is_empty();
+        let p = match (tier, has_entry) {
+            ("confirmed", _) => 1u8,
+            ("structural", true) => 2u8,
+            (_, true) => 2u8,
+            _ => 3u8,
+        };
+        let chain_id = c["chain_id"].as_str().unwrap_or("");
+        leads.push(json!({
+            "priority": priority_label(p),
+            "priority_rank": p,
+            "source": "chain",
+            "evidence_class": "lead",
+            "kind": c["sink"]["kind"].clone(),
+            "chain_id": c["chain_id"].clone(),
+            "file": c["sink"]["file"].clone(),
+            "line": c["sink"]["line"].clone(),
+            "route": c["entry"]["route"].clone(),
+            "method": c["entry"]["method"].clone(),
+            "tier": tier,
+            "killed_at": ev["killed_at"].clone(),
+            "passed": ev["passed"].clone(),
+            "controllability": c["controllability"].clone(),
+            "score": c["score"].clone(),
+            "fact": format!("tier={tier} · killed_at={killed} · entry_auth={} · ctrl={}", entry["auth"].as_str().unwrap_or("unknown"), c["controllability"].as_str().unwrap_or("unknown")),
+            "why": if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
+            "refute": format!("ctx-audit chain . --id {chain_id}"),
+            "evidence": ev.clone(),
+            "entry_auth_annotation": entry["entry_auth_annotation"].clone(),
+        }));
+    }
+
+    // 可选：规则/污点扫描（默认不跑，避免把分诊变成慢路径）。
+    let mut scan_section: Value = Value::Null;
+    let mut scan_count = 0usize;
+    let mut scan_errors: Vec<String> = Vec::new();
+    if let Some(mode_str) = scan_mode {
+        if !mode_str.is_empty() {
+            match super::scan_tool::ScanMode::parse(mode_str) {
+                Some(mode) => match super::scan_tool::scan_report(project, mode, "low", 0) {
+                    Ok(rep) => {
+                        scan_count = rep["returned"].as_u64().unwrap_or(0) as usize;
+                        for f in rep["findings"].as_array().cloned().unwrap_or_default() {
+                            let sev = f["severity"].as_str().unwrap_or("info");
+                            let p = match sev {
+                                "critical" | "high" => 1u8,
+                                "medium" => 2u8,
+                                _ => 3u8,
+                            };
+                            let file = f["file"].as_str().unwrap_or("");
+                            let line = f["line"].as_u64().unwrap_or(0);
+                            leads.push(json!({
+                                "priority": priority_label(p),
+                                "priority_rank": p,
+                                "source": "scan",
+                                "evidence_class": "lead",
+                                "kind": f["vuln_type"].clone(),
+                                "file": f["file"].clone(),
+                                "line": f["line"].clone(),
+                                "severity": f["severity"].clone(),
+                                "rule": f["rule"].clone(),
+                                "fact": format!("severity={sev} · rule={}", f["rule"].as_str().unwrap_or("")),
+                                "why": "规则/污点扫描命中；先看是否已被降档/解释（severity_original、reasoning_hint）",
+                                "refute": format!("ctx-audit scan . --taint --min-severity info  # line {line} of {file}"),
+                            }));
+                        }
+                        scan_section = json!({
+                            "mode": mode_str,
+                            "total": rep["total"],
+                            "after_severity_filter": rep["after_severity_filter"],
+                            "by_severity": rep["by_severity"],
+                            "by_type": rep["by_type"],
+                        });
+                    }
+                    Err(e) => scan_errors.push(e),
+                },
+                None => scan_errors.push(format!("未知 --scan 档位 {mode_str}（可选 rules|taint|deep）")),
+            }
+        }
+    }
+
+    // 确定性排序：优先级 → 来源顺序（permission < ui < chain < scan）→ 文件 → 行 → 标题
+    let src_rank = |s: &str| match s { "permission" => 0u8, "ui" => 1, "chain" => 2, "scan" => 3, _ => 4 };
+    leads.sort_by(|a, b| {
+        let ka = a["priority_rank"].as_u64().unwrap_or(3);
+        let kb = b["priority_rank"].as_u64().unwrap_or(3);
+        ka.cmp(&kb)
+            .then_with(|| src_rank(a["source"].as_str().unwrap_or("")).cmp(&src_rank(b["source"].as_str().unwrap_or(""))))
+            .then_with(|| a["file"].as_str().unwrap_or("").cmp(b["file"].as_str().unwrap_or("")))
+            .then_with(|| a["line"].as_u64().unwrap_or(0).cmp(&b["line"].as_u64().unwrap_or(0)))
+            .then_with(|| a["kind"].as_str().unwrap_or("").cmp(b["kind"].as_str().unwrap_or("")))
+    });
+    let total_leads = leads.len();
+    let mut by_source: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_priority: std::collections::BTreeMap<String, usize> = Default::default();
+    for l in leads.iter() {
+        *by_source.entry(l["source"].as_str().unwrap_or("").to_string()).or_default() += 1;
+        *by_priority.entry(l["priority"].as_str().unwrap_or("P3").to_string()).or_default() += 1;
+    }
+    let returned = cap.min(leads.len());
+    leads.truncate(returned);
+    for (i, l) in leads.iter_mut().enumerate() {
+        if let Some(o) = l.as_object_mut() {
+            o.insert("id".to_string(), json!(format!("T{:03}", i + 1)));
+        }
+    }
+
+    let mut boundaries: Vec<&str> = Vec::new();
+    if method_routes == 0 { boundaries.push("endpoint_axis_no_routes"); }
+    if cov["dynamic_endpoint_registrations"].as_u64().unwrap_or(0) > 0 { boundaries.push("dynamic_endpoint_registration"); }
+    if cov["unmodelled_route_files"].as_u64().unwrap_or(0) > 0 { boundaries.push("unmodelled_route_files"); }
+    if cov["index_truncated_at_limit"].as_bool().unwrap_or(false) { boundaries.push("index_truncated"); }
+
+    let scan_opt = if scan_section.is_null() { Value::Null } else { scan_section };
+    let mut out = json!({
+        "schema": "audit-triage/v1",
+        "project": bundle["project"].clone(),
+        "posture": "facts = 可证伪的枚举事实；leads = 排序后的待看条目（evidence_class=fact 为事实线索，lead 为启发式候选）。优先级：P1=发现级线索（ui 非转义强汇/confirmed 链/scan high+critical/未覆盖且无注解）；P2=结构性候选；P3=弱线索与仅事实记录（含仅全局门覆盖的缺注解、无入口链）。除 scan 外均不执行代码，也不下漏洞结论。",
+        "facts": {
+            "coverage": {
+                "method_routes": cov["method_routes"].clone(),
+                "by_verdict": by_verdict,
+                "covered_by_global_config": covered,
+                "permitted_by_global_config": permitted,
+                "annotation_covered": cov["annotation_covered"].clone(),
+                "uncovered": cov["uncovered"].clone(),
+                "coverage_unknown": unknown,
+                "confidence": cov["confidence"].clone(),
+                "boundaries": boundaries,
+            },
+            "permission_annotations": {
+                "schema": "authz-permission-candidates/v1",
+                "total_hits": perm_total,
+                "by_classification": perm_by_class,
+                "by_coverage": perm_by_cov,
+                "note": "方法级未读到生效鉴权/权限注解的事实（annotation_state=absent/present_without_consumer）；缺注解≠无鉴权，须结合 global_coverage 与业务权限归属读",
+            },
+            "ui": { "candidates": ui["candidates"].clone(), "by_kind": ui["by_kind"].clone(), "by_tier": ui["by_tier"].clone() },
+            "chains": { "funnel": chain_funnel, "total": chains.len() },
+            "scan": scan_opt,
+            "scan_errors": scan_errors,
+        },
+        "counts": {
+            "leads_total": total_leads,
+            "leads_returned": returned,
+            "by_source": by_source,
+            "by_priority": by_priority,
+            "killed_or_downgraded": {
+                "chain_killed": chain_funnel["killed_at"].clone(),
+                "ui_with_guard": ui["with_guard"].clone(),
+            },
+        },
+        "leads": leads,
+        "honesty": [
+            "facts 只陈述引擎读到/没读到的事实；absent 注解不等于未授权",
+            "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
+            "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
+            "模板 XSS 目前只在 ui 证据面（不进链层）；日志/跨方法污点见 scan --taint 覆盖边界",
+        ],
+    });
+    if let Some(o) = out.as_object_mut() {
+        o.insert("scan_mode".to_string(), json!(scan_mode.unwrap_or("")));
+    }
+    Ok(out)
+}
+
+/// Markdown 版分诊板（人读；与 JSON 同源）。
+pub fn triage_markdown(v: &Value) -> String {
+    let mut s = String::new();
+    let cov = &v["facts"]["coverage"];
+    s.push_str("# 分诊板（triage）\n\n");
+    s.push_str(&format!("- 项目: `{}`\n", v["project"].as_str().unwrap_or("")));
+    s.push_str(&format!(
+        "- 端点: {}（covered_by_global_config {} · permitted {} · annotation_covered {} · uncovered {} · unknown {}）\n",
+        cov["method_routes"].as_u64().unwrap_or(0),
+        cov["covered_by_global_config"].as_u64().unwrap_or(0),
+        cov["permitted_by_global_config"].as_u64().unwrap_or(0),
+        cov["annotation_covered"].as_u64().unwrap_or(0),
+        cov["uncovered"].as_u64().unwrap_or(0),
+        cov["coverage_unknown"].as_u64().unwrap_or(0),
+    ));
+    let pa = &v["facts"]["permission_annotations"];
+    s.push_str(&format!(
+        "- 缺权限注解事实: total {} · by_classification={} · by_coverage={}\n",
+        pa["total_hits"].as_u64().unwrap_or(0),
+        pa["by_classification"],
+        pa["by_coverage"],
+    ));
+    s.push_str(&format!(
+        "- UI: {} {} · 链: {} · leads: {}（返回 {}）\n\n",
+        v["facts"]["ui"]["candidates"].as_u64().unwrap_or(0),
+        v["facts"]["ui"]["by_kind"],
+        v["facts"]["chains"]["total"].as_u64().unwrap_or(0),
+        v["counts"]["leads_total"].as_u64().unwrap_or(0),
+        v["counts"]["leads_returned"].as_u64().unwrap_or(0),
+    ));
+    s.push_str("| 优先级 | 来源 | 证据类别 | 位置 | 是什么 | 为什么 | 证伪/下一步 |\n|---|---|---|---|---|---|---|\n");
+    if let Some(items) = v["leads"].as_array() {
+        for it in items {
+            let loc = format!("{}:{}", it["file"].as_str().unwrap_or(""), it["line"].as_u64().unwrap_or(0));
+            let what = it["fact"].as_str().unwrap_or("");
+            let why = it["why"].as_str().unwrap_or("");
+            let next = it["refute"].as_str().unwrap_or("");
+            s.push_str(&format!(
+                "| {} | {} | {} | `{}` | {} | {} | `{}` |\n",
+                it["priority"].as_str().unwrap_or("P3"),
+                it["source"].as_str().unwrap_or(""),
+                it["evidence_class"].as_str().unwrap_or(""),
+                loc, what.replace('|', "\\|"), why.replace('|', "\\|"), next.replace('|', "\\|"),
+            ));
+        }
+    }
+    s.push_str("\n> ");
+    if let Some(h) = v["honesty"].as_array() {
+        for (i, x) in h.iter().enumerate() {
+            if i > 0 { s.push_str("；"); }
+            s.push_str(x.as_str().unwrap_or(""));
+        }
+    }
+    s.push('\n');
+    s
+}

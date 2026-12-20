@@ -30,6 +30,9 @@ pub enum CallbackHintType {
     ArrayCallback,
     /// HTTP 请求回调 — 最后一个参数是外部响应体（二阶污点源）
     HttpResponseCallback,
+    /// 匿名内部类/回调体捕获了外层入口方法的参数（如 TimerTask.run 捕获 login 的 username）；
+    /// 作为推测性 source 注入该嵌套函数体（降级严重度/置信度，不当作已确认外部输入）。
+    CapturedParam,
 }
 
 /// 检测源代码中的 Promise 链和回调模式，返回污点提示

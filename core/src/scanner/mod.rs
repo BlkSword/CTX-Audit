@@ -2264,8 +2264,12 @@ pub async fn scan_directory_deep_with_rules_progress(
                     );
                 }
 
-                // 加载回调提示
-                let callback_hints = crate::analysis::async_flow::detect_callback_hints(content);
+                // 加载回调提示（+ 匿名内部类/回调体捕获外层入口参数的提示，A8 收尾）
+                let mut callback_hints = crate::analysis::async_flow::detect_callback_hints(content);
+                {
+                    let lang = crate::analysis::ast_taint::AstTaintAnalyzer::detect_language(file_path_str);
+                    callback_hints.extend(crate::analysis::ast_taint::detect_captured_param_hints(content, &functions, &lang));
+                }
 
                 // ：纯数据文件快路径——无函数且无调用的 PHP 文件不存在可达 sink
                 // （sink 均为函数调用；echo/print 本就不进 CallInfo，见 已知缺口，
