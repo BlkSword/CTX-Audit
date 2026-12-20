@@ -82,18 +82,34 @@ struct Snapshot {
     ui_candidates: BTreeSet<(String, u32, String, String)>,
     #[serde(default)]
     ui_tiers: BTreeMap<String, String>,
+    /// 模板/前端动态 URL 绑定（th:href/th:src/:href/html_attr_concat 等）投影：供 PR 闸门识别 URL 证据面漂移。
+    #[serde(default)]
+    url_candidates: BTreeSet<(String, u32, String, String)>,
+    #[serde(default)]
+    url_tiers: BTreeMap<String, String>,
     chain_count: usize,
     shown_count: usize,
 }
 
-/// 模板/前端 XSS 证据面（ui_sinks）轻量投影：只收 xss 类候选与 tier；供 gate 判断新增/回退。
-fn ui_evidence_projection(root: &Path) -> (BTreeSet<(String, u32, String, String)>, BTreeMap<String, String>) {
-    let mut set: BTreeSet<(String, u32, String, String)> = BTreeSet::new();
-    let mut tiers: BTreeMap<String, String> = BTreeMap::new();
+/// 模板/前端证据面（ui_sinks）轻量投影：
+/// - `candidates/tiers`：xss 类候选（模板/前端 XSS 强汇），供 gate 判断新增/回退；
+/// - `url_candidates/url_tiers`：url_binding 类候选（th:href/th:src/:href/html_attr_concat 等动态 URL 绑定），
+///   含 heuristic（文件级弱守卫）→structural（url_scheme_unbounded）的 tier 迁移，供闸门识别 URL 证据面漂移。
+#[derive(Default)]
+struct UiProjection {
+    candidates: BTreeSet<(String, u32, String, String)>,
+    tiers: BTreeMap<String, String>,
+    url_candidates: BTreeSet<(String, u32, String, String)>,
+    url_tiers: BTreeMap<String, String>,
+}
+
+fn ui_evidence_projection(root: &Path) -> UiProjection {
+    let mut out = UiProjection::default();
     if let Ok(v) = super::ui_sinks::ui_candidates_report(root, 0) {
         if let Some(items) = v["items"].as_array() {
             for it in items {
-                if it["kind"].as_str() != Some("xss") {
+                let kind = it["kind"].as_str().unwrap_or("");
+                if kind != "xss" && kind != "url_binding" {
                     continue;
                 }
                 let file = it["file"].as_str().unwrap_or("").to_string();
@@ -102,12 +118,17 @@ fn ui_evidence_projection(root: &Path) -> (BTreeSet<(String, u32, String, String
                 let context = it["context"].as_str().unwrap_or("").to_string();
                 let tier = it["evidence"]["tier"].as_str().unwrap_or("heuristic").to_string();
                 let key = format!("{}:{}:{}:{}", file, line, sink, context);
-                tiers.insert(key, tier);
-                set.insert((file, line, sink, context));
+                if kind == "xss" {
+                    out.tiers.insert(key, tier);
+                    out.candidates.insert((file, line, sink, context));
+                } else {
+                    out.url_tiers.insert(key, tier);
+                    out.url_candidates.insert((file, line, sink, context));
+                }
             }
         }
     }
-    (set, tiers)
+    out
 }
 
 fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
@@ -221,7 +242,7 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
     let auth_patterns = extract_auth_patterns(&loaded.files);
     // 方法级注解状态投影（与 authz permission_candidates 同源）：供 PR 闸门识别“注解被移除/新增”
     let route_annotations = super::routes::route_annotation_states(root, &loaded.files, &id);
-    let (ui_candidates, ui_tiers) = ui_evidence_projection(root);
+    let ui_proj = ui_evidence_projection(root);
 
     Ok(Snapshot {
         file_hash,
@@ -234,8 +255,10 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
         indirect_sinks,
         auth_patterns,
         route_annotations,
-        ui_candidates,
-        ui_tiers,
+        ui_candidates: ui_proj.candidates,
+        ui_tiers: ui_proj.tiers,
+        url_candidates: ui_proj.url_candidates,
+        url_tiers: ui_proj.url_tiers,
         chain_count: chains.len(),
         shown_count: chains
             .iter()
@@ -361,6 +384,114 @@ fn verdict(kind: &str, severity: &str, title: &str, evidence: String, extra: Val
         }
     }
     v
+}
+
+/// UI 证据面漂移（xss / url_binding 两个族）：按 (file,sink,context) 分组做**多重集**匹配。
+/// 先按精确行号配对；剩余项再按行号顺序配对（近似“行号平移”：上方插入/删除代码导致偏移不算增删）；
+/// 多出来的 head 项才算新增（仅 structural 报 warn），多出来的 base 项才算移除（仅 structural 报 info）。
+/// 配对的 tier 变化：heuristic→structural 报 warn（tier_raised），structural→弱报 info（tier_lowered）。
+/// 同文件同 sink+context 多条候选时，增删其一不会被整体视为 shift（修 b58 近似漏报）。
+fn diff_ui_family(
+    base_set: &BTreeSet<(String, u32, String, String)>,
+    base_tiers: &BTreeMap<String, String>,
+    head_set: &BTreeSet<(String, u32, String, String)>,
+    head_tiers: &BTreeMap<String, String>,
+    kinds: [&str; 4], // added, removed, raised, lowered
+    label: &str,
+    verdicts: &mut Vec<Value>,
+) {
+    let mut groups: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for (f, _l, s, c) in base_set.iter() { groups.insert((f.clone(), s.clone(), c.clone())); }
+    for (f, _l, s, c) in head_set.iter() { groups.insert((f.clone(), s.clone(), c.clone())); }
+    let tier_of = |tiers: &BTreeMap<String, String>, f: &str, l: u32, s: &str, c: &str| -> String {
+        tiers.get(&format!("{}:{}:{}:{}", f, l, s, c)).cloned().unwrap_or_else(|| "heuristic".to_string())
+    };
+    for (file, sink, context) in groups.iter() {
+        let base_items: Vec<(u32, String)> = base_set
+            .iter()
+            .filter(|(f, _l, s, c)| f == file && s == sink && c == context)
+            .map(|(f, l, s, c)| (*l, tier_of(base_tiers, f, *l, s, c)))
+            .collect();
+        let head_items: Vec<(u32, String)> = head_set
+            .iter()
+            .filter(|(f, _l, s, c)| f == file && s == sink && c == context)
+            .map(|(f, l, s, c)| (*l, tier_of(head_tiers, f, *l, s, c)))
+            .collect();
+        let mut base_used = vec![false; base_items.len()];
+        let mut head_used = vec![false; head_items.len()];
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        // 1) 精确行号配对
+        for (hi, (hl, _)) in head_items.iter().enumerate() {
+            for (bi, (bl, _)) in base_items.iter().enumerate() {
+                if !base_used[bi] && bl == hl {
+                    base_used[bi] = true;
+                    head_used[hi] = true;
+                    pairs.push((bi, hi));
+                    break;
+                }
+            }
+        }
+        // 2) 剩余项按行号顺序配对（行号平移近似）
+        let rem_base: Vec<usize> = (0..base_items.len()).filter(|i| !base_used[*i]).collect();
+        let rem_head: Vec<usize> = (0..head_items.len()).filter(|i| !head_used[*i]).collect();
+        for (k, bi) in rem_base.iter().enumerate() {
+            if let Some(hi) = rem_head.get(k) {
+                base_used[*bi] = true;
+                head_used[*hi] = true;
+                pairs.push((*bi, *hi));
+            }
+        }
+        // 3) 配对项 tier 变化
+        for (bi, hi) in pairs.iter() {
+            let (bl, btier) = &base_items[*bi];
+            let (hl, htier) = &head_items[*hi];
+            let bt = btier.as_str();
+            let ht = htier.as_str();
+            if bt != "structural" && ht == "structural" {
+                verdicts.push(verdict(
+                    kinds[2],
+                    "warn",
+                    &format!("既有{}升级为结构性（守卫消失或表达式动态化）", label),
+                    format!("{}:{} {} [{}] tier {} -> structural", file, hl, sink, context, bt),
+                    json!({"file": file, "line": hl, "base_line": bl, "sink": sink, "context": context, "base_tier": bt, "head_tier": ht}),
+                ));
+            } else if bt == "structural" && ht != "structural" {
+                verdicts.push(verdict(
+                    kinds[3],
+                    "info",
+                    &format!("既有{}降级（加入表达式内守卫/常量化为弱证据）", label),
+                    format!("{}:{} {} [{}] tier structural -> {}", file, hl, sink, context, ht),
+                    json!({"file": file, "line": hl, "base_line": bl, "sink": sink, "context": context, "base_tier": bt, "head_tier": ht}),
+                ));
+            }
+        }
+        // 4) 多出来的 head 项 → 新增（仅 structural 报 warn）
+        for (hi, (hl, htier)) in head_items.iter().enumerate() {
+            if head_used[hi] { continue; }
+            if htier.as_str() == "structural" {
+                verdicts.push(verdict(
+                    kinds[0],
+                    "warn",
+                    &format!("新增模板/前端{}候选（结构性）", label),
+                    format!("{}:{} {} [{}] tier=structural", file, hl, sink, context),
+                    json!({"file": file, "line": hl, "sink": sink, "context": context, "tier": htier}),
+                ));
+            }
+        }
+        // 5) 多出来的 base 项 → 移除（仅 structural 报 info）
+        for (bi, (bl, btier)) in base_items.iter().enumerate() {
+            if base_used[bi] { continue; }
+            if btier.as_str() == "structural" {
+                verdicts.push(verdict(
+                    kinds[1],
+                    "info",
+                    &format!("既有结构性{}候选消失（模板删除或改写）", label),
+                    format!("{}:{} {} [{}] removed", file, bl, sink, context),
+                    json!({"file": file, "line": bl, "sink": sink, "context": context, "base_tier": btier}),
+                ));
+            }
+        }
+    }
 }
 
 fn diff_fields(
@@ -525,71 +656,27 @@ fn diff_fields(
 
     // 3b) 模板/前端 XSS 证据面漂移（ui_sinks 投影）：新增结构性强汇 → warn；tier 升级（heuristic→structural）→ warn；
     //     降级/移除（守卫加固或删除）→ info。均不进 exit_code（advisory，与 annotation warn 同级；需人工确认数据流）。
-    for (file, line, sink, context) in head.ui_candidates.iter() {
-        let hkey = format!("{}:{}:{}:{}", file, line, sink, context);
-        let htier = head.ui_tiers.get(&hkey).map(|s| s.as_str()).unwrap_or("heuristic");
-        let existed = base.ui_candidates.iter().any(|(f, l, s, c)| f == file && l == line && s == sink && c == context);
-        // 行号平移（同文件同 sink+context 只是行号变了，如上方插入代码）不算新增/移除，避免 churn 噪声。
-        let shifted = !existed && base.ui_candidates.iter().any(|(f, _l, s, c)| f == file && s == sink && c == context);
-        if !existed && !shifted {
-            if htier == "structural" {
-                verdicts.push(verdict(
-                    "ui_xss_sink_added",
-                    "warn",
-                    "新增模板/前端 XSS 候选（结构性）",
-                    format!("{}:{} {} [{}] tier=structural", file, line, sink, context),
-                    json!({"file": file, "line": line, "sink": sink, "context": context, "tier": htier}),
-                ));
-            }
-        } else {
-            let bkey = format!("{}:{}:{}:{}", file, line, sink, context);
-            // 行号平移的既有候选：按同文件同 sink+context 的 base 候选找原 tier（避免误报 tier_raised）。
-            let btier_owned: String = match base.ui_tiers.get(&bkey) {
-                Some(t) => t.clone(),
-                None => base
-                    .ui_candidates
-                    .iter()
-                    .find(|(f0, _l0, s0, c0)| f0 == file && s0 == sink && c0 == context)
-                    .and_then(|(f0, l0, s0, c0)| base.ui_tiers.get(&format!("{}:{}:{}:{}", f0, l0, s0, c0)).cloned())
-                    .unwrap_or_else(|| "heuristic".to_string()),
-            };
-            let btier = btier_owned.as_str();
-            if btier != "structural" && htier == "structural" {
-                verdicts.push(verdict(
-                    "ui_xss_sink_tier_raised",
-                    "warn",
-                    "既有 XSS 候选升级为结构性（守卫消失或表达式动态化）",
-                    format!("{}:{} {} [{}] tier {} -> structural", file, line, sink, context, btier),
-                    json!({"file": file, "line": line, "sink": sink, "context": context, "base_tier": btier, "head_tier": htier}),
-                ));
-            } else if btier == "structural" && htier != "structural" {
-                verdicts.push(verdict(
-                    "ui_xss_sink_tier_lowered",
-                    "info",
-                    "既有 XSS 候选降级（加入表达式内守卫/常量化为弱证据）",
-                    format!("{}:{} {} [{}] tier structural -> {}", file, line, sink, context, htier),
-                    json!({"file": file, "line": line, "sink": sink, "context": context, "base_tier": btier, "head_tier": htier}),
-                ));
-            }
-        }
-    }
-    for (file, line, sink, context) in base.ui_candidates.iter() {
-        let existed = head.ui_candidates.iter().any(|(f, l, s, c)| f == file && l == line && s == sink && c == context);
-        let shifted = !existed && head.ui_candidates.iter().any(|(f, _l, s, c)| f == file && s == sink && c == context);
-        if !existed && !shifted {
-            let bkey = format!("{}:{}:{}:{}", file, line, sink, context);
-            let btier = base.ui_tiers.get(&bkey).map(|s| s.as_str()).unwrap_or("heuristic");
-            if btier == "structural" {
-                verdicts.push(verdict(
-                    "ui_xss_sink_removed",
-                    "info",
-                    "既有结构性 XSS 候选消失（模板删除或改写）",
-                    format!("{}:{} {} [{}] removed", file, line, sink, context),
-                    json!({"file": file, "line": line, "sink": sink, "context": context, "base_tier": btier}),
-                ));
-            }
-        }
-    }
+    //     按多重集匹配（见 diff_ui_family）：同文件同 sink+context 多条候选时增删其一不会被整体视作行号平移。
+    diff_ui_family(
+        &base.ui_candidates,
+        &base.ui_tiers,
+        &head.ui_candidates,
+        &head.ui_tiers,
+        ["ui_xss_sink_added", "ui_xss_sink_removed", "ui_xss_sink_tier_raised", "ui_xss_sink_tier_lowered"],
+        " XSS ",
+        &mut verdicts,
+    );
+    // 3c) 模板/前端动态 URL 绑定证据面漂移（url_binding：th:href/th:src/:href/html_attr_concat 等）。
+    //     heuristic→structural（如 url_scheme_unbounded 取消弱守卫）→ warn；structural→弱 → info；新增结构性 → warn；消失 → info。
+    diff_ui_family(
+        &base.url_candidates,
+        &base.url_tiers,
+        &head.url_candidates,
+        &head.url_tiers,
+        ["ui_url_binding_added", "ui_url_binding_removed", "ui_url_binding_tier_raised", "ui_url_binding_tier_lowered"],
+        " URL 绑定 ",
+        &mut verdicts,
+    );
 
     // 4) 新增危险汇：只有"新增且已 shown（入口可达 + 注入类可控）"才阻断；
     //    base 未出现、但仅 candidate 的新汇记为 info，避免把修复 PR 里的加固代码当阻断。
@@ -801,7 +888,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
     let route_annotations = super::routes::route_annotation_states(root, &loaded.files, &id);
     let chain_count = 0usize;
     let shown_count = shown_sinks.len();
-    let (ui_candidates, ui_tiers) = ui_evidence_projection(root);
+    let ui_proj = ui_evidence_projection(root);
     Ok(Snapshot {
         file_hash,
         routes,
@@ -813,8 +900,10 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
         indirect_sinks,
         auth_patterns,
         route_annotations,
-        ui_candidates,
-        ui_tiers,
+        ui_candidates: ui_proj.candidates,
+        ui_tiers: ui_proj.tiers,
+        url_candidates: ui_proj.url_candidates,
+        url_tiers: ui_proj.url_tiers,
         chain_count,
         shown_count,
     })
@@ -822,7 +911,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
 
 fn tree_key(file_hash: &BTreeMap<String, u64>) -> u64 {
     // 版本盐：快照结构/判定规则变化时让旧缓存失效
-    let mut acc: u64 = fnv64("gate-snapshot-v5");
+    let mut acc: u64 = fnv64("gate-snapshot-v6");
     let mut items: Vec<(&String, &u64)> = file_hash.iter().collect();
     items.sort();
     for (p, h) in items {
@@ -851,7 +940,7 @@ fn load_snapshot_cached(
     let Some(dir) = cache_dir else { return load_snapshot_or_light(root, light) };
     // 有 git tree sha 时完全不用读文件即可判缓存；否则回退到"读文件 + 哈希"。
     let key = match explicit_key {
-        Some(ns) => fnv64(if light { "gate-snapshot-light-v2" } else { "gate-snapshot-v5" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
+        Some(ns) => fnv64(if light { "gate-snapshot-light-v3" } else { "gate-snapshot-v6" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
         None => {
             let loaded = super::index::load_files(root);
             let mut file_hash: BTreeMap<String, u64> = BTreeMap::new();
@@ -1019,6 +1108,7 @@ pub fn gate_report_with_options(
             "strict_sinks": opts.strict_sinks,
             "strict_annotations": opts.strict_annotations,
             "ui_xss_candidates": hsnap.ui_candidates.len(),
+        "ui_url_binding_candidates": hsnap.url_candidates.len(),
             "light": opts.light,
             "cache_dir": opts.cache_dir.as_ref().map(|p| p.display().to_string()),
             "exit_code": if blocks > 0 { 2 } else { 0 },
