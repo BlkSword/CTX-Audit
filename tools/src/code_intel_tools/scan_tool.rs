@@ -9,7 +9,9 @@
 //!
 //! 输出有界：默认只返回前 N 条，并显式标注总数与截断。
 
-use deepaudit_core::scanning::{scan_directory_with_opts, Finding, ScanOptions};
+use deepaudit_core::scanning::{
+    scan_directory_deep_with_rules_progress, scan_directory_with_opts, Finding, ScanOptions,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -62,14 +64,24 @@ pub fn scan_report(
     opts.include_tests = true;
 
     let started = std::time::Instant::now();
-    let findings = futures_lite_block_on(scan_directory_with_opts(
-        &root_str,
-        None,
-        None,
-        None,
-        opts,
-        None,
-    ))?;
+    // 已知缺口修复（2026-12-20）：`ScanMode::Taint/Deep` 原先只设了 enable_taint 却调用
+    // `scan_directory_with_opts`——该函数只跑规则/浅扫，Stage B（AST 污点）与 Stage C（跨文件）
+    // 只在 `scan_directory_deep_with_rules_progress` 里执行。于是 `scan_code`（MCP/triage --scan）
+    // 的 taint/deep 档静默退化成 rules：RuoYi 上 `Log Injection AsyncFactory:120` 完全不出现。
+    // 现在与 CLI `scan --taint/--deep` 走同一深扫入口。
+    let findings = if matches!(mode, ScanMode::Taint | ScanMode::Deep) {
+        futures_lite_block_on(scan_directory_deep_with_rules_progress(
+            &root_str,
+            None,
+            None,
+            None,
+            Some(opts),
+            None,
+        ))?
+        .findings
+    } else {
+        futures_lite_block_on(scan_directory_with_opts(&root_str, None, None, None, opts, None))?
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let min_rank = severity_rank(min_severity);

@@ -71,7 +71,9 @@ fn is_state_changing_method(m: &str) -> bool {
 
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
-    let cap = if limit == 0 { 200usize } else { limit.clamp(1, 400) };
+    // --scan 时上限放宽到 800（默认 400；limit=0 仍 200），因为 scan 档会加数百条 leads，
+    // 否则低严重度的真实污点命中（如 RuoYi Log Injection low / AsyncFactory:120）会被截断。
+    let cap = if limit == 0 { 200usize } else if scan_mode.map(|s| !s.trim().is_empty()).unwrap_or(false) { limit.clamp(1, 800) } else { limit.clamp(1, 400) };
     // ── 1) 覆盖/鉴权事实（audit_bundle 同一份端点表） ─────────────────────
     let bundle = super::audit_bundle(project)?;
     let cov = &bundle["coverage"];
@@ -448,7 +450,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     if let Some(mode_str) = scan_mode {
         if !mode_str.is_empty() {
             match super::scan_tool::ScanMode::parse(mode_str) {
-                Some(mode) => match super::scan_tool::scan_report(project, mode, "low", 0) {
+                // limit=500（scan_report 上限）：`limit=0` 走 200 条封顶会把 low 严重度 finding 截掉
+                // （实测 RuoYi taint 档：high15+medium189=204 > 200，low 45 条被丢，含 RY-09 的 AsyncFactory Log Injection）。
+                Some(mode) => match super::scan_tool::scan_report(project, mode, "low", 500) {
                     Ok(rep) => {
                         scan_count = rep["returned"].as_u64().unwrap_or(0) as usize;
                         for f in rep["findings"].as_array().cloned().unwrap_or_default() {
@@ -501,6 +505,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             "after_severity_filter": rep["after_severity_filter"],
                             "by_severity": rep["by_severity"],
                             "by_type": rep["by_type"],
+                            "returned": rep["returned"],
+                            "truncated": rep["truncated"],
                             "downgraded": rep["downgraded"],
                             "by_downgrade_reason": rep["by_downgrade_reason"],
                         });
