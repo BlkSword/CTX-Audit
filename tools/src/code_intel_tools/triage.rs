@@ -74,9 +74,13 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let mut leads: Vec<Value> = Vec::new();
     for it in perm_items.iter() {
         let class = it["classification"].as_str().unwrap_or("");
+        let peer = it["file_has_peer_annotations"].as_bool().unwrap_or(false);
+        let peers = it["same_file_auth_annotations"].as_u64().unwrap_or(0);
+        // 类内不对称：同一控制器里别的方法带权限注解而本方法没有 → 升一档（事实标注，不是结论）。
         let p = match class {
             "no_global_guard_no_annotation" | "annotation_without_consumer" => 1u8,
-            "covered_by_global_config_no_annotation" => 3u8,
+            "covered_by_global_config_no_annotation" if peer => 2u8,
+            _ if peer && class != "explicitly_permitted_no_annotation" => 2u8,
             _ => 3u8,
         };
         let method = it["http_method"].as_str().unwrap_or("ANY");
@@ -93,14 +97,17 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "handler_line": it["handler_line"].clone(),
             "route": it["route"].clone(),
             "method": it["http_method"].clone(),
-            "fact": format!("{class} · annotation_state={} · global_coverage={}", it["annotation_state"].as_str().unwrap_or("unknown"), it["global_coverage"].as_str().unwrap_or("unknown")),
+            "fact": format!("{class} · annotation_state={} · global_coverage={}{}", it["annotation_state"].as_str().unwrap_or("unknown"), it["global_coverage"].as_str().unwrap_or("unknown"), if peer { format!(" · 同文件另有 {peers} 处权限注解（类内不对称）") } else { String::new() }),
             "why": match class {
                 "no_global_guard_no_annotation" => "未覆盖且方法级无生效权限注解（最高优先核对）",
                 "annotation_without_consumer" => "方法上有注解但全仓未找到生效消费者（注解可能是装饰）",
+                "covered_by_global_config_no_annotation" if peer => "仅靠全局门覆盖、无方法级权限注解；但同一控制器其它方法带权限注解（类内不对称，优先核对）",
                 "covered_by_global_config_no_annotation" => "仅靠全局门覆盖、无方法级权限注解（缺细粒度权限线索，不是未鉴权）",
                 "explicitly_permitted_no_annotation" => "全局配置显式放行（permitAll/anon），无方法级注解",
                 _ => "缺权限注解的事实线索",
             },
+            "file_has_peer_annotations": peer,
+            "same_file_auth_annotations": peers,
             "refute": format!("ctx-audit explain-route . {route} --method {method}"),
             "evidence": it["evidence"].clone(),
             "classification": it["classification"].clone(),

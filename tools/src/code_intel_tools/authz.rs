@@ -473,6 +473,23 @@ fn handler_after_mapping(content: &str, map_line: usize) -> Option<(u64, String)
     None
 }
 
+/// 同一控制器（同文件）里读到的鉴权/权限注解出现次数（用于“类内不对称”事实标注）。
+/// 只数真实代码行里的 @ 注解引用（含 import 行则退化为出现次数），不做授权语义判断。
+fn count_auth_annotations(content: &str) -> usize {
+    const TOKENS: [&str; 10] = [
+        "@RequiresPermissions", "@RequiresRoles", "@PreAuthorize", "@PostAuthorize", "@Secured",
+        "@RolesAllowed", "@SaCheckPermission", "@SaCheckRole", "@SaCheckLogin", "@Authenticated",
+    ];
+    content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("import ") && !t.starts_with("//") && !t.starts_with('*') && !t.starts_with("/*")
+        })
+        .filter(|l| TOKENS.iter().any(|tok| l.contains(tok)))
+        .count()
+}
+
 fn missing_permission_candidates(project: &Path, files: &[(String, String)], id: &str, limit: usize) -> Value {
     let filter = super::routes::RouteFilter::default();
     let table = super::routes::compute_routes(project, files, id, false, &filter, false);
@@ -516,6 +533,14 @@ fn missing_permission_candidates(project: &Path, files: &[(String, String)], id:
         *by_state.entry(state.to_string()).or_default() += 1;
         *by_coverage.entry(cov.clone()).or_default() += 1;
         let file = r.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        // 类内不对称事实：同文件里已有其它方法带权限注解 → 本方法缺注解的可疑度显著更高。
+        // 这是“事实标注”，不是漏洞结论（注解可能加在类上、切面或其它层）。
+        let same_file_auth_annotations = files
+            .iter()
+            .find(|(p, _)| p == file)
+            .map(|(_, c)| count_auth_annotations(c))
+            .unwrap_or(0);
+        let file_has_peer_annotations = same_file_auth_annotations > 0;
         let map_line = r.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let (handler, handler_line) = files
             .iter()
@@ -538,6 +563,8 @@ fn missing_permission_candidates(project: &Path, files: &[(String, String)], id:
             "annotations_present": r.get("annotations_present").cloned().unwrap_or(json!([])),
             "annotation_effective_by": r.get("annotation_effective_by").cloned().unwrap_or(Value::Null),
             "global_coverage": cov,
+            "same_file_auth_annotations": same_file_auth_annotations,
+            "file_has_peer_annotations": file_has_peer_annotations,
             "internal_auth_via": r.get("internal_auth_via").cloned().unwrap_or(Value::Null),
             "coverage_caveat": r.get("coverage_caveat").cloned().unwrap_or(Value::Null),
             "evidence": {
@@ -557,9 +584,11 @@ fn missing_permission_candidates(project: &Path, files: &[(String, String)], id:
         "explicitly_permitted_no_annotation" => 3,
         _ => 4,
     };
+    // 排序：分类优先级 -> 类内不对称（同文件已有带注解的其它方法）优先 -> 文件/行。
     items.sort_by_key(|it| {
         (
             rank(it),
+            !it.get("file_has_peer_annotations").and_then(|v| v.as_bool()).unwrap_or(false),
             it.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             it.get("line").and_then(|v| v.as_u64()).unwrap_or(0),
         )
