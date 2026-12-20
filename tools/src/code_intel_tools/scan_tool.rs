@@ -99,6 +99,10 @@ pub fn scan_report(
                 "rule": f.detector,
                 "vuln_type": f.vuln_type,
                 "severity": f.severity,
+                // 证据留痕（2026-12-20）：降档/降级原因随 finding 一起返回，调用方不必回读原始 finding
+                "severity_original": f.severity_original,
+                "severity_downgraded_by": f.severity_downgraded_by,
+                "reasoning_hint": f.reasoning_hint.as_deref().map(|s| s.chars().take(240).collect::<String>()),
                 "confidence": f.confidence,
                 "corroboration": f.corroboration_count,
                 "description": f.description.chars().take(300).collect::<String>(),
@@ -108,9 +112,17 @@ pub fn scan_report(
 
     let mut by_severity: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut by_type: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut by_downgrade: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut downgraded = 0usize;
     for f in kept.iter() {
         *by_severity.entry(f.severity.clone()).or_insert(0) += 1;
         *by_type.entry(f.vuln_type.clone()).or_insert(0) += 1;
+        if f.severity_original.is_some() || !f.severity_downgraded_by.is_empty() {
+            downgraded += 1;
+            for why in f.severity_downgraded_by.iter() {
+                *by_downgrade.entry(why.clone()).or_insert(0) += 1;
+            }
+        }
     }
 
     Ok(json!({
@@ -125,6 +137,8 @@ pub fn scan_report(
         "truncated": truncated,
         "by_severity": by_severity,
         "by_type": by_type,
+        "downgraded": downgraded,
+        "by_downgrade_reason": by_downgrade,
         "findings": items,
         "limits": [
             "规则扫描是候选集，不是判定结论",

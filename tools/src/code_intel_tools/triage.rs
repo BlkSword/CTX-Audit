@@ -198,13 +198,26 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                         scan_count = rep["returned"].as_u64().unwrap_or(0) as usize;
                         for f in rep["findings"].as_array().cloned().unwrap_or_default() {
                             let sev = f["severity"].as_str().unwrap_or("info");
-                            let p = match sev {
+                            let mut p = match sev {
                                 "critical" | "high" => 1u8,
                                 "medium" => 2u8,
                                 _ => 3u8,
                             };
+                            // 已被降档（severity_original 存在，如 vendor 角色降级/字面量 likely_fp）的扫描条目降一档优先级：
+                            // 它们保留在 leads 里带原文，但不应占据 P1 首屏。仅对 high/medium 降一档（critical 已降为 high 的 vendor 规则命中 → P2）。
+                            if f["severity_original"].as_str().is_some() && p < 3 {
+                                p += 1;
+                            }
                             let file = f["file"].as_str().unwrap_or("");
                             let line = f["line"].as_u64().unwrap_or(0);
+                            let has_downgrade = f["severity_original"].as_str().is_some()
+                                || f["severity_downgraded_by"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                            // 降档留痕：原始严重度/降档原因随扫描 lead 一起带出，避免调用方把 info 档当原始结论。
+                            let fact = if let Some(orig) = f["severity_original"].as_str() {
+                                format!("severity={sev}（原 {orig}，降档: {}）· rule={}", f["severity_downgraded_by"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default(), f["rule"].as_str().unwrap_or(""))
+                            } else {
+                                format!("severity={sev} · rule={}", f["rule"].as_str().unwrap_or(""))
+                            };
                             leads.push(json!({
                                 "priority": priority_label(p),
                                 "priority_rank": p,
@@ -214,9 +227,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                                 "file": f["file"].clone(),
                                 "line": f["line"].clone(),
                                 "severity": f["severity"].clone(),
+                                "severity_original": f["severity_original"].clone(),
+                                "severity_downgraded_by": f["severity_downgraded_by"].clone(),
+                                "reasoning_hint": f["reasoning_hint"].clone(),
                                 "rule": f["rule"].clone(),
-                                "fact": format!("severity={sev} · rule={}", f["rule"].as_str().unwrap_or("")),
-                                "why": "规则/污点扫描命中；先看是否已被降档/解释（severity_original、reasoning_hint）",
+                                "fact": fact,
+                                "why": if has_downgrade {
+                                    "规则/污点扫描命中，但已按项目事实降档（见 severity_original / severity_downgraded_by / reasoning_hint）；按原档或 info 参考核实"
+                                } else {
+                                    "规则/污点扫描命中；未降档；核对是否在测试/死代码或已有净化（reasoning_hint）"
+                                },
                                 "refute": format!("ctx-audit scan . --taint --min-severity info  # line {line} of {file}"),
                             }));
                         }
@@ -226,6 +246,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             "after_severity_filter": rep["after_severity_filter"],
                             "by_severity": rep["by_severity"],
                             "by_type": rep["by_type"],
+                            "downgraded": rep["downgraded"],
+                            "by_downgrade_reason": rep["by_downgrade_reason"],
                         });
                     }
                     Err(e) => scan_errors.push(e),
