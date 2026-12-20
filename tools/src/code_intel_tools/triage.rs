@@ -108,6 +108,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let cfg_druid_enabled = config_facts["summary"]["druid_stat_view_enabled"]["value"].as_str() == Some("true");
     let cfg_springdoc_enabled = config_facts["summary"]["springdoc_swagger_enabled"]["value"].as_str() == Some("true");
     let cfg_csrf_disabled = config_facts["summary"]["csrf_enabled"].as_str() == Some("false");
+    let cfg_demo_enabled = config_facts["summary"]["demo_enabled"]["value"].as_str() == Some("true");
+    let cfg_demo_file = config_facts["summary"]["demo_enabled"]["file"].as_str().unwrap_or("").to_string();
+    let cfg_demo_line = config_facts["summary"]["demo_enabled"]["line"].as_u64().unwrap_or(0);
 
     // ── 5) 待看条目汇总 ─────────────────────────────────────────────────────
     // 排序口径（2026-12-20 调整，依据 b25/b26 实测）：
@@ -370,6 +373,23 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "refute": format!("ctx-audit explain-route . /druid/*"),
             }));
         }
+        if summary["demo_enabled"]["value"].as_str() == Some("true") {
+            let (f, l) = cfg_file("demo_enabled");
+            leads.push(json!({
+                "priority": "P3", "priority_rank": 3u8, "source": "config", "evidence_class": "fact",
+                "kind": "demo_enabled",
+                "file": f, "line": l,
+                "fact": "demoEnabled=true（演示开关打开，随包发布）",
+                "linked_leads": linked_demo.clone(),
+                "linked_count": linked_demo.len(),
+                "why": if linked_demo.is_empty() {
+                    "配置事实：demoEnabled=true（演示功能开启）；未发现全文件无注解的 demo/test 控制器（可能已移除或命名不同）"
+                } else {
+                    "配置事实：demoEnabled=true 且有全文件无权限注解的演示/测试控制器（见 linked_leads，如 /test/user/**）：生产环境保持开启时通常仅需登录即可访问（加固/设计遗留）"
+                },
+                "refute": format!("sed -n '{l},{}p' {f}", l + 4),
+            }));
+        }
         if summary["springdoc_swagger_enabled"]["value"].as_str() == Some("true") {
             let (f, l) = cfg_file("springdoc_swagger_enabled");
             leads.push(json!({
@@ -402,10 +422,20 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "priority": "P3", "priority_rank": 3u8, "source": "authz_category", "evidence_class": "fact",
                 "kind": "demo_test_controller_no_annotations",
                 "file": demo[0]["file"].clone(), "line": demo[0]["line"].clone(),
-                "fact": format!("演示/测试控制器 {} 个文件 / {} 个端点：全文件无任何权限注解（路径或命名含 demo/test）", demo_files.len(), demo.len()),
+                "fact": if cfg_demo_enabled {
+                    format!("演示/测试控制器 {} 个文件 / {} 个端点：全文件无任何权限注解（路径或命名含 demo/test）；配置 demoEnabled=true（{}:{}）", demo_files.len(), demo.len(), cfg_demo_file, cfg_demo_line)
+                } else {
+                    format!("演示/测试控制器 {} 个文件 / {} 个端点：全文件无任何权限注解（路径或命名含 demo/test）", demo_files.len(), demo.len())
+                },
                 "linked_leads": demo.clone(),
                 "linked_count": demo.len(),
-                "why": "事实分类：这些端点来自 demo/test 控制器且全文件无权限注解——若生产环境默认随包发布则通常仅需登录（按加固/设计遗留处理），不应与生产控制器缺细粒度权限混为一谈",
+                "config_refs": if cfg_demo_enabled { json!(["demo_enabled"]) } else { json!([]) },
+                "demo_enabled": cfg_demo_enabled,
+                "why": if cfg_demo_enabled {
+                    "事实分类：这些端点来自 demo/test 控制器且全文件无权限注解，且配置 demoEnabled=true（演示开关打开，随包发布）：若生产环境保持开启则通常仅需登录（按加固/设计遗留处理），不应与生产控制器缺细粒度权限混为一谈"
+                } else {
+                    "事实分类：这些端点来自 demo/test 控制器且全文件无权限注解——若生产环境默认随包发布则通常仅需登录（按加固/设计遗留处理），不应与生产控制器缺细粒度权限混为一谈"
+                },
                 "refute": "ctx-audit triage . --limit 0 -o json  # filter source=permission & demo_or_test_controller=true",
             }));
         }

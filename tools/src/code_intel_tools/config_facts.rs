@@ -17,6 +17,7 @@ fn is_interesting_path(path: &str) -> bool {
         || p.contains("statviewservlet")
         || p.contains("webstatfilter.enabled")
         || p.contains("springdoc") || p.contains("swagger") || p.contains("knife4j")
+        || p.ends_with("demoenabled") || p == "demoenabled" || p.ends_with("demo-enabled")
 }
 
 /// 读一个文件：支持 YAML 缩进路径与 properties 点路径；返回 (line, dotted_path, value)。
@@ -114,6 +115,7 @@ pub fn project_config_facts(project: &Path) -> Value {
     let druid_login = found.iter().find(|(_, _, p, _)| p.to_ascii_lowercase().contains("statviewservlet") && p.to_ascii_lowercase().contains("login-username")).map(|(f, l, _, v)| json!({"file": f, "line": l, "value": v}));
     let druid_allow = found.iter().find(|(_, _, p, _)| p.to_ascii_lowercase().contains("statviewservlet") && p.to_ascii_lowercase().ends_with(".allow")).map(|(f, l, _, v)| json!({"file": f, "line": l, "value": v}));
     let springdoc_swagger_enabled = found.iter().find(|(_, _, p, _)| { let lp = p.to_ascii_lowercase(); lp.contains("springdoc") && lp.contains("swagger") && lp.ends_with("enabled") }).map(|(f, l, _, v)| json!({"file": f, "line": l, "value": v}));
+    let demo_enabled = found.iter().find(|(_, _, p, _)| { let lp = p.to_ascii_lowercase(); lp == "demoenabled" || lp.ends_with(".demoenabled") || lp.ends_with(".demo-enabled") }).map(|(f, l, _, v)| json!({"file": f, "line": l, "value": v}));
     json!({
         "schema": "project-config-facts/v1",
         "files_scanned": files_scanned,
@@ -126,6 +128,7 @@ pub fn project_config_facts(project: &Path) -> Value {
             "druid_login_username": druid_login,
             "druid_allow": druid_allow,
             "springdoc_swagger_enabled": springdoc_swagger_enabled,
+            "demo_enabled": demo_enabled,
         },
         "note": "只报读到的配置事实（application*/bootstrap* 的 yml/yaml/properties）；不判断‘是否安全’，须结合端点覆盖与模板/规则证据读。值保持原文。",
     })
