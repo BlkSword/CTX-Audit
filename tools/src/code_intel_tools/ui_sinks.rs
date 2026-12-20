@@ -325,6 +325,27 @@ fn scan_line(line: &str, in_script: bool, mustache_ok: bool) -> Vec<(String, Str
                 }
             }
         }
+        // JS 拼接 HTML 标签里的属性值（RY-03 的 index.js:317 iframe src 形态）：
+        //   '<iframe ... src="' + dataUrl + '" ...>'
+        // 在脚本区出现 `src="' +`/`src='" +`/`href="' +`/`href='" +` 之类的“属性引号 + 拼接 + 变量”
+        // 且该行含 HTML 标签字面量 → url_binding（html_attr_concat）。
+        {
+            let attr_concat_pairs = [
+                ("src=\"' +", "src"), ("src='\" +", "src"),
+                ("src=\"'", "src"), ("src='\"", "src"),
+                ("href=\"' +", "href"), ("href='\" +", "href"),
+                ("href=\"'", "href"), ("href='\"", "href"),
+                ("action=\"' +", "action"), ("action='\" +", "action"),
+                ("data-url=\"' +", "data-url"), ("data-id=\"' +", "data-id"),
+            ];
+            let html_literal = line.contains("'<") || line.contains("\"<") || line.contains("`<");
+            if html_literal {
+                if attr_concat_pairs.iter().any(|(pat, _)| line.contains(pat)) {
+                    let expr = line.trim().chars().take(160).collect::<String>();
+                    out.push(("url_binding".to_string(), "html_attr_concat".to_string(), expr, "js_html_attr_concat".to_string()));
+                }
+            }
+        }
     }
 
     // JSX 花括号属性：href={x} / src={x}（仅在非脚本区或 JSX 文件里出现）
@@ -402,6 +423,16 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                 // 候选整文件误标 sanitized）。弱守卫不杀候选，只降为 heuristic 并留 caveat。
                 let strong_guard = expr_guard;
                 let weak_file_guard = !expr_guard && file_guard.is_some();
+                // URL scheme 语义（2026-12-20）：动态 URL 绑定（th:href/th:src/:href/html_attr_concat 等）引用
+                // url/target/href/src 类字段、表达式内又不见 scheme 白名单（startsWith/new URL/http(s)/…）时，
+                // 文件级 escapeHtml 等 HTML 转义**不改变 javascript:/data: 协议**——弱守卫不能把它降 heuristic。
+                // 判据只看表达式（避免 index.html 里静态 `href="http://doc…"` 误当守卫）。
+                let url_scheme_unbounded = kind == "url_binding" && {
+                    let e = expr.as_str();
+                    let url_field = ["url", "Url", "URL", "target", "href", "src", "link", "Link", "redirect", "url("].iter().any(|k| e.contains(k));
+                    let scheme_guard = ["startsWith", "http://", "https://", "new URL", "URL(", "isSafeUrl", "sanitizeUrl", "allowSchemes"].iter().any(|k| e.contains(k));
+                    url_field && !scheme_guard
+                };
                 let guard = expr_guard || weak_file_guard;
                 let guard_scope = if expr_guard {
                     "expression"
@@ -414,6 +445,9 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                     ("heuristic", Value::Null, "literal")
                 } else if strong_guard {
                     ("heuristic", json!("guard"), "sanitized")
+                } else if url_scheme_unbounded {
+                    // 文件级弱守卫（escapeHtml 等）不改变 URL 协议 → 仍 structural，并写明原因。
+                    ("structural", Value::Null, "url_scheme_unbounded")
                 } else if weak_file_guard {
                     ("heuristic", Value::Null, "file_level_guard_not_dominated")
                 } else {
@@ -432,8 +466,9 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                     "sink": sink,
                     "context": ctx,
                     "expr": expr.chars().take(160).collect::<String>(),
-                    "controllability": if literal { "literal" } else { "template_binding" },
-                    "guard": { "present": guard, "kind": file_guard.unwrap_or(""), "scope": guard_scope, "dominates": strong_guard },
+                    "controllability": if literal { "literal" } else if url_scheme_unbounded { "url_scheme_unbounded" } else { "template_binding" },
+                    "url_scheme_unbounded": url_scheme_unbounded,
+                    "guard": { "present": guard, "kind": file_guard.unwrap_or(""), "scope": guard_scope, "dominates": strong_guard, "scheme_normalized": url_scheme_unbounded },
                     "evidence": {
                         "passed": if literal { vec!["locus"] } else if strong_guard { vec!["locus"] } else { vec!["locus", "control"] },
                         "killed_at": killed_at,

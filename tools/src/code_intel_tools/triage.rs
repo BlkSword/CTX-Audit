@@ -218,6 +218,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             // js_sprintf_html / js_attr_concat：新捕获的 JS 模板拼接族（RY-04 形态），但 RuoYi 实测
             // 结构性 20 条会把两条真实 XSS 挤出首屏（b50：view.html:48→T010、notice.html:111→T009）。
             // 统一留在 P2（structural），待人工/证据进一步收敛；P1 只留“已确认口径”的强形态。
+            // RY-03：动态 URL 绑定（th:href/th:src/html_attr_concat）引用 url/target 字段且无 scheme 白名单 →
+            // 文件级 escapeHtml 弱守卫不改变协议 → 结构性（ui 侧已升 structural）；triage P1 仅对“表达式为 URL 字段直绑”
+            // 的 structural 放 P1，其余（如静态形象/验证码）保持 P2/P3。
+            "th:href" | "th:src" | ":href" | ":src" | "html_attr_concat" if it["url_scheme_unbounded"].as_bool() == Some(true) && tier == "structural" => true,
             "sprintf" | "attr_concat" => false,
             "onclick" | "onerror" if context == "js_string_concat" => {
                 // JS 字符串拼接内联事件（RY-02 形态）：只有引用“文本型字段”（title/name/content/msg 等）才算
@@ -257,6 +261,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "sink": it["sink"].clone(),
             "context": it["context"].clone(),
             "expr": truncate_str(it["expr"].as_str().unwrap_or(""), 140),
+            // url_binding：动态 URL 绑定（th:href/th:src/:href 等）。若表达式引用 url/target/redirect/link 等字段
+            // 且未见 scheme 白名单校验（http/https/javascript: 判定、startsWith、URL 解析等）→ 标注潜在 scheme 注入（javascript:/data:）。
+            "url_scheme_unbounded": it["url_scheme_unbounded"].as_bool().unwrap_or(false),
+            "url_scheme_control_unproven": if kind == "url_binding" { let e = it["expr"].as_str().unwrap_or(""); let url_field = ["url", "Url", "target", "href", "src", "link", "Link", "redirect"].iter().any(|k| e.contains(k)); let scheme_guard = ["startsWith", "http://", "https://", "new URL", "URL(", "isSafeUrl", "sanitizeUrl", "allowSchemes"].iter().any(|k| e.contains(k)); url_field && !scheme_guard } else { false },
             "xss_filter_excluded": xss_excluded,
             "config_refs": if xss_excluded { json!(["xss_filter_excludes_path"]) } else { json!([]) },
             "fact": if xss_excluded {
@@ -272,6 +280,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "JS sprintf/format 把数据填入 HTML 标签（%s 占位）：不做 HTML 转义 → 结构性 XSS（RY-04 形态，需人工确认字段来源/转义）"
             } else if kind == "xss" && strong_xss_sink && context == "js_attr_concat" {
                 "JS 属性值拼接（class/css/href 等）且 RHS 引用数据：可闭合属性逃逸 → 属性注入 XSS（需人工确认字段来源/转义）"
+            } else if kind == "url_binding" {
+                if it["url_scheme_unbounded"].as_bool() == Some(true) && tier == "structural" {
+                    "动态 URL 绑定引用 url/target 类字段且未见协议白名单：文件级 escapeHtml 只做 HTML 转义、不改变 javascript:/data: 协议（结构性 URL scheme 注入候选）"
+                } else if context == "js_html_attr_concat" {
+                    "JS 拼接 HTML 属性值（iframe src/href 等）且属性值来自拼接变量：可闭合引号注入属性 → 需核对 URL 来源与协议白名单（javascript:/data:）"
+                } else {
+                    "动态 URL 绑定（th:href/th:src/:href 等）：需核对 URL 是否来自可写数据且未做协议白名单（javascript:/data: 可执行脚本）；模板引擎对链接表达式的转义/拦截因版本而异"
+                }
             } else if kind == "xss" && strong_xss_sink {
                 "非转义输出型强汇（th:utext/v-html 等）：模板不会自动转义，优先核对数据来源与写入权限"
             } else if kind == "xss" && context == "js_sprintf_html" {
