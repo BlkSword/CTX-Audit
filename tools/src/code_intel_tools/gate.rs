@@ -74,6 +74,9 @@ struct Snapshot {
     linked_sinks: BTreeSet<(String, String)>,
     indirect_sinks: BTreeSet<(String, String)>,
     auth_patterns: BTreeMap<String, AuthPatterns>,
+    /// 每条路由的方法级注解投影（"METHOD route" → {annotation_state, classification, ...}）；旧缓存反序列化缺失时为空。
+    #[serde(default)]
+    route_annotations: BTreeMap<String, Value>,
     chain_count: usize,
     shown_count: usize,
 }
@@ -187,6 +190,8 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
         file_hash.insert(p.clone(), fnv64(c));
     }
     let auth_patterns = extract_auth_patterns(&loaded.files);
+    // 方法级注解状态投影（与 authz permission_candidates 同源）：供 PR 闸门识别“注解被移除/新增”
+    let route_annotations = super::routes::route_annotation_states(root, &loaded.files, &id);
 
     Ok(Snapshot {
         file_hash,
@@ -198,6 +203,7 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
         linked_sinks,
         indirect_sinks,
         auth_patterns,
+        route_annotations,
         chain_count: chains.len(),
         shown_count: chains
             .iter()
@@ -387,6 +393,53 @@ fn diff_fields(
                     format!("{} {} -> {}", key, blabel, label),
                     json!({"route": key, "entry": info, "base_auth": blabel, "head_auth": label}),
                 ));
+            }
+            // 方法级注解变化（与 authz permission_candidates/explain-route 同源）：
+            // base 有生效权限注解、head 缺失 → 记为 warn（不 block：可能改由全局门/切面/helper 接管，需人工确认）；
+            // base 无、head 有 → info（鉴权加固）。旧缓存无 route_annotations 时不判（避免误报）。
+            let bann = base.route_annotations.get(key);
+            let hann = head.route_annotations.get(key);
+            if let (Some(ba), Some(ha)) = (bann, hann) {
+                let bstate = ba["annotation_state"].as_str().unwrap_or("unknown");
+                let hstate = ha["annotation_state"].as_str().unwrap_or("unknown");
+                let bclass = ba["classification"].as_str().unwrap_or("");
+                let hclass = ha["classification"].as_str().unwrap_or("");
+                if bstate == "covered" && hstate == "absent" {
+                    verdicts.push(verdict(
+                        "annotation_regression",
+                        "warn",
+                        "既有入口：方法级权限注解从有到无",
+                        format!("{} annotation covered -> absent（base {} / head {}）", key, bclass, hclass),
+                        json!({"route": key, "entry": info, "base_annotation": ba, "head_annotation": ha}),
+                    ));
+                } else if bstate != "covered" && hstate == "covered" {
+                    verdicts.push(verdict(
+                        "annotation_added",
+                        "info",
+                        "既有入口：新增方法级权限注解",
+                        format!("{} annotation {} -> covered（{}）", key, bstate, ha["annotations_present"]),
+                        json!({"route": key, "entry": info, "base_annotation": ba, "head_annotation": ha}),
+                    ));
+                } else if bclass == "covered_by_global_config_no_annotation"
+                    && hclass == "covered_by_global_config_no_annotation"
+                    && bstate == "absent" && hstate == "absent"
+                {
+                    // 不变项不产 verdict；仅当注解“存在但无消费者”变化时提示
+                }
+            }
+            // 注解存在但无消费者新出现（写了注解但没生效消费者）→ warn 供确认消费者是否被删
+            if let (Some(ba), Some(ha)) = (base.route_annotations.get(key), head.route_annotations.get(key)) {
+                let bstate = ba["annotation_state"].as_str().unwrap_or("unknown");
+                let hstate = ha["annotation_state"].as_str().unwrap_or("unknown");
+                if bstate != "present_without_consumer" && hstate == "present_without_consumer" {
+                    verdicts.push(verdict(
+                        "annotation_consumer_missing",
+                        "warn",
+                        "既有入口：写了权限注解但未找到生效消费者",
+                        format!("{} {} -> present_without_consumer（{}）", key, bstate, ha["annotations_present"]),
+                        json!({"route": key, "entry": info, "base_annotation": ba, "head_annotation": ha}),
+                    ));
+                }
             }
         }
     }
@@ -641,6 +694,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
         file_hash.insert(p.clone(), fnv64(c));
     }
     let auth_patterns = extract_auth_patterns(&loaded.files);
+    let route_annotations = super::routes::route_annotation_states(root, &loaded.files, &id);
     let chain_count = 0usize;
     let shown_count = shown_sinks.len();
     Ok(Snapshot {
@@ -653,6 +707,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
         linked_sinks,
         indirect_sinks,
         auth_patterns,
+        route_annotations,
         chain_count,
         shown_count,
     })
@@ -660,7 +715,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
 
 fn tree_key(file_hash: &BTreeMap<String, u64>) -> u64 {
     // 版本盐：快照结构/判定规则变化时让旧缓存失效
-    let mut acc: u64 = fnv64("gate-snapshot-v3");
+    let mut acc: u64 = fnv64("gate-snapshot-v4");
     let mut items: Vec<(&String, &u64)> = file_hash.iter().collect();
     items.sort();
     for (p, h) in items {

@@ -1801,3 +1801,52 @@ pub(crate) fn next_app_router_routes(path: &str, content: &str) -> Vec<Value> {
     }
     out
 }
+
+/// 端点表的“方法级注解状态”投影（gate/triage 复用）：key = "METHOD route"（route 为主路由），
+/// value = {annotation_state, annotations_present, annotation_effective_by, global_coverage, classification, file, line}。
+/// 仅 method scope 且非 not_an_endpoint；判定与 authz `permission_candidates` 同源（同一 compute_routes）。
+pub(crate) fn route_annotation_states(
+    project: &std::path::Path,
+    files: &[(String, String)],
+    id: &str,
+) -> BTreeMap<String, serde_json::Value> {
+    let filter = RouteFilter::default();
+    let table = compute_routes(project, files, id, false, &filter, false);
+    let all = table.data.get("routes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for r in all.iter() {
+        if r.get("scope").and_then(|v| v.as_str()) != Some("method") {
+            continue;
+        }
+        if r.get("not_an_endpoint").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let state = r.get("annotation_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let cov = r.get("global_coverage").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let covered = matches!(cov, "covered_by_global_config" | "covered_by_middleware" | "covered_by_internal_auth" | "covered_by_annotation");
+        let classification = if state == "present_without_consumer" {
+            "annotation_without_consumer"
+        } else if covered {
+            "covered_by_global_config_no_annotation"
+        } else if cov == "permitted_by_global_config" {
+            "explicitly_permitted_no_annotation"
+        } else {
+            "no_global_guard_no_annotation"
+        };
+        // 路由表里 third-party 端点 `route` 带 `/**` 等；key 与 gate entries（"METHOD route"）对齐。
+        let method = r.get("http_method").and_then(|v| v.as_str()).unwrap_or("ANY");
+        let route = r.get("route").and_then(|v| v.as_str()).unwrap_or("");
+        let key = format!("{method} {route}");
+        out.insert(key, json!({
+            "annotation_state": state,
+            "annotations_present": r.get("annotations_present").cloned().unwrap_or(json!([])),
+            "annotation_effective_by": r.get("annotation_effective_by").cloned().unwrap_or(Value::Null),
+            "global_coverage": cov,
+            "classification": classification,
+            "file": r.get("file").cloned().unwrap_or(Value::Null),
+            "line": r.get("line").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    out
+}
+
