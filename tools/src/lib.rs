@@ -55,7 +55,7 @@ pub use code_intel_tools::gate::suggest_waivers;
 pub use code_intel_tools::authz::authz_candidates_report;
 pub use code_intel_tools::drift::drift_signals_report;
 pub use code_intel_tools::ui_sinks::ui_candidates_report;
-pub use code_intel_tools::triage::{audit_triage_report, triage_markdown};
+pub use code_intel_tools::triage::{audit_triage_report, evaluate_triage_truth, triage_markdown};
 pub use code_intel_tools::workflow::{audit_workflow_report, WorkflowOptions};
 pub use code_intel_tools::poc::poc_package_report;
 pub use code_intel_tools::autopilot::{autopilot_report, AutopilotOptions};

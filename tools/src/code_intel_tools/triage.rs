@@ -599,6 +599,70 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     Ok(out)
 }
 
+
+/// 用已知真值（历史审计 findings，`audit-truth/v1`）评估 triage 的召回/精度（评测闭环，不是 CI）。
+/// truth: `{schema, findings:[{id,title?,match_any:[substr,...]}]}`；lead 的 JSON（file/route/fact/kind/...）
+/// 任一 match_any 子串命中即算该 finding 被覆盖。输出 per-finding 命中明细与汇总 recall/precision。
+pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
+    let leads = data["leads"].as_array().cloned().unwrap_or_default();
+    let truth_items = truth["findings"].as_array().cloned().unwrap_or_default();
+    let lead_blob = |l: &Value| -> String {
+        let mut s = String::new();
+        for k in ["file", "route", "fact", "kind", "why", "sink", "handler", "expr", "severity", "evidence_class", "classification"] {
+            if let Some(v) = l.get(k).and_then(|x| x.as_str()) { s.push_str(v); s.push(' '); }
+        }
+        s
+    };
+    let mut per_finding: Vec<Value> = Vec::new();
+    let mut matched_count = 0usize;
+    let mut in_returned_count = 0usize;
+    let mut any_truth_lead_ids: std::collections::BTreeSet<String> = Default::default();
+    let mut matched_sources: std::collections::BTreeMap<String, usize> = Default::default();
+    for t in truth_items.iter() {
+        let tid = t["id"].as_str().unwrap_or("");
+        let pats: Vec<String> = t["match_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        let mut hits: Vec<Value> = Vec::new();
+        for (i, l) in leads.iter().enumerate() {
+            let blob = lead_blob(l);
+            if pats.iter().any(|p| blob.contains(p.as_str())) {
+                any_truth_lead_ids.insert(l["id"].as_str().unwrap_or("").to_string());
+                let _ = i;
+                *matched_sources.entry(l["source"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+                hits.push(json!({"triage_id": l["id"], "priority": l["priority"], "source": l["source"], "kind": l["kind"], "evidence_class": l["evidence_class"], "file": l["file"], "line": l["line"], "route": l["route"]}));
+            }
+        }
+        // best priority = 最小 P 数字
+        let best = hits.iter().filter_map(|h| h["priority"].as_str()).min().map(|s| s.to_string());
+        let matched = !hits.is_empty();
+        if matched { matched_count += 1; }
+        if hits.iter().any(|h| h["triage_id"].as_str().map(|s| s.starts_with('T')).unwrap_or(false)) { in_returned_count += 1; }
+        let mut m: std::collections::BTreeMap<String, usize> = Default::default();
+        for h in hits.iter() { *m.entry(h["source"].as_str().unwrap_or("?").to_string()).or_default() += 1; }
+        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "best_priority": best, "matched_by_sources": m,
+            "hits": hits, "match_any": pats}));
+    }
+    let total = truth_items.len();
+    let returned = leads.len();
+    let precision = if returned > 0 { (any_truth_lead_ids.len() as f64) / (returned as f64) } else { 0.0 };
+    let recall = if total > 0 { (matched_count as f64) / (total as f64) } else { 0.0 };
+    json!({
+        "schema": "triage-truth-eval/v1",
+        "truth_target": truth["target"].clone(),
+        "truth_findings": total,
+        "leads_returned": returned,
+        "leads_total": data["counts"]["leads_total"].clone(),
+        "matched_findings": matched_count,
+        "matched_in_returned": in_returned_count,
+        "missed": total.saturating_sub(matched_count),
+        "recall": format!("{:.2}", recall).parse::<f64>().unwrap_or(0.0),
+        "returned_leads_matching_truth": any_truth_lead_ids.len(),
+        "returned_precision_against_truth": format!("{:.2}", precision).parse::<f64>().unwrap_or(0.0),
+        "matched_lead_sources": matched_sources,
+        "per_finding": per_finding,
+        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
+    })
+}
+
 /// Markdown 版分诊板（人读；与 JSON 同源）。
 pub fn triage_markdown(v: &Value) -> String {
     let mut s = String::new();

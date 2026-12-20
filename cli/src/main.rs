@@ -739,6 +739,10 @@ enum Commands {
         #[arg(long)]
         scan: Option<String>,
 
+        /// 可选：给已知真值 findings JSON（audit-truth/v1），输出 triage 的 recall/precision 评估（`evaluate_triage_truth`）
+        #[arg(long = "truth-file")]
+        truth_file: Option<String>,
+
         /// 输出格式 (json, md)
         #[arg(short = 'o', long = "output", default_value = "json")]
         output: String,
@@ -1192,8 +1196,8 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,
-        Commands::Triage { path, limit, scan, output } => {
-            commands::triage::execute(path, limit, scan, output).await
+        Commands::Triage { path, limit, scan, truth_file, output } => {
+            commands::triage::execute(path, limit, scan, truth_file, output).await
         }
         Commands::Authz { path, limit, output } => commands::authz::execute(path, limit, output).await,
         Commands::DriftSignals { base, head, limit, output } => {
