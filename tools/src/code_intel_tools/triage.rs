@@ -69,6 +69,23 @@ fn is_state_changing_method(m: &str) -> bool {
     matches!(m.to_ascii_uppercase().as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
 }
 
+/// 候选链在漏斗被淘汰后“距 confirmed 还缺什么”的一句话说明（按 killed_at 分档）。
+/// confirmed 需全过且 controllability_basis=param_def_use、符号解析非 local_wrapper；
+/// 这些是证据条件，不是阈值——把启发式直接叫 confirmed 会变成误报。
+fn chain_missing_hint(killed: &str) -> &'static str {
+    match killed {
+        "control" => "可控性未到参数级：需要入口参数 def-use 到汇（controllability=parameter_mapped）；当前仅名字级 request_sourced/unknown",
+        "argument" => "汇目标参数是常量（如固定 header/固定文件名）；即便入口可控也不可注入",
+        "reach" => "入口→汇的调用边证据不足（推断边过多或链不完整）",
+        "guard" => "存在阻断/相关守卫，或守卫支配关系未排除",
+        "grammar" => "载荷语法被固定模板/安全写法杀死",
+        "symbol" => "汇符号无法解析（unknown）",
+        "locus" => "未定位到入口/汇所在函数（无入口或死代码）",
+        "" => "全部证据级已通过；仍需人工/动态确认",
+        _ => "被漏斗某一级淘汰，仅作线索",
+    }
+}
+
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
     // --scan 时上限放宽到 800（默认 400；limit=0 仍 200），因为 scan 档会加数百条 leads，
@@ -333,6 +350,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "score": c["score"].clone(),
             "fact": format!("tier={tier} · killed_at={killed} · entry_auth={} · ctrl={}", entry["auth"].as_str().unwrap_or("unknown"), c["controllability"].as_str().unwrap_or("unknown")),
             "why": if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
+            // 距 confirmed 缺什么（按 killed_at / 证据字段）；让读者知道“升档还差哪一步”而不是只看 tier。
+            "missing_for_confirmed": if tier == "confirmed" { "无（已 confirmed 需人工/动态终验）" } else if killed.is_empty() { chain_missing_hint("") } else { chain_missing_hint(killed) },
+            "tier_basis": ev["tier_basis"].clone(),
+            "symbol_resolution": ev["symbol_resolution"].clone(),
+            "entry_kind": entry["entry_kind"].clone(),
+            "entry_is_callback": entry["route"].as_str().map(|r| r.starts_with("callback:")).unwrap_or(false),
             "refute": format!("ctx-audit chain . --id {chain_id}"),
             "evidence": ev.clone(),
             "entry_auth_annotation": entry["entry_auth_annotation"].clone(),
@@ -631,7 +654,20 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "note": "方法级未读到生效鉴权/权限注解的事实（annotation_state=absent/present_without_consumer）；缺注解≠无鉴权，须结合 global_coverage 与业务权限归属读",
             },
             "ui": { "candidates": ui["candidates"].clone(), "by_kind": ui["by_kind"].clone(), "by_tier": ui["by_tier"].clone() },
-            "chains": { "funnel": chain_funnel, "total": chains.len() },
+            "chains": {
+                "funnel": chain_funnel,
+                "total": chains.len(),
+                // 距 confirmed 的阻塞分布（tier 证据字段派生；明确 confirmed 需要的额外条件）：
+                // confirmed 需 control_ok + controllability_basis=param_def_use + 全漏斗通过 + 非 local_wrapper。
+                "confirmed_requirements": ["locus", "symbol", "reach", "guard", "control=parameter_mapped", "!argument_constant", "!grammar_safe", "symbol_resolution!=local_wrapper", "entry 明确（route 非 callback: 伪入口）"],
+                "by_tier": chain_funnel["by_tier"].clone(),
+                "killed_at": chain_funnel["killed_at"].clone(),
+                "confirmed_blockers": {
+                    "named_controllability": chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use")).count(),
+                    "no_entry_or_callback_entry": chains.iter().filter(|c| c["entry"].is_null() || c["entry"]["route"].as_str().map(|r| r.starts_with("callback:")).unwrap_or(false)).count(),
+                    "structural_but_not_confirmed": chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("structural")).count(),
+                },
+            },
             "config": config_facts,
             "scan": scan_opt,
             "scan_errors": scan_errors,
