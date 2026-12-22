@@ -764,6 +764,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         *by_source.entry(l["source"].as_str().unwrap_or("").to_string()).or_default() += 1;
         *by_priority.entry(l["priority"].as_str().unwrap_or("P3").to_string()).or_default() += 1;
     }
+    // 未截断前的全量互指计数（facts 里的数不应随 returned 上限缩小；b73 实测 returned=100 时 facts/表头仍应报全量）。
+    let full_ui_linked = leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count();
+    let full_perm_rendering = leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count();
     let returned = cap.min(leads.len());
     leads.truncate(returned);
     for (i, l) in leads.iter_mut().enumerate() {
@@ -807,12 +810,15 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "by_kind": ui["by_kind"].clone(),
                 "by_tier": ui["by_tier"].clone(),
                 // 模板 XSS 候选 → 控制器视图渲染链接（保守启发式：控制器文件含目录字面量+视图名字面量）。
+                "template_render_linked_candidates_total": full_ui_linked,
                 "template_render_linked_candidates": leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count(),
                 "template_render_linked_files": template_links.len(),
             },
             // 反向互指：缺权限注解的端点中，有多少个（经 render_links）渲染了带结构性 XSS 候选的模板。
             "xref": {
-                "permission_leads_rendering_xss_templates": leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count(),
+                "permission_leads_rendering_xss_templates_total_count": full_perm_rendering,
+                "permission_leads_rendering_xss_templates_returned_count": leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count(),
+                "permission_leads_rendering_xss_templates": full_perm_rendering,
                 "permission_leads_rendering_xss_templates_total": by_source.get("permission").copied().unwrap_or(0),
                 "routes_with_xss_templates": route_to_xss_templates.len(),
                 "note": "permission lead 的 renders_xss_template / rendered_xss_templates 来自 ui 模板候选的 render_links 反向索引（启发式链接；结构性 XSS 候选取 tier=structural）。三项互指：缺方法级权限注解 + 路由渲染的模板有非转义 XSS 候选 + （如命中）xss.excludes 不覆盖。不是漏洞结论。",
@@ -1019,13 +1025,34 @@ pub fn triage_markdown(v: &Value) -> String {
         pa["by_coverage"],
     ));
     s.push_str(&format!(
-        "- UI: {} {} · 链: {} · leads: {}（返回 {}）\n\n",
+        "- UI: {} {} · 链: {} · leads: {}（返回 {}）\n",
         v["facts"]["ui"]["candidates"].as_u64().unwrap_or(0),
         v["facts"]["ui"]["by_kind"],
         v["facts"]["chains"]["total"].as_u64().unwrap_or(0),
         v["counts"]["leads_total"].as_u64().unwrap_or(0),
         v["counts"]["leads_returned"].as_u64().unwrap_or(0),
     ));
+    // 模板/路由互指（有则显示；旧报告缺字段时跳过，不输出误导性的 0）。
+    // 全量口径优先（template_render_linked_candidates_total），旧报告回退到 candidates。
+    let linked_ui = v["facts"]["ui"]["template_render_linked_candidates_total"].as_u64().or_else(|| v["facts"]["ui"]["template_render_linked_candidates"].as_u64());
+    if let Some(n) = linked_ui {
+        s.push_str(&format!(
+            "- 模板渲染链接: ui 候选 {} 条可挂到控制器视图路由（模板文件 {} 个）\n",
+            n,
+            v["facts"]["ui"]["template_render_linked_files"].as_u64().unwrap_or(0),
+        ));
+    }
+    if let Some(x) = v["facts"]["xref"].as_object() {
+        if let Some(n) = x.get("permission_leads_rendering_xss_templates").and_then(|z| z.as_u64()) {
+            s.push_str(&format!(
+                "- 互指（权限↔模板 XSS）: 缺权限注解端点中 {} / {} 个（经渲染链接）渲染了带结构性 XSS 候选的模板（涉及 {} 条路由）；详见 permission lead 的 `renders_xss_template` / `rendered_xss_templates`\n",
+                n,
+                x.get("permission_leads_rendering_xss_templates_total").and_then(|z| z.as_u64()).unwrap_or(0),
+                x.get("routes_with_xss_templates").and_then(|z| z.as_u64()).unwrap_or(0),
+            ));
+        }
+    }
+    s.push('\n');
     if let Some(sm) = v["facts"]["config"]["summary"].as_object() {
         let mut bits: Vec<String> = Vec::new();
         for (k, val) in sm.iter() {
@@ -1044,7 +1071,32 @@ pub fn triage_markdown(v: &Value) -> String {
         for it in items {
             let loc = format!("{}:{}", it["file"].as_str().unwrap_or(""), it["line"].as_u64().unwrap_or(0));
             let what = it["fact"].as_str().unwrap_or("");
-            let why = it["why"].as_str().unwrap_or("");
+            let mut why = it["why"].as_str().unwrap_or("").to_string();
+            // 互指附注（只在有链接/反向命中时加，不改变列数）：
+            if let Some(links) = it["render_links"].as_array() {
+                if !links.is_empty() {
+                    let bits: Vec<String> = links
+                        .iter()
+                        .take(3)
+                        .map(|l| {
+                            format!(
+                                "{} {} → {}:{}（视图返回行 {}）",
+                                l["method"].as_str().unwrap_or("?"),
+                                l["route"].as_str().unwrap_or("?"),
+                                l["file"].as_str().unwrap_or("").rsplit('/').next().unwrap_or(""),
+                                l["line"].as_u64().unwrap_or(0),
+                                l["view_return_line"].as_u64().unwrap_or(0),
+                            )
+                        })
+                        .collect();
+                    why.push_str(&format!(" \u{3010}模板渲染入口: {}（render_links，启发式）\u{3011}", bits.join("；")));
+                }
+            }
+            if it["renders_xss_template"].as_bool() == Some(true) {
+                let n = it["rendered_xss_template_count"].as_u64().unwrap_or(0);
+                let names: Vec<String> = it["rendered_xss_templates"].as_array().map(|a| a.iter().take(3).map(|t| format!("{}:{}", t["template"].as_str().unwrap_or("").rsplit('/').next().unwrap_or(""), t["line"].as_u64().unwrap_or(0))).collect()).unwrap_or_default();
+                why.push_str(&format!(" \u{3010}该路由渲染的模板有 {} 条结构性 XSS 候选（{}）\u{3011}", n, names.join("、")));
+            }
             let next = it["refute"].as_str().unwrap_or("");
             s.push_str(&format!(
                 "| {} | {} | {} | `{}` | {} | {} | `{}` |\n",
