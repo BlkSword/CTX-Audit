@@ -72,7 +72,7 @@ description: CTX-Audit 审计 skill（v3）。当任务要求对真实项目做�
 |---|---|---|---|---|
 | `get_sanitizer_guards` | 407 | — | — | 无 |
 | `assert_chain_step` | 499 | — | — | 无 |
-| `pr_drift_gate light` | — | — | 872 | `light` |
+| `pr_drift_gate light` | — | — | 872 | `light` `strict_sinks` `strict_annotations` `strict_ui` |
 | `coverage_summary` | 1,005 | 1,057 | 1,821 | **无——最便宜，Phase 0 首选** |
 | `coverage_triage` | 1,008 | 3,345 | 6,303 | `limit` |
 | `trace_params` | 1,183 | — | — | `depth` |
@@ -160,14 +160,14 @@ description: CTX-Audit 审计 skill（v3）。当任务要求对真实项目做�
 | `audit_workflow` | `triage_limit` `chain_limit` `deep_limit` `stop_after` | 五阶段一次跑完，证据 ID 稳定可引用 |
 | `autopilot` | `budget`(1–20) `verify` `poc` | 预算内自主循环，带决策 trace |
 | `poc_package` | `chain_id` 或 `entry_*`+`sink_*` | Mermaid 拓扑 + 请求骨架 + Guard Gap + 修复建议 |
-| `pr_drift_gate` | `base` `head` `light` `strict_sinks` | PR 漂移判决（block 时 exit_code=2） |
+| `pr_drift_gate` | `base` `head` `light` `strict_sinks` `strict_annotations` `strict_ui` | PR 漂移判决（block 时 exit_code=2）；`strict_annotations` 下注解回退/注解消费者缺失也 block，`strict_ui` 下模板/前端 XSS/URL 证据面新增或升级为结构性也 block（默认均 warn） |
 | `report_finding` | `title` `description` `severity` `file_path` `line_number` | **写工具**：登记一条 finding（引擎按写操作分级，只在完整面且非 `--read-only` 时挂载；默认审计预设没有它） |
 | `finish_analysis` | `summary` `findings_count` | **写工具**：结束分析并回执总结（`--read-only` 同样剔除）；结论按 §6 直接输出即可 |
 
 **F. 候选源与静态证据面**
 | 工具 | 关键参数 | 用途 |
 |---|---|---|
-| `scan_code` | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 传统 SAST 候选集 |
+| `scan_code` | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 传统 SAST 候选集；响应自带 `preview_limit`/`previewed`（findings 预览上限与预览条数），`total`/`after_severity_filter`/`returned`/`truncated` 口径同前 |
 | `template_sinks` | `limit`(400；0=全部) | **模板/前端 sink 证据面**：属性、mustache 插值、script 区 sink，按 `evidence.tier` 分层；非逃逸插值才报 XSS；**证据面，不是结论** |
 | `authz_candidates` | `limit`(400；0=全部) | **越权/IDOR 证据面**：路径参数 × 按 id 取对象 × 缺归属线索；`tier=heuristic`，只作人工排查线索 |
 
@@ -182,7 +182,7 @@ description: CTX-Audit 审计 skill（v3）。当任务要求对真实项目做�
 2. **`candidate_chains` 每条约 1.5–2KB。** `limit=5` 约 10KB，`limit=20` 约 27KB。先估再调。
 3. **`audit_brief` 要显式传 `limit`。** 默认 10 在 658 文件项目上是 19KB。
 4. **`verify_payload` 的 `archetype` 参数说明只写了 sql/ssrf，但底层接受 sql/ssrf/path/command/template/deserialize/xss/jndi，并按扩展名分派 Python/Node/Java。** 别被参数描述限制住。
-5. **`scan_code` 的 `by_severity` 是全量统计，`findings` 是截断后的。** 实测 658 文件项目报 `critical: 388, high: 293`，但只返回 20 条——**不要以为一共 20 条**。
+5. **`scan_code` 的 `by_severity` 是全量统计，`findings` 是截断后的。** 实测 658 文件项目报 `critical: 388, high: 293`，但只返回 20 条——**不要以为一共 20 条**。看 `preview_limit`/`previewed` 与 `total`/`after_severity_filter` 的对比即可判断预览被截；若还带 `truncated_by_budget`/`items_removed_by_key`，那是 MCP 64KB 预算的第二层截断（例如 `{"findings":199}` 表示 returned 249 被再删 199 只剩 50 条）。
 6. **`template_sinks` / `authz_candidates` 默认 `limit=400`，`0` 表示全部且不静默截断。** 大项目直接给 0 可能很大，先 `limit=20~50` 看形态。`drift_signals` 的 `limit` 是**每类差异**的样本上限（默认 20），`base` / `head` 必填；相对路径按 project 根解析，路径不存在会直接报 `InvalidArgument`。
 7. **`template_sinks` / `authz_candidates` 都是证据面，不是结论。** 前者按 `evidence.tier` 分层，只对非逃逸插值报 XSS；后者 `tier=heuristic` 只表示“路径参数 + 按 id 查询 + 缺归属线索”的组合，不含角色矩阵/资源归属模型，0 命中不等于无越权。
 

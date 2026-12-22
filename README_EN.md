@@ -79,7 +79,7 @@ Looks only at what this change introduced: "does a previously protected path now
 - **Blocking verdicts**: `new_unauthenticated_route`, `auth_regression`, `auth_config_regression`, `guard_removed`, `dangerous_sink_added`
 - **Info verdicts**: `new_route_covered`, `guard_added`, `new_sink_candidate`
 - Directory comparison and git-ref comparison (`--git <repo>`); exit code 2 on block
-- Waivers (`--allow` / `<head>/.ctx-audit/gate-allow.json`), strict mode (`--strict-sinks`), snapshot cache (`--cache-dir`), light mode (`--light`)
+- Waivers (`--allow` / `<head>/.ctx-audit/gate-allow.json`), strict modes (`--strict-sinks` also blocks new dangerous sinks on covered endpoints; `--strict-annotations` also blocks method-level permission annotation regressions or an annotation whose consumer disappeared; `--strict-ui` also blocks new/raised structural XSS or URL-binding evidence in templates/front-end), snapshot cache (`--cache-dir`), light mode (`--light`)
 - CI integration: workflow example + **composite one-step Action** (downloads the release binary, PR comment, artifact, required check); the PR comment leads with three lines "verdict / reason / evidence" and folds the detail table
 
 ### 2. Endpoint & auth coverage
@@ -205,7 +205,11 @@ ctx-audit autopilot ./myproject --budget 3 -o json
 # 9) PoC packaging (Mermaid + remediation)
 ctx-audit poc ./myproject --chain-id <chain-id> -o md
 
-# 10) MCP server (stdio)
+# 10) Unified triage board: coverage / missing-permission facts + chain/ui/optional scan leads, priority-ranked (no verdicts)
+ctx-audit triage ./myproject --limit 100 -o md
+ctx-audit triage ./myproject --limit 100 --scan taint -o json
+
+# 11) MCP server (stdio)
 ctx-audit mcp
 ```
 
@@ -355,6 +359,8 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ```bash
 ctx-audit gate --base A --head B --allow .ctx-audit/gate-allow.json   # waived -> exit code 0
 ctx-audit gate --base A --head B --strict-sinks                       # also block dangerous sinks on covered endpoints
+ctx-audit gate --base A --head B --strict-annotations                 # also block method-level annotation regressions / missing annotation consumer (default warn)
+ctx-audit gate --base A --head B --strict-ui                          # also block new or tier-raised structural XSS / URL-binding evidence (default warn)
 ```
 
 ### Waiver generator (first-time onboarding)
@@ -390,7 +396,7 @@ Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `fin
 | `template_sinks` | template / front-end sink surface (.vue/.html/.tsx etc.; lightweight template parsing, reports only unescaped interpolation for XSS) |
 | `authz_candidates` | privilege-escalation / IDOR clues (path param × fetch-by-id × missing ownership clue; heuristic, evidence only) |
 | `drift_signals` | candidate-chain signal diff between two source trees (removed / introduced / persisting) |
-| `scan_code` | rule / taint / cross-file scan (mode: rules/taint/deep) |
+| `scan_code` | rule / taint / cross-file scan (mode: rules/taint/deep); reports `total`/`after_severity_filter`/`returned`/`truncated` plus preview limits `preview_limit`/`previewed`; if the 64KB payload budget trims it further, `truncated_by_budget`/`items_removed_by_key` tell how many findings were dropped |
 | `coverage_summary` | coverage summary (ratio, uncovered list, caveats, blindness) |
 | `coverage_triage` | risk-ranked review worklist |
 | `explain_route` | single-route verdict + `--assert` falsifiability |
@@ -401,7 +407,7 @@ Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `fin
 | `candidate_chains` | candidate chain list |
 | `chain_dossier` | single-chain dossier (includes the `payload` verdict) |
 | `assert_chain_step` | chain-step falsification |
-| `pr_drift_gate` | PR drift verdict (base/head/strict/light) |
+| `pr_drift_gate` | PR drift verdict (base/head; optional `light` `strict_sinks` `strict_annotations` `strict_ui`) |
 | `can_reach` | reachability between two points (path + uncertainty) |
 | `slice_between` | on-demand slice along the path |
 | `harness_skeleton` | route / params / guards / curl / MockMvc skeleton |

@@ -770,8 +770,8 @@ enum Commands {
 enum FindingsAction {
     /// 列出所有漏洞
     List {
-        /// 严重程度过滤
-        #[arg(short, long)]
+        /// 严重程度过滤（短参数 -s 已让给 status；severity 仅 --severity）
+        #[arg(long)]
         severity: Option<String>,
 
         /// 状态过滤 (open, fixed, ignored)

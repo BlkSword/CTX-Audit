@@ -69,7 +69,7 @@ CTX-Audit 是**事实引擎**，不是漏洞扫描器：
 - **阻断判决**：`new_unauthenticated_route`、`auth_regression`、`auth_config_regression`、`guard_removed`、`dangerous_sink_added`
 - **信息判决**：`new_route_covered`、`guard_added`、`new_sink_candidate`
 - 支持目录对比与 git ref 对比（`--git <repo>`，自动导出树）；block 时退出码 2
-- 豁免（`--allow` / `<head>/.ctx-audit/gate-allow.json`）、严格模式（`--strict-sinks`）、快照缓存（`--cache-dir`）、轻量模式（`--light`）
+- 豁免（`--allow` / `<head>/.ctx-audit/gate-allow.json`）、严格模式（`--strict-sinks` 受保护接口新增危险汇也阻断；`--strict-annotations` 权限注解回退/注解消费者缺失也阻断；`--strict-ui` 模板/前端 XSS/URL 证据面新增或升级为结构性也阻断）、快照缓存（`--cache-dir`）、轻量模式（`--light`）
 - CI 集成：workflow 示例 + **composite 一键 Action**（下载 release 二进制、PR 评论、artifact、required check）；PR 评论先给"判决/原因/证据"三行，明细表折叠在后
 
 ### 2. 端点与鉴权覆盖
@@ -198,7 +198,11 @@ ctx-audit autopilot ./myproject --budget 3 -o json
 # 9) PoC 工件打包（Mermaid + 修复建议）
 ctx-audit poc ./myproject --chain-id <chain-id> -o md
 
-# 10) MCP server（stdio）
+# 10) 统一分诊板：覆盖/缺权限注解事实 + 链/ui/可选 scan 线索，按优先级排序（不判决）
+ctx-audit triage ./myproject --limit 100 -o md
+ctx-audit triage ./myproject --limit 100 --scan taint -o json
+
+# 11) MCP server（stdio）
 ctx-audit mcp
 ```
 
@@ -348,6 +352,8 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ```bash
 ctx-audit gate --base A --head B --allow .ctx-audit/gate-allow.json   # 豁免 → waived，退出码 0
 ctx-audit gate --base A --head B --strict-sinks                       # 受保护接口新增危险汇也阻断
+ctx-audit gate --base A --head B --strict-annotations                 # 方法级权限注解回退/注解消费者缺失也阻断（默认 warn）
+ctx-audit gate --base A --head B --strict-ui                          # 模板/前端 XSS/URL 证据面新增或升级为结构性也阻断（默认 warn）
 ```
 
 ### 豁免生成器（首次接入）
@@ -386,7 +392,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 | `template_sinks` | 模板/前端 sink 证据面（.vue/.html/.tsx 等；轻量模板解析，只对非逃逸插值报 XSS） |
 | `authz_candidates` | 越权/IDOR 线索（路径参数 × 按 id 查询 × 未见归属线索；启发式，只给证据） |
 | `drift_signals` | 两棵源码树的候选链信号差异（removed / introduced / persisting） |
-| `scan_code` | 规则/污点/跨文件扫描（mode: rules/taint/deep） |
+| `scan_code` | 规则/污点/跨文件扫描（mode: rules/taint/deep）；返回 `total`/`after_severity_filter`/`returned`/`truncated` 与预览口径 `preview_limit`/`previewed`；被 64KB 预算再截断时带 `truncated_by_budget`/`items_removed_by_key` |
 | `coverage_summary` | 鉴权覆盖汇总（比例、未覆盖列表、caveat） |
 | `coverage_triage` | 待审队列（按风险排序） |
 | `explain_route` | 单条端点判定 + `--assert` 可证伪 |
@@ -397,7 +403,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 | `candidate_chains` | 候选链列表 |
 | `chain_dossier` | 单链链档（含 `payload` 判定） |
 | `assert_chain_step` | 链步骤证伪 |
-| `pr_drift_gate` | PR 漂移判决（base/head/strict/light） |
+| `pr_drift_gate` | PR 漂移判决（base/head；可选 `light` `strict_sinks` `strict_annotations` `strict_ui`） |
 | `can_reach` | 两点可达性（路径 + 不确定性） |
 | `slice_between` | 沿路径按需切片 |
 | `harness_skeleton` | 路由/参数/守卫/curl/MockMvc 骨架 |

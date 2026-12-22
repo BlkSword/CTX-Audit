@@ -325,13 +325,15 @@ tools in the base/write table); the 2 write tools are listed there too for a com
 | `audit_workflow` | — | `triage_limit` `chain_limit` `deep_limit` `stop_after` | 10–18KB |
 | `autopilot` | — | `budget`(1–20) `verify` `poc` | ~3.3KB |
 | `poc_package` | `chain_id` or `entry_*`+`sink_*` | — | ~3.7KB |
-| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` | 0.9KB+ |
+| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` `strict_annotations` `strict_ui` | 0.9KB+ |
 
 **F. Candidate source**
 
 | Tool | Required | Optional | Typical size |
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, cap 500) | 1–23KB |
+
+`scan_code` also reports `preview_limit` / `previewed` next to `total` / `after_severity_filter` / `returned` / `truncated`, so a findings preview is distinguishable from total output. `pr_drift_gate` keeps `strict_sinks`; `strict_annotations` upgrades annotation regressions and `annotation_consumer_missing` from warn to block, `strict_ui` upgrades UI XSS / URL-binding evidence additions or tier raises from warn to block (all default to warn).
 
 **G. Evidence and drift surfaces**
 

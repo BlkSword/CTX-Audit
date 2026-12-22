@@ -301,13 +301,15 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 | `audit_workflow` | — | `triage_limit` `chain_limit` `deep_limit` `stop_after` | 10–18KB |
 | `autopilot` | — | `budget`(1–20) `verify` `poc` | ~3.3KB |
 | `poc_package` | `chain_id` 或 `entry_*`+`sink_*` | — | ~3.7KB |
-| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` | 0.9KB+ |
+| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` `strict_annotations` `strict_ui` | 0.9KB+ |
 
 **F. 候选源**
 
 | 工具 | 必填 | 可选 | 典型成本 |
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 1–23KB |
+
+`scan_code` 同时返回 `preview_limit` / `previewed`（与 `total` / `after_severity_filter` / `returned` / `truncated` 并列），可区分 findings 预览与全量；`pr_drift_gate` 保留 `strict_sinks`，新增 `strict_annotations`（注解回退/注解消费者缺失升 block）与 `strict_ui`（模板/前端 XSS、URL 绑定证据面新增或升级为结构性升 block），默认均为 warn。
 
 **G. 证据面与版本归因面**
 
