@@ -674,8 +674,12 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let truth_items = truth["findings"].as_array().cloned().unwrap_or_default();
     let lead_blob = |l: &Value| -> String {
         let mut s = String::new();
-        for k in ["file", "route", "fact", "kind", "why", "sink", "handler", "expr", "severity", "evidence_class", "classification"] {
+        for k in ["file", "route", "fact", "kind", "why", "sink", "handler", "expr", "severity", "evidence_class", "classification", "context"] {
             if let Some(v) = l.get(k).and_then(|x| x.as_str()) { s.push_str(v); s.push(' '); }
+        }
+        // 布尔/数值特征也进 blob（如 ui lead 的 url_scheme_unbounded=true），供 match_strong_all 精确收窄强模式。
+        if l.get("url_scheme_unbounded").and_then(|v| v.as_bool()) == Some(true) {
+            s.push_str(" url_scheme_unbounded ");
         }
         s
     };
@@ -689,23 +693,46 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let mut any_truth_lead_ids: std::collections::BTreeSet<String> = Default::default();
     let mut any_strong_lead_ids: std::collections::BTreeSet<String> = Default::default();
     let mut matched_sources: std::collections::BTreeMap<String, usize> = Default::default();
+    // 每个 finding 的独立强证据集合（lead id 去重）→ per_finding.strong_evidence_lead_ids / strong_evidence_count。
+    let mut strong_evidence_all: std::collections::BTreeSet<String> = Default::default();
     for t in truth_items.iter() {
         let tid = t["id"].as_str().unwrap_or("");
         let pats: Vec<String> = t["match_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
         let strong_pats: Vec<String> = t["match_strong_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
-        // 有 match_strong_any 字段（即使空数组）→ 按强模式判定；无该字段（旧真值）→ 全部按强计（兼容）。
-        let has_strong_spec = t.get("match_strong_any").is_some();
+        // match_strong_all：AND 组——任一 lead 同时包含某组内全部子串才算强命中（如 ["ry-ui.js","js_sprintf_html"]）。
+        // 用于把“文件级强模式”收窄到具体上下文；与 match_strong_any（OR）并用。
+        let strong_all: Vec<Vec<String>> = t["match_strong_all"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|g| g.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<String>>()))
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 有 match_strong_any / match_strong_all 字段（即使空数组）→ 按强模式判定；都无（旧真值）→ 全部按强计（兼容）。
+        let has_strong_spec = t.get("match_strong_any").is_some() || t.get("match_strong_all").is_some();
         let mut hits: Vec<Value> = Vec::new();
         let mut strong_hits = 0usize;
+        let mut strong_evidence_by_lead: std::collections::BTreeMap<String, Value> = Default::default();
         for l in leads.iter() {
             let blob = lead_blob(l);
             let any_hit = pats.iter().any(|p| blob.contains(p.as_str()));
-            let strong_hit = if has_strong_spec { strong_pats.iter().any(|p| blob.contains(p.as_str())) } else { any_hit };
+            let strong_hit = if has_strong_spec {
+                strong_pats.iter().any(|p| blob.contains(p.as_str()))
+                    || strong_all.iter().any(|g| g.iter().all(|p| blob.contains(p.as_str())))
+            } else { any_hit };
             if any_hit || strong_hit {
-                any_truth_lead_ids.insert(l["id"].as_str().unwrap_or("").to_string());
+                let lid = l["id"].as_str().unwrap_or("").to_string();
+                let lsrc = l["source"].as_str().unwrap_or("?").to_string();
+                any_truth_lead_ids.insert(lid.clone());
                 if strong_hit {
                     strong_hits += 1;
-                    any_strong_lead_ids.insert(l["id"].as_str().unwrap_or("").to_string());
+                    any_strong_lead_ids.insert(lid.clone());
+                    // 独立强证据：同一 finding 下按 lead id 去重，并按 source 计数（不把 46 条 hit 当成 46 份证据）。
+                    let entry = strong_evidence_by_lead.entry(lid.clone()).or_insert_with(|| json!({"triage_id": lid, "source": lsrc, "priority": l["priority"], "kind": l["kind"], "file": l["file"], "line": l["line"]}));
+                    let _ = entry;
                 }
                 *matched_sources.entry(l["source"].as_str().unwrap_or("?").to_string()).or_default() += 1;
                 hits.push(json!({"triage_id": l["id"], "priority": l["priority"], "source": l["source"], "kind": l["kind"], "evidence_class": l["evidence_class"], "file": l["file"], "line": l["line"], "hit_strength": if strong_hit { "strong" } else { "weak" }}));
@@ -725,8 +752,15 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         if hits.iter().any(|h| h["triage_id"].as_str().map(|s| s.starts_with('T')).unwrap_or(false)) { in_returned_count += 1; }
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
         for h in hits.iter() { *m.entry(h["source"].as_str().unwrap_or("?").to_string()).or_default() += 1; }
-        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "matched_strong": strong_matched, "evidence_expected": evidence_expected, "strong_hits": strong_hits, "weak_hits": hits.len().saturating_sub(strong_hits), "best_priority": best, "matched_by_sources": m,
-            "hits": hits, "match_any": pats, "match_strong_any": strong_pats}));
+        // 独立强证据：按 lead id 去重后的条数 + 按 source 的条数（后者可看出 ui/scan/permission 各贡献多少条不同 lead）。
+        let mut distinct_by_source: std::collections::BTreeMap<String, usize> = Default::default();
+        for (_lid, ev) in strong_evidence_by_lead.iter() {
+            *distinct_by_source.entry(ev["source"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+            strong_evidence_all.insert(_lid.clone());
+        }
+        let distinct_count = strong_evidence_by_lead.len();
+        per_finding.push(json!({"id": tid, "title": t["title"].clone(), "matched": matched, "matched_strong": strong_matched, "evidence_expected": evidence_expected, "strong_hits": strong_hits, "strong_evidence_count": distinct_count, "strong_evidence_lead_ids": strong_evidence_by_lead.keys().collect::<Vec<_>>(), "strong_evidence_by_source": distinct_by_source, "weak_hits": hits.len().saturating_sub(strong_hits), "best_priority": best, "matched_by_sources": m,
+            "hits": hits, "match_any": pats, "match_strong_any": strong_pats, "match_strong_all": strong_all}));
     }
     let total = truth_items.len();
     let returned = leads.len();
@@ -753,11 +787,13 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         "strong_recall_evidence_expected": format!("{:.2}", strong_recall_evidence_expected).parse::<f64>().unwrap_or(0.0),
         "returned_leads_matching_truth": any_truth_lead_ids.len(),
         "returned_leads_matching_strong_truth": any_strong_lead_ids.len(),
+        // 独立强证据 lead 数（跨全部 finding 按 lead id 去重；注意同一 lead 可命中多条 finding，故 ≤ 各 finding strong_evidence_count 之和）。
+        "strong_evidence_leads_distinct": strong_evidence_all.len(),
         "returned_precision_against_truth": format!("{:.2}", precision).parse::<f64>().unwrap_or(0.0),
         "returned_precision_against_strong_truth": format!("{:.2}", strong_precision).parse::<f64>().unwrap_or(0.0),
         "matched_lead_sources": matched_sources,
         "per_finding": per_finding,
-        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit），仅 match_any 命中为弱证据（weak_hit）；evidence_expected=false 的发现（如配置/口令策略类）不计入 strong_recall_evidence_expected 分母；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
+        "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit）；strong_hits 是命中次数，strong_evidence_count 是同一 finding 下按 lead id 去重后的独立强证据条数，strong_evidence_leads_distinct 是跨 finding 的独立强证据 lead 数；仅 match_any 命中为弱证据（weak_hit）；evidence_expected=false 的发现（如配置/口令策略类）不计入 strong_recall_evidence_expected 分母；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
     })
 }
 

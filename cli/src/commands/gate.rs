@@ -72,6 +72,7 @@ pub async fn execute(
     git: Option<String>,
     strict_sinks: bool,
     strict_annotations: bool,
+    strict_ui: bool,
     allow: Option<String>,
     cache_dir: Option<String>,
     light: bool,
@@ -105,6 +106,7 @@ pub async fn execute(
     let opts = ctx_audit_tools::GateOptions {
         strict_sinks,
         strict_annotations,
+        strict_ui,
         allow_path: allow.map(std::path::PathBuf::from),
         cache_dir: cache_dir.map(std::path::PathBuf::from),
         cache_keys,

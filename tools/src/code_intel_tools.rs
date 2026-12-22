@@ -13,6 +13,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -477,6 +478,7 @@ impl CodeIntelTool {
                 str_param("head", "变更后源码目录或 git ref（相对 project 根）", true),
                 bool_param("strict_sinks", "受保护接口新增危险汇也阻断"),
         bool_param("strict_annotations", "方法级权限注解回退（covered→absent）也阻断（默认仅 warn）"),
+                bool_param("strict_ui", "模板/前端证据面（XSS 强汇或 URL 绑定）新增/升级也阻断（默认仅 warn）"),
                 bool_param("light", "轻量快照（只做路由/守卫/汇，不做反向可达 BFS）"),
             ],
             IntelKind::CandidateChains => vec![
@@ -3420,6 +3422,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let opts = gate::GateOptions {
                     strict_sinks: input["strict_sinks"].as_bool().unwrap_or(false),
         strict_annotations: input["strict_annotations"].as_bool().unwrap_or(false),
+                    strict_ui: input["strict_ui"].as_bool().unwrap_or(false),
                     allow_path: None,
                     cache_dir: None,
                     cache_keys: None,
@@ -3587,26 +3590,54 @@ fn truncate_long_strings(v: &mut Value, max_chars: usize) -> usize {
 }
 
 /// 把超预算的响应数组截断到保留 `keep` 条，返回移除条数。
-fn truncate_arrays(v: &mut Value, keep: usize) -> usize {
+fn truncate_arrays(v: &mut Value, keep: usize) -> (usize, BTreeMap<String, usize>) {
     let mut removed = 0usize;
+    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
     match v {
         Value::Array(items) => {
-            if items.len() > keep {
-                removed += items.len() - keep;
+            let over = items.len().saturating_sub(keep);
+            if over > 0 {
+                removed += over;
                 items.truncate(keep);
             }
             for item in items.iter_mut() {
-                removed += truncate_arrays(item, keep);
+                let (r2, m2) = truncate_arrays(item, keep);
+                removed += r2;
+                for (k, n) in m2 {
+                    *by_key.entry(k).or_default() += n;
+                }
             }
         }
         Value::Object(map) => {
-            for (_k, val) in map.iter_mut() {
-                removed += truncate_arrays(val, keep);
+            for (k, val) in map.iter_mut() {
+                // 数组在拥有它的字段名处截断：截断数记到该字段（如 findings / candidates / leads），
+                // 这样调用方知道“哪个数组被砍了多少”，而不是只有一个总数 items_removed。
+                if let Value::Array(items) = val {
+                    let over = items.len().saturating_sub(keep);
+                    if over > 0 {
+                        removed += over;
+                        *by_key.entry(k.clone()).or_default() += over;
+                        items.truncate(keep);
+                    }
+                    for item in items.iter_mut() {
+                        let (r2, m2) = truncate_arrays(item, keep);
+                        removed += r2;
+                        for (k2, n2) in m2 {
+                            *by_key.entry(k2).or_default() += n2;
+                        }
+                    }
+                } else {
+                    let (r2, m2) = truncate_arrays(val, keep);
+                    removed += r2;
+                    for (k2, n2) in m2 {
+                        *by_key.entry(k2).or_default() += n2;
+                    }
+                }
             }
         }
         _ => {}
     }
-    removed
+    (removed, by_key)
 }
 
 /// 载荷预算：超过预算时逐级截断并显式标注（不静默丢数据）。
@@ -3633,9 +3664,14 @@ fn apply_payload_budget_with(mut env: IntelEnvelope, budget: usize) -> IntelEnve
         return env;
     }
     let mut removed_total = 0usize;
+    let mut removed_by_key: BTreeMap<String, usize> = BTreeMap::new();
     let provenance_total = env.provenance.len();
     for keep in [200usize, 100, 50, 20, 10, 5, 3] {
-        removed_total += truncate_arrays(&mut env.data, keep);
+        let (r_budget, mut m_budget) = truncate_arrays(&mut env.data, keep);
+        removed_total += r_budget;
+        for (k, n) in m_budget {
+            *removed_by_key.entry(k).or_default() += n;
+        }
         if env.provenance.len() > keep {
             env.provenance.truncate(keep);
         }
@@ -3661,6 +3697,9 @@ fn apply_payload_budget_with(mut env: IntelEnvelope, budget: usize) -> IntelEnve
             json!(budget),
         );
         obj.insert("items_removed".to_string(), json!(removed_total));
+        // 被裁掉的数组按字段名记账（如 {"findings": 199}）：调用方据此知道哪个列表被砍了多少，
+        // 而不是只看到“findings 只有 50 条”却误以为扫描只产出 50 条。
+        obj.insert("items_removed_by_key".to_string(), json!(removed_by_key));
         if provenance_kept < provenance_total {
             obj.insert("provenance_total".to_string(), json!(provenance_total));
             obj.insert("provenance_kept".to_string(), json!(provenance_kept));

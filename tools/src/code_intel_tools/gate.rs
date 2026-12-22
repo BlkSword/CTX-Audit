@@ -398,8 +398,11 @@ fn diff_ui_family(
     head_tiers: &BTreeMap<String, String>,
     kinds: [&str; 4], // added, removed, raised, lowered
     label: &str,
+    strict_ui: bool,
     verdicts: &mut Vec<Value>,
 ) {
+    let block_or_warn = if strict_ui { "block" } else { "warn" };
+    let block_suffix = if strict_ui { "（严格模式阻断）" } else { "" };
     let mut groups: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (f, _l, s, c) in base_set.iter() { groups.insert((f.clone(), s.clone(), c.clone())); }
     for (f, _l, s, c) in head_set.iter() { groups.insert((f.clone(), s.clone(), c.clone())); }
@@ -450,8 +453,8 @@ fn diff_ui_family(
             if bt != "structural" && ht == "structural" {
                 verdicts.push(verdict(
                     kinds[2],
-                    "warn",
-                    &format!("既有{}升级为结构性（守卫消失或表达式动态化）", label),
+                    block_or_warn,
+                    &format!("既有{}升级为结构性（守卫消失或表达式动态化）{}", label, block_suffix),
                     format!("{}:{} {} [{}] tier {} -> structural", file, hl, sink, context, bt),
                     json!({"file": file, "line": hl, "base_line": bl, "sink": sink, "context": context, "base_tier": bt, "head_tier": ht}),
                 ));
@@ -471,8 +474,8 @@ fn diff_ui_family(
             if htier.as_str() == "structural" {
                 verdicts.push(verdict(
                     kinds[0],
-                    "warn",
-                    &format!("新增模板/前端{}候选（结构性）", label),
+                    block_or_warn,
+                    &format!("新增模板/前端{}候选（结构性）{}", label, block_suffix),
                     format!("{}:{} {} [{}] tier=structural", file, hl, sink, context),
                     json!({"file": file, "line": hl, "sink": sink, "context": context, "tier": htier}),
                 ));
@@ -499,6 +502,7 @@ fn diff_fields(
     head: &Snapshot,
     strict_sinks: bool,
     strict_annotations: bool,
+    strict_ui: bool,
 ) -> (
     Vec<String>,
     Vec<String>,
@@ -597,10 +601,11 @@ fn diff_fields(
                 let bstate = ba["annotation_state"].as_str().unwrap_or("unknown");
                 let hstate = ha["annotation_state"].as_str().unwrap_or("unknown");
                 if bstate != "present_without_consumer" && hstate == "present_without_consumer" {
+                    // 默认 warn（提示确认消费者是否被删）；`--strict-annotations` 时升级为 block（注解在但拦截器/切面被删 = 鉴权失效）。
                     verdicts.push(verdict(
                         "annotation_consumer_missing",
-                        "warn",
-                        "既有入口：写了权限注解但未找到生效消费者",
+                        if strict_annotations { "block" } else { "warn" },
+                        if strict_annotations { "既有入口：写了权限注解但未找到生效消费者（严格模式阻断）" } else { "既有入口：写了权限注解但未找到生效消费者" },
                         format!("{} {} -> present_without_consumer（{}）", key, bstate, ha["annotations_present"]),
                         json!({"route": key, "entry": info, "base_annotation": ba, "head_annotation": ha}),
                     ));
@@ -664,6 +669,7 @@ fn diff_fields(
         &head.ui_tiers,
         ["ui_xss_sink_added", "ui_xss_sink_removed", "ui_xss_sink_tier_raised", "ui_xss_sink_tier_lowered"],
         " XSS ",
+        strict_ui,
         &mut verdicts,
     );
     // 3c) 模板/前端动态 URL 绑定证据面漂移（url_binding：th:href/th:src/:href/html_attr_concat 等）。
@@ -675,6 +681,7 @@ fn diff_fields(
         &head.url_tiers,
         ["ui_url_binding_added", "ui_url_binding_removed", "ui_url_binding_tier_raised", "ui_url_binding_tier_lowered"],
         " URL 绑定 ",
+        strict_ui,
         &mut verdicts,
     );
 
@@ -734,6 +741,8 @@ pub struct GateOptions {
     pub strict_sinks: bool,
     /// 方法级权限注解回退（covered→absent）也阻断（默认仅 warn；CI 严格门禁时用）
     pub strict_annotations: bool,
+    /// 模板/前端证据面（XSS 强汇 / URL 绑定）漂移也阻断（默认仅 warn 提示；CI 严格门禁时用）
+    pub strict_ui: bool,
     /// 豁免规则 JSON（也可放在 <head>/.ctx-audit/gate-allow.json 自动加载）
     pub allow_path: Option<std::path::PathBuf>,
     /// 快照缓存目录（CI 里对 base/head 分别缓存可把冷启动降到热启动）
@@ -1049,7 +1058,7 @@ pub fn gate_report_with_options(
     let bsnap = bsnap?;
     let hsnap = hsnap?;
     let (added, modified, deleted, mut verdicts) =
-        diff_fields(&bsnap, &hsnap, opts.strict_sinks, opts.strict_annotations);
+        diff_fields(&bsnap, &hsnap, opts.strict_sinks, opts.strict_annotations, opts.strict_ui);
     let waivers = load_waivers(head, opts.allow_path.as_deref());
     let mut waived_count = 0usize;
     for v in verdicts.iter_mut() {
@@ -1107,6 +1116,7 @@ pub fn gate_report_with_options(
                 .count(),
             "strict_sinks": opts.strict_sinks,
             "strict_annotations": opts.strict_annotations,
+            "strict_ui": opts.strict_ui,
             "ui_xss_candidates": hsnap.ui_candidates.len(),
         "ui_url_binding_candidates": hsnap.url_candidates.len(),
             "light": opts.light,
@@ -1327,7 +1337,7 @@ public class AdminController {
         let strict = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: true, strict_annotations: false, allow_path: None, cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: true, strict_annotations: false, strict_ui: false, allow_path: None, cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         let kinds: Vec<&str> = strict["verdicts"]
@@ -1391,7 +1401,7 @@ public class B {
         let r = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: false, strict_annotations: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         assert_eq!(r["summary"]["blocks"], 0);

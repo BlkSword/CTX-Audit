@@ -476,6 +476,10 @@ enum Commands {
         #[arg(long)]
         strict_annotations: bool,
 
+        /// 严格 UI 模式：模板/前端证据面（XSS 强汇 / URL 绑定）新增或升级为结构性也阻断（默认仅 warn 提示）
+        #[arg(long)]
+        strict_ui: bool,
+
         /// 豁免规则 JSON（也可放 <head>/.ctx-audit/gate-allow.json 自动加载）
         #[arg(long, value_name = "FILE")]
         allow: Option<String>,
@@ -1223,6 +1227,7 @@ async fn async_main() -> Result<()> {
             git,
             strict_sinks,
             strict_annotations,
+            strict_ui,
             allow,
             cache_dir,
             light,
@@ -1236,6 +1241,7 @@ async fn async_main() -> Result<()> {
                 git,
                 strict_sinks,
                 strict_annotations,
+                strict_ui,
                 allow,
                 cache_dir,
                 light,
