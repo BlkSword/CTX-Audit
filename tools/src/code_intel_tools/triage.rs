@@ -766,7 +766,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             "after_severity_filter": rep["after_severity_filter"],
                             "by_severity": rep["by_severity"],
                             "by_type": rep["by_type"],
-                            "by_rule": by_rule,
+                            // scan_report 现自带原生 by_rule（b84 起）；旧报告回退到 triage 侧从 findings 汇总的 by_rule。
+                            "by_rule": if rep["by_rule"].is_object() { rep["by_rule"].clone() } else { json!(by_rule) },
                             // 推测性源（回调捕获参数/被污染参数）的扫描条数 + 样例：core 已降一级 severity，
                             // 这些 low 命中不代表“已确认外部输入”，升档需人工确认真实入口。
                             "speculative_source_candidates": speculative_count,

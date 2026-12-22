@@ -433,6 +433,49 @@ use super::super::*;
         assert_eq!(sk["target"], d["data"]["project"], "{sk}");
     }
 
+    /// scan_report 预览口径与检测器维度：findings 是上限为 cap 的预览，必须同时给出 total /
+    /// after_severity_filter / returned / preview_limit / previewed / truncated，以及 by_rule；
+    /// 后续 MCP 预算再截断时由 truncated_by_budget/items_removed_by_key 记账（见上面预算测试）。
+    // scan_report 内部用 block_in_place 调 async 扫描 API，需要 multi-thread runtime（同 MCP 服务端）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_scan_report_preview_and_by_rule_fields() {
+        let root = std::env::temp_dir().join(format!("ctx-audit-scan-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 同一文件多条命中（xss-detection / sensitive-info-leak 等 regex 规则），用于检验预览截断与 by_rule 汇总。
+        let mut src = String::new();
+        for i in 0..6 {
+            src.push_str(&format!("let token{} = \"password: secret{} and eval(request{}) and exec(userInput{})\";\n", i, i, i, i));
+        }
+        std::fs::write(root.join("app.js"), src).unwrap();
+        crate::index_cache::invalidate(&root);
+        crate::symbol_index::invalidate(&root);
+
+        // limit=1：预览只留 1 条，但 total/after_severity_filter 仍是过滤后全量，by_rule 是全量计数。
+        // （同一行被多规则确认会折叠成一条 finding，本样例折叠后 kept=2，故用 limit=1 保证截断。）
+        let rep = crate::code_intel_tools::scan_tool::scan_report(&root, crate::code_intel_tools::scan_tool::ScanMode::Rules, "low", 1).unwrap();
+        let total = rep["total"].as_u64().unwrap();
+        let after = rep["after_severity_filter"].as_u64().unwrap();
+        assert!(after >= 2, "构造的样例应有多条规则命中: {rep}");
+        assert_eq!(rep["returned"].as_u64().unwrap(), 1, "returned 是预览条数");
+        assert_eq!(rep["preview_limit"].as_u64().unwrap(), 1, "preview_limit=cap=limit.min(500)");
+        assert_eq!(rep["previewed"].as_u64().unwrap(), 1, "previewed=findings.len()");
+        assert_eq!(rep["findings"].as_array().unwrap().len(), 1, "findings 只给预览");
+        assert_eq!(rep["truncated"], true, "after > cap 时 truncated=true");
+        assert!(total >= after);
+        let by_rule = rep["by_rule"].as_object().expect("scan_report 应返回原生 by_rule");
+        let by_rule_sum: u64 = by_rule.values().map(|v| v.as_u64().unwrap_or(0)).sum();
+        assert_eq!(by_rule_sum, after, "by_rule 是全量 kept 的检测器汇总: {by_rule:?}");
+        assert!(by_rule.keys().any(|k| k.starts_with("RegexRule")), "应含 RegexRule 检测器: {by_rule:?}");
+
+        // limit=0 → cap=200（本样例不足 200 条，不截断），preview_limit 反映 cap 而非 returned。
+        let rep0 = crate::code_intel_tools::scan_tool::scan_report(&root, crate::code_intel_tools::scan_tool::ScanMode::Rules, "low", 0).unwrap();
+        assert_eq!(rep0["preview_limit"].as_u64().unwrap(), 200, "limit=0 时预览上限 200");
+        assert_eq!(rep0["previewed"].as_u64().unwrap(), after, "未截断时 previewed=after_severity_filter");
+        assert_eq!(rep0["truncated"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 未超预算时不得改动响应，也不得凭空标注截断。
     #[test]
     fn test_payload_budget_leaves_small_response_alone() {
