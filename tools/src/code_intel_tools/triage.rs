@@ -734,12 +734,19 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                                 "refute": format!("ctx-audit scan . --taint --min-severity info  # line {line} of {file}"),
                             }));
                         }
+                        // 按检测器（rule）汇总：深层档（taint/deep）里 AstTaintScanner / CrossFileTaintAnalyzer 与 RegexRule 的占比
+                        // 一眼可见（scan_report 只有 by_type/by_severity；by_rule 在 triage 侧从 findings 汇总）。
+                        let mut by_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                        for f2 in rep["findings"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+                            *by_rule.entry(f2["rule"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+                        }
                         scan_section = json!({
                             "mode": mode_str,
                             "total": rep["total"],
                             "after_severity_filter": rep["after_severity_filter"],
                             "by_severity": rep["by_severity"],
                             "by_type": rep["by_type"],
+                            "by_rule": by_rule,
                             "returned": rep["returned"],
                             "truncated": rep["truncated"],
                             "downgraded": rep["downgraded"],
@@ -798,6 +805,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     if cov["index_truncated_at_limit"].as_bool().unwrap_or(false) { boundaries.push("index_truncated"); }
 
     let scan_opt = if scan_section.is_null() { Value::Null } else { scan_section };
+    // 链按汇类型分布（json! 里不能放 let 语句，先在外部算好）。
+    let mut chain_by_kind_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for c in chains.iter() {
+        *chain_by_kind_map.entry(c["sink"]["kind"].as_str().unwrap_or("unknown").to_string()).or_default() += 1;
+    }
+    let chain_by_kind = json!(chain_by_kind_map);
     let mut out = json!({
         "schema": "audit-triage/v1",
         "project": bundle["project"].clone(),
@@ -855,6 +868,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "no_entry_or_callback_entry": chains.iter().filter(|c| c["entry"].is_null() || c["entry"]["route"].as_str().map(|r| r.starts_with("callback:")).unwrap_or(false)).count(),
                     "structural_but_not_confirmed": chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("structural")).count(),
                 },
+                // 按汇类型分布（便于和 ui/scan 的 kind 对照；此前 facts.chains 无 by_kind）。
+                "by_kind": chain_by_kind.clone(),
             },
             "config": config_facts,
             "scan": scan_opt,
@@ -1123,6 +1138,15 @@ pub fn triage_markdown(v: &Value) -> String {
                 let n = it["rendered_xss_template_count"].as_u64().unwrap_or(0);
                 let names: Vec<String> = it["rendered_xss_templates"].as_array().map(|a| a.iter().take(3).map(|t| format!("{}:{}", t["template"].as_str().unwrap_or("").rsplit('/').next().unwrap_or(""), t["line"].as_u64().unwrap_or(0))).collect()).unwrap_or_default();
                 why.push_str(&format!(" \u{3010}该路由渲染的模板有 {} 条结构性 XSS 候选（{}）\u{3011}", n, names.join("、")));
+            }
+            // 链 lead：把「距 confirmed 还缺什么」也带进人读表格的 why 列（JSON 里已有 missing_for_confirmed 字段）。
+            if it["source"].as_str() == Some("chain") {
+                if let Some(m) = it["missing_for_confirmed"].as_str() {
+                    if !m.is_empty() {
+                        let cb = if it["entry_is_callback"].as_bool() == Some(true) { "（入口为 callback 伪入口）" } else { "" };
+                        why.push_str(&format!(" \u{3010}距 confirmed: {}{}\u{3011}", m, cb));
+                    }
+                }
             }
             let next = it["refute"].as_str().unwrap_or("");
             s.push_str(&format!(
