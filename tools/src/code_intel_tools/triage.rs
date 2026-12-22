@@ -174,6 +174,8 @@ pub(crate) fn template_render_links(project: &Path) -> std::collections::BTreeMa
                 "annotation_state": r["annotation_state"].clone(),
                 "view_return_line": hit_line,
                 "view_return_text": hit_text,
+                // 该渲染路由的鉴权缺口标记：annotation_state=absent（方法级无生效权限注解）→ 与 ui XSS 候选互指。
+                "auth_gap": r["annotation_state"].as_str() == Some("absent"),
                 "basis": "handler_window_view_literal",
             }));
             if links.len() >= 12 { break; }
@@ -412,6 +414,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         let xss_excluded = cfg_xss_enabled && kind == "xss" && xss_excludes_match(&cfg_xss_excludes, file, false);
         // 模板→路由渲染链接（仅模板文件命中时存在）：把 ui 模板 XSS 候选挂到可能渲染它的控制器入口上。
         let render_links: Vec<Value> = if kind == "xss" { template_links.get(file).cloned().unwrap_or_default() } else { Vec::new() };
+        // 渲染入口的鉴权缺口：链接路由中 annotation_state=absent 的条数（无方法级生效权限注解）。
+        let render_auth_gap_count = render_links.iter().filter(|l| l["auth_gap"].as_bool() == Some(true)).count();
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
@@ -432,6 +436,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             // 空数组=未找到（动态视图名/非控制器渲染/模板不在 controller 视图目录）。
             "render_links": render_links.clone(),
             "render_link_count": render_links.len(),
+            // 渲染该模板的路由里，有多少条 annotation_state=absent（无方法级生效权限注解）：
+            // 缺细粒度权限 + 模板非转义输出（+ 若命中 xss.excludes）→ 三者互指的第一手线索（启发式链接）。
+            "render_links_auth_gap_count": render_auth_gap_count,
             "config_refs": if xss_excluded { json!(["xss_filter_excludes_path"]) } else { json!([]) },
             "fact": if xss_excluded {
                 format!("tier={tier} · kill={} · guard={} · xss.enabled=true 且该文件在 xss.excludes({}) 内（过滤器不覆盖）", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none"), cfg_xss_excludes)
@@ -766,6 +773,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     }
     // 未截断前的全量互指计数（facts 里的数不应随 returned 上限缩小；b73 实测 returned=100 时 facts/表头仍应报全量）。
     let full_ui_linked = leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count();
+    // 渲染入口缺方法级权限注解的 ui 候选数（全量，truncate 前）。
+    let full_ui_linked_auth_gap = leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_links_auth_gap_count"].as_u64().unwrap_or(0) > 0).count();
     let full_perm_rendering = leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count();
     let returned = cap.min(leads.len());
     leads.truncate(returned);
@@ -813,6 +822,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "template_render_linked_candidates_total": full_ui_linked,
                 "template_render_linked_candidates": leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count(),
                 "template_render_linked_files": template_links.len(),
+                // 渲染链接中该路由 annotation_state=absent（无方法级生效权限注解）的 ui 候选（全量）：
+                // 缺细粒度权限 + 模板结构性 XSS +（如命中）xss.excludes 不覆盖 —— 与 permission 侧 renders_xss_template 互为反向。
+                "template_render_linked_candidates_with_auth_gap_total": full_ui_linked_auth_gap,
             },
             // 反向互指：缺权限注解的端点中，有多少个（经 render_links）渲染了带结构性 XSS 候选的模板。
             "xref": {
@@ -1041,6 +1053,12 @@ pub fn triage_markdown(v: &Value) -> String {
             n,
             v["facts"]["ui"]["template_render_linked_files"].as_u64().unwrap_or(0),
         ));
+        if let Some(g) = v["facts"]["ui"]["template_render_linked_candidates_with_auth_gap_total"].as_u64() {
+            s.push_str(&format!(
+                "  - 其中渲染路由无方法级生效权限注解（annotation_state=absent）的 ui 候选: {} 条\n",
+                g
+            ));
+        }
     }
     if let Some(x) = v["facts"]["xref"].as_object() {
         if let Some(n) = x.get("permission_leads_rendering_xss_templates").and_then(|z| z.as_u64()) {
@@ -1089,7 +1107,9 @@ pub fn triage_markdown(v: &Value) -> String {
                             )
                         })
                         .collect();
-                    why.push_str(&format!(" \u{3010}模板渲染入口: {}（render_links，启发式）\u{3011}", bits.join("；")));
+                    let gap = it["render_links_auth_gap_count"].as_u64().unwrap_or(0);
+                    let gap_note = if gap > 0 { format!("，其中 {} 条路由无方法级生效权限注解", gap) } else { String::new() };
+                    why.push_str(&format!(" \u{3010}模板渲染入口: {}（render_links，启发式{}）\u{3011}", bits.join("；"), gap_note));
                 }
             }
             if it["renders_xss_template"].as_bool() == Some(true) {
