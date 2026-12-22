@@ -1119,6 +1119,66 @@ pub fn triage_markdown(v: &Value) -> String {
             ));
         }
     }
+    // 链层摘要（tier/killed_at/阻塞分布/by_kind）：旧报告缺字段时跳过，不输出误导性 0。
+    if let Some(ch) = v["facts"]["chains"].as_object() {
+        if let Some(total) = ch.get("total").and_then(|z| z.as_u64()) {
+            let mut bits: Vec<String> = Vec::new();
+            if let Some(bt) = ch.get("by_tier").and_then(|z| z.as_object()) {
+                for (k, val) in bt.iter() {
+                    bits.push(format!("{k}={}", val.as_u64().unwrap_or(0)));
+                }
+            }
+            let mut line = format!("- 链层: {} 条", total);
+            if !bits.is_empty() { line.push_str(&format!(" · by_tier {{{}}}", bits.join(", "))); }
+            if let Some(bk) = ch.get("by_kind").and_then(|z| z.as_object()) {
+                let mut kb: Vec<String> = Vec::new();
+                for (k, val) in bk.iter() { kb.push(format!("{k}={}", val.as_u64().unwrap_or(0))); }
+                if !kb.is_empty() { line.push_str(&format!(" · by_kind {{{}}}", kb.join(", "))); }
+            }
+            if let Some(cb) = ch.get("confirmed_blockers").and_then(|z| z.as_object()) {
+                let named = cb.get("named_controllability").and_then(|z| z.as_u64()).unwrap_or(0);
+                let no_entry = cb.get("no_entry_or_callback_entry").and_then(|z| z.as_u64()).unwrap_or(0);
+                let structural = cb.get("structural_but_not_confirmed").and_then(|z| z.as_u64()).unwrap_or(0);
+                line.push_str(&format!(" · 距 confirmed 阻塞: 无入口/callback 伪入口 {} · 有入口但缺参数级可控性 {} · structural 未 confirmed {}", no_entry, named, structural));
+            }
+            s.push_str(&line);
+            s.push('\n');
+        }
+    }
+    // 扫描摘要（仅当本次跑了 --scan）：total → after_severity_filter → returned，预览上限与降档、检测器、推测性源。
+    if let Some(sc) = v["facts"]["scan"].as_object() {
+        let mode = sc.get("mode").and_then(|z| z.as_str()).unwrap_or("?");
+        let mut line = format!(
+            "- 扫描（--scan {}）: total {} → after_severity_filter {} → returned {}（truncated {} · downgraded {}",
+            mode,
+            sc.get("total").and_then(|z| z.as_u64()).unwrap_or(0),
+            sc.get("after_severity_filter").and_then(|z| z.as_u64()).unwrap_or(0),
+            sc.get("returned").and_then(|z| z.as_u64()).unwrap_or(0),
+            sc.get("truncated").and_then(|z| z.as_bool()).unwrap_or(false),
+            sc.get("downgraded").and_then(|z| z.as_u64()).unwrap_or(0),
+        );
+        if let Some(pl) = sc.get("preview_limit").and_then(|z| z.as_u64()) {
+            line.push_str(&format!(" · preview_limit {}", pl));
+        }
+        if let Some(pv) = sc.get("previewed").and_then(|z| z.as_u64()) {
+            line.push_str(&format!(" · previewed {}", pv));
+        }
+        line.push('）');
+        s.push_str(&line);
+        s.push('\n');
+        if let Some(br) = sc.get("by_rule").and_then(|z| z.as_object()) {
+            let mut rb: Vec<String> = Vec::new();
+            for (k, val) in br.iter() { rb.push(format!("{}={}", k, val.as_u64().unwrap_or(0))); }
+            if !rb.is_empty() {
+                s.push_str(&format!("  - 检测器（by_rule）: {}\n", rb.join(" · ")));
+            }
+        }
+        if let Some(ss) = sc.get("speculative_source_candidates").and_then(|z| z.as_u64()) {
+            if ss > 0 {
+                s.push_str(&format!("  - 推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: {} 条\n", ss));
+            }
+        }
+    }
     s.push('\n');
     if let Some(sm) = v["facts"]["config"]["summary"].as_object() {
         let mut bits: Vec<String> = Vec::new();
