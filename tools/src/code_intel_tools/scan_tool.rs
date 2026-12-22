@@ -137,6 +137,10 @@ pub fn scan_report(
         }
     }
 
+    // preview_limit / previewed：findings 是本次响应里实际返回的预览条数（上限 cap=limit.min(500)；
+    // limit=0 时 cap=200），不是“扫描只产出这么多条”。total/after_severity_filter/by_type 保留全量口径，
+    // 让调用方不会把 returned 当作扫描总量；若随后被 MCP 负载预算再截断，还会带 truncated_by_budget /
+    // items_removed_by_key（见 code_intel_tools.rs::apply_payload_budget_with）。
     Ok(json!({
         "schema": "scan-report/v1",
         "project": root_str,
@@ -146,6 +150,8 @@ pub fn scan_report(
         "total": total_before,
         "after_severity_filter": kept.len(),
         "returned": items.len(),
+        "preview_limit": cap,
+        "previewed": items.len(),
         "truncated": truncated,
         "by_severity": by_severity,
         "by_type": by_type,
@@ -155,7 +161,7 @@ pub fn scan_report(
         "limits": [
             "规则扫描是候选集，不是判定结论",
             "无数据流证据的结构链默认降级为 info",
-            format!("单次最多返回 {cap} 条"),
+            format!("findings 预览上限 {cap} 条（previewed/total 对比看是否截断）"),
         ],
         "uncertainty": {
             "level": "medium",

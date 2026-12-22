@@ -706,6 +706,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             let line = f["line"].as_u64().unwrap_or(0);
                             let has_downgrade = f["severity_original"].as_str().is_some()
                                 || f["severity_downgraded_by"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                            // RY-09 形态：AstTaintScanner 的推测性源（captured callback param / tainted param）——
+                            // 源符号带 "(callback param)" 或 "(tainted param)"，core 按推测性 source 降一级 severity；
+                            // 这里显式标注（不改严重度/优先级），避免把 low 档误读为“已确认外部输入”。
+                            let hint_text = f["reasoning_hint"].as_str().unwrap_or("");
+                            let speculative_source = hint_text.contains("(callback param)") || hint_text.contains("(tainted param)");
+                            let http_captured_param = hint_text.contains("(callback param)");
                             // 降档留痕：原始严重度/降档原因随扫描 lead 一起带出，避免调用方把 info 档当原始结论。
                             let fact = if let Some(orig) = f["severity_original"].as_str() {
                                 format!("severity={sev}（原 {orig}，降档: {}）· rule={}", f["severity_downgraded_by"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default(), f["rule"].as_str().unwrap_or(""))
@@ -725,9 +731,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                                 "severity_downgraded_by": f["severity_downgraded_by"].clone(),
                                 "reasoning_hint": f["reasoning_hint"].clone(),
                                 "rule": f["rule"].clone(),
+                                // 推测性源标记（true=源是回调捕获参数/被污染参数，非已确认 HTTP 直接输入）。
+                                "speculative_source": speculative_source,
+                                "captured_callback_param": http_captured_param,
                                 "fact": fact,
                                 "why": if has_downgrade {
                                     "规则/污点扫描命中，但已按项目事实降档（见 severity_original / severity_downgraded_by / reasoning_hint）；按原档或 info 参考核实"
+                                } else if speculative_source {
+                                    "污点扫描命中；源为推测性源（回调捕获参数/被污染参数，非已确认 HTTP 直接输入）→ core 已降一级严重度；核对捕获来源是否真来自可达入口且未净化（reasoning_hint）；升档需人工确认真实入口"
                                 } else {
                                     "规则/污点扫描命中；未降档；核对是否在测试/死代码或已有净化（reasoning_hint）"
                                 },
@@ -737,8 +748,17 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                         // 按检测器（rule）汇总：深层档（taint/deep）里 AstTaintScanner / CrossFileTaintAnalyzer 与 RegexRule 的占比
                         // 一眼可见（scan_report 只有 by_type/by_severity；by_rule 在 triage 侧从 findings 汇总）。
                         let mut by_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                        let mut speculative_count = 0usize;
+                        let mut speculative_examples: Vec<Value> = Vec::new();
                         for f2 in rep["findings"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
                             *by_rule.entry(f2["rule"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+                            let ht = f2["reasoning_hint"].as_str().unwrap_or("");
+                            if ht.contains("(callback param)") || ht.contains("(tainted param)") {
+                                speculative_count += 1;
+                                if speculative_examples.len() < 8 {
+                                    speculative_examples.push(json!({"file": f2["file"], "line": f2["line"], "rule": f2["rule"], "severity": f2["severity"], "kind": f2["vuln_type"], "hint": ht.chars().take(160).collect::<String>()}));
+                                }
+                            }
                         }
                         scan_section = json!({
                             "mode": mode_str,
@@ -747,7 +767,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             "by_severity": rep["by_severity"],
                             "by_type": rep["by_type"],
                             "by_rule": by_rule,
+                            // 推测性源（回调捕获参数/被污染参数）的扫描条数 + 样例：core 已降一级 severity，
+                            // 这些 low 命中不代表“已确认外部输入”，升档需人工确认真实入口。
+                            "speculative_source_candidates": speculative_count,
+                            "speculative_source_examples": speculative_examples,
                             "returned": rep["returned"],
+                            // scan_report 预览口径（b79 起提供 preview_limit/previewed；旧版回退为 None 时不输出该键）。
+                            "preview_limit": rep["preview_limit"],
+                            "previewed": rep["previewed"],
                             "truncated": rep["truncated"],
                             "downgraded": rep["downgraded"],
                             "by_downgrade_reason": rep["by_downgrade_reason"],
