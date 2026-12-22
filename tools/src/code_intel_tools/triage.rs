@@ -758,8 +758,15 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     leads.sort_by(|a, b| {
         let ka = a["priority_rank"].as_u64().unwrap_or(3);
         let kb = b["priority_rank"].as_u64().unwrap_or(3);
+        // 同优先级同来源内的“互指优先”：渲染了结构性 XSS 模板的 permission lead（renders_xss_template=true）
+        // 排在同档其它 permission 条目前（仅 permission 来源；b76 实测若把 gap ui 候选也提前，会把 RY-07 的
+        // 第 2 条强证据挤出默认前 100 → distinct 26→25，收益为负，故只保留 permission 侧）。
+        // 不改优先级标签/计数。
+        let xa = if a["source"].as_str() == Some("permission") && a["renders_xss_template"].as_bool() == Some(true) { 0u8 } else { 1u8 };
+        let xb = if b["source"].as_str() == Some("permission") && b["renders_xss_template"].as_bool() == Some(true) { 0u8 } else { 1u8 };
         ka.cmp(&kb)
             .then_with(|| src_rank(a["source"].as_str().unwrap_or("")).cmp(&src_rank(b["source"].as_str().unwrap_or(""))))
+            .then_with(|| xa.cmp(&xb))
             .then_with(|| a["file"].as_str().unwrap_or("").cmp(b["file"].as_str().unwrap_or("")))
             .then_with(|| a["line"].as_u64().unwrap_or(0).cmp(&b["line"].as_u64().unwrap_or(0)))
             .then_with(|| a["kind"].as_str().unwrap_or("").cmp(b["kind"].as_str().unwrap_or("")))
