@@ -1255,3 +1255,84 @@ pub fn triage_markdown(v: &Value) -> String {
     s.push('\n');
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn xss_excludes_matches_template_path_and_route_prefix() {
+        assert!(xss_excludes_match("/system/notice/*", "ruoyi-admin/src/main/resources/templates/system/notice/view.html", false));
+        assert!(xss_excludes_match("/system/notice/*", "ruoyi-admin/src/main/resources/templates/system/notice/notice.html", false));
+        assert!(!xss_excludes_match("/system/notice/*", "ruoyi-admin/src/main/resources/templates/system/demo/table.html", false));
+        assert!(xss_excludes_match("/system/notice/*", "/system/notice", true));
+        assert!(xss_excludes_match("/system/notice/*", "/system/notice/view/{noticeId}", true));
+        assert!(!xss_excludes_match("/system/notice/*", "/system/notice2", true));
+        assert!(xss_excludes_match("/a/*, /b/*", "/b/c", true));
+        assert!(!xss_excludes_match("", "/x", true));
+    }
+
+    #[test]
+    fn demo_and_api_doc_route_classifiers() {
+        assert!(is_demo_or_test_controller_file("ruoyi-admin/src/main/java/com/ruoyi/web/controller/demo/DemoTableController.java"));
+        assert!(is_demo_or_test_controller_file("foo/TestController.java"));
+        assert!(!is_demo_or_test_controller_file("ruoyi-admin/src/main/java/com/ruoyi/web/controller/system/SysNoticeController.java"));
+        assert!(is_api_doc_route("/v3/api-docs"));
+        assert!(is_api_doc_route("/swagger-ui/index.html"));
+        assert!(!is_api_doc_route("/system/notice"));
+        assert!(is_state_changing_method("POST"));
+        assert!(is_state_changing_method("delete"));
+        assert!(!is_state_changing_method("GET"));
+    }
+
+    #[test]
+    fn chain_missing_hint_is_non_empty_for_every_killed_stage() {
+        for k in ["control", "argument", "reach", "guard", "grammar", "symbol", "locus", ""] {
+            assert!(!chain_missing_hint(k).is_empty(), "empty hint for {k}");
+        }
+        assert!(chain_missing_hint("control").contains("可控性"));
+        assert!(chain_missing_hint("argument").contains("常量"));
+    }
+
+    #[test]
+    fn triage_markdown_header_includes_chain_summary_and_skips_missing_sections() {
+        // 最小报告：只放 triage_markdown 会读到的字段，验证摘要行按字段存在性输出。
+        let v = json!({
+            "project": "/tmp/p",
+            "facts": {
+                "coverage": {"method_routes": 1, "covered_by_global_config": 1, "permitted_by_global_config": 0, "annotation_covered": 0, "uncovered": 0, "coverage_unknown": 0},
+                "permission_annotations": {"total_hits": 0, "by_classification": {}, "by_coverage": {}},
+                "ui": {"candidates": 2, "by_kind": {"xss": 1}, "by_tier": {"structural": 1}, "template_render_linked_candidates": 1, "template_render_linked_candidates_total": 1, "template_render_linked_files": 1, "template_render_linked_candidates_with_auth_gap_total": 1},
+                "xref": {"permission_leads_rendering_xss_templates": 1, "permission_leads_rendering_xss_templates_total": 1, "routes_with_xss_templates": 1},
+                "chains": {"total": 2, "by_tier": {"confirmed": 0, "structural": 1, "heuristic": 1}, "by_kind": {"deserialize": 1, "file_write": 1}, "confirmed_blockers": {"named_controllability": 0, "no_entry_or_callback_entry": 1, "structural_but_not_confirmed": 1}},
+                "config": {"summary": {}}
+            },
+            "counts": {"leads_total": 3, "leads_returned": 3},
+            "leads": [
+                {"priority": "P1", "source": "ui", "evidence_class": "lead", "file": "t.html", "line": 48, "fact": "tier=structural", "why": "th:utext", "refute": "ctx-audit ui .", "render_links": [{"route": "/system/notice/view/{noticeId}", "method": "GET", "file": "a/SysNoticeController.java", "line": 112, "view_return_line": 116}], "render_links_auth_gap_count": 1},
+                {"priority": "P2", "source": "chain", "evidence_class": "lead", "file": "a/GenController.java", "line": 255, "fact": "tier=structural", "why": "killed at control", "refute": "ctx-audit chain .", "missing_for_confirmed": "可控性未到参数级", "entry_is_callback": true},
+                {"priority": "P2", "source": "permission", "evidence_class": "fact", "file": "a/SysNoticeController.java", "line": 112, "fact": "annotation_state=absent", "why": "仅靠全局门覆盖", "refute": "ctx-audit explain-route .", "renders_xss_template": true, "rendered_xss_template_count": 1, "rendered_xss_templates": [{"template": "view.html", "line": 48}]}
+            ],
+            "honesty": ["事实不是漏洞"]
+        });
+        let md = triage_markdown(&v);
+        assert!(md.contains("链层: 2 条"), "missing chain summary: {md}");
+        assert!(md.contains("by_tier {confirmed=0, heuristic=1, structural=1}"), "{md}");
+        assert!(md.contains("距 confirmed 阻塞: 无入口/callback 伪入口 1"), "{md}");
+        assert!(md.contains("模板渲染链接: ui 候选 1 条"), "{md}");
+        assert!(md.contains("互指（权限↔模板 XSS）: 缺权限注解端点中 1 / 1 个"), "{md}");
+        assert!(md.contains("模板渲染入口: GET /system/notice/view/{noticeId} → SysNoticeController.java:112（视图返回行 116）"), "{md}");
+        assert!(md.contains("该路由渲染的模板有 1 条结构性 XSS 候选（view.html:48）"), "{md}");
+        assert!(md.contains("距 confirmed: 可控性未到参数级（入口为 callback 伪入口）"), "{md}");
+        assert!(!md.contains("扫描（--scan"), "scan summary must be absent without facts.scan: {md}");
+        // facts.scan 存在时输出扫描摘要（preview_limit/previewed/by_rule 缺失也应容错）。
+        let mut v2 = v.clone();
+        v2["facts"]["scan"] = json!({"mode": "deep", "total": 541, "after_severity_filter": 313, "returned": 313, "truncated": false, "downgraded": 123, "preview_limit": 500, "previewed": 313, "by_rule": {"AstTaintScanner": 12, "CrossFileTaintAnalyzer": 64}, "speculative_source_candidates": 6});
+        let md2 = triage_markdown(&v2);
+        assert!(md2.contains("扫描（--scan deep）: total 541 → after_severity_filter 313 → returned 313"), "{md2}");
+        assert!(md2.contains("preview_limit 500 · previewed 313"), "{md2}");
+        assert!(md2.contains("AstTaintScanner=12"), "{md2}");
+        assert!(md2.contains("推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: 6 条"), "{md2}");
+    }
+}
