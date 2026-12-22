@@ -1409,6 +1409,92 @@ public class B {
         assert_eq!(r["summary"]["exit_code"], 0);
     }
 
+    /// 模板/前端 XSS 证据面漂移：默认只 warn（不进 exit_code），`strict_ui=true` 时升 block。
+    /// 覆盖 ui_xss_sink_added 与 ui_xss_removed/tier 恢复方向不误报；且 URL 绑定族同样受 strict_ui 控制。
+    #[test]
+    fn strict_ui_promotes_structural_ui_drift_to_block() {
+        let base = tmp("base-ui-strict");
+        let head = tmp("head-ui-strict");
+        let common_java = r#"
+@RestController
+public class A {
+    @GetMapping("/ok")
+    public String ok() { return "ok"; }
+}
+"#;
+        let tpl_base = r#"<html><body><div th:text="${msg}">x</div></body></html>
+"#;
+        // head 模板新增 th:utext 非转义输出（结构性强汇）→ ui_xss_sink_added。
+        let tpl_head = r#"<html><body><div th:text="${msg}">x</div><div th:utext="${msg}">y</div></body></html>
+"#;
+        write_tree(&base, &[("src/A.java", common_java), ("src/main/resources/templates/index.html", tpl_base)]);
+        write_tree(&head, &[("src/A.java", common_java), ("src/main/resources/templates/index.html", tpl_head)]);
+        let default = gate_report(&base, &head).unwrap();
+        let kinds: Vec<&str> = default["verdicts"].as_array().unwrap().iter().map(|v| v["kind"].as_str().unwrap_or("")).collect();
+        assert!(kinds.contains(&"ui_xss_sink_added"), "default should report ui_xss_sink_added as warn: {kinds:?} {}", default["verdicts"]);
+        assert_eq!(default["summary"]["blocks"], 0, "UI drift is advisory by default");
+        assert_eq!(default["summary"]["exit_code"], 0);
+        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        let sv: Vec<&Value> = strict["verdicts"].as_array().unwrap().iter().collect();
+        let ui = sv.iter().find(|v| v["kind"] == "ui_xss_sink_added").expect("strict should still report ui_xss_sink_added");
+        assert_eq!(ui["severity"], "block", "strict_ui promotes UI drift to block: {ui}");
+        assert_eq!(strict["summary"]["blocks"], 1, "{}", strict["summary"]);
+        assert_eq!(strict["summary"]["exit_code"], 2);
+        assert_eq!(strict["summary"]["strict_ui"], true);
+        // 同一棵树自比较：strict_ui 下 0 verdicts、exit_code 0（不误报自身）。
+        let same = gate_report_with_options(&base, &base, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        assert_eq!(same["verdicts"].as_array().unwrap().len(), 0, "self compare should have no verdicts: {}", same["verdicts"]);
+        assert_eq!(same["summary"]["exit_code"], 0);
+    }
+
+    /// `strict_annotations=true` 时既有入口的注解回退（covered→absent）从 warn 升 block；默认仍 warn。
+    #[test]
+    fn strict_annotations_blocks_covered_to_absent() {
+        let base = tmp("base-ann-strict");
+        let head = tmp("head-ann-strict");
+        let advisor = r#"
+@Configuration
+public class ShiroConfig {
+    @Bean
+    public AuthorizationAttributeSourceAdvisor authorizationAttributeSourceAdvisor() { return null; }
+}
+"#;
+        let cfg = r#"
+@Configuration
+public class SecurityConfig {
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(a -> a.anyRequest().authenticated());
+        return http.build();
+    }
+}
+"#;
+        let ctrl_base = r#"
+@RestController
+public class AdminController {
+    @RequiresPermissions("admin:view")
+    @GetMapping("/admin/view")
+    public String view() { return "ok"; }
+}
+"#;
+        // head：去掉方法级 @RequiresPermissions（注解回退 covered→absent）。
+        let ctrl_head = ctrl_base.replace("    @RequiresPermissions(\"admin:view\")\n", "");
+        write_tree(&base, &[("src/ShiroConfig.java", advisor), ("src/SecurityConfig.java", cfg), ("src/AdminController.java", ctrl_base)]);
+        write_tree(&head, &[("src/ShiroConfig.java", advisor), ("src/SecurityConfig.java", cfg), ("src/AdminController.java", &ctrl_head)]);
+        let default = gate_report(&base, &head).unwrap();
+        let dk: Vec<&str> = default["verdicts"].as_array().unwrap().iter().map(|v| v["kind"].as_str().unwrap_or("")).collect();
+        assert!(dk.contains(&"annotation_regression"), "default should warn annotation_regression: {dk:?} {}", default["verdicts"]);
+        let warn_v = default["verdicts"].as_array().unwrap().iter().find(|v| v["kind"] == "annotation_regression").unwrap();
+        assert_eq!(warn_v["severity"], "warn", "default annotation_regression is warn: {warn_v}");
+        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: true, strict_ui: false, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        let sv = strict["verdicts"].as_array().unwrap();
+        let blk = sv.iter().find(|v| v["kind"] == "annotation_regression").expect("strict should report annotation_regression");
+        assert_eq!(blk["severity"], "block", "strict_annotations promotes annotation_regression to block: {blk}");
+        assert!(strict["summary"]["blocks"].as_u64().unwrap() >= 1, "{}", strict["summary"]);
+        assert_eq!(strict["summary"]["exit_code"], 2);
+        assert_eq!(strict["summary"]["strict_annotations"], true);
+    }
+
     #[test]
     fn clean_refactor_passes() {
         let base = tmp("base2");

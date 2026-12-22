@@ -1336,4 +1336,71 @@ mod tests {
         assert!(md2.contains("AstTaintScanner=12"), "{md2}");
         assert!(md2.contains("推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: 6 条"), "{md2}");
     }
+
+    /// evaluate_triage_truth：match_strong_all（AND 组）与 match_strong_any（OR）并用；
+    /// 独立强证据按 lead id 去重（strong_hits 可 > strong_evidence_count），跨 finding 汇总 distinct；
+    /// evidence_expected=false 的条目不进强证据分母。
+    #[test]
+    fn truth_eval_strong_and_distinct_evidence_accounting() {
+        let data = json!({
+            "leads": [
+                {"id": "T001", "priority": "P1", "source": "ui", "kind": "xss", "evidence_class": "lead", "file": "templates/a/notice.html", "line": 111, "expr": "row.noticeTitle", "context": "js_string_concat", "why": "onclick handler sink", "fact": "tier=structural"},
+                {"id": "T002", "priority": "P1", "source": "ui", "kind": "url_binding", "evidence_class": "lead", "file": "templates/index.html", "line": 10, "expr": "menu.url", "url_scheme_unbounded": true, "why": "sink", "fact": "tier=structural"},
+                {"id": "T003", "priority": "P2", "source": "ui", "kind": "xss", "evidence_class": "lead", "file": "static/js/ry-ui.js", "line": 547, "context": "js_sprintf_html", "why": "sink", "fact": "tier=structural"},
+                {"id": "T004", "priority": "P3", "source": "scan", "kind": "Log Injection", "evidence_class": "lead", "file": "AsyncFactory.java", "line": 120, "why": "low", "fact": "severity=low"}
+            ],
+            "counts": {"leads_total": 4}
+        });
+        let truth = json!({"target": "unit-fixture", "findings": [
+            {"id": "RY-A", "title": "utext", "evidence_expected": true, "match_any": ["th:utext"], "match_strong_any": ["[th:utext]"], "match_strong_all": [["notice/view.html", "th:utext"]]},
+            {"id": "RY-B", "title": "js concat", "evidence_expected": true, "match_strong_all": [["notice.html", "js_string_concat", "onclick"]]},
+            {"id": "RY-C", "title": "url", "evidence_expected": true, "match_strong_all": [["index.html", "url_scheme_unbounded", "structural"]]},
+            {"id": "RY-D", "title": "ry-ui", "evidence_expected": true, "match_any": ["ry-ui.js"], "match_strong_any": ["js_sprintf_html"], "match_strong_all": [["ry-ui.js", "js_sprintf_html"], ["ry-ui.js", "js_attr_concat"]]},
+            {"id": "RY-E", "title": "config only", "evidence_expected": false, "match_any": ["AsyncFactory"], "match_strong_any": ["Log Injection"]}
+        ]});
+        let ev = evaluate_triage_truth(&data, &truth);
+        assert_eq!(ev["schema"], "triage-truth-eval/v1");
+        assert_eq!(ev["truth_findings"], 5);
+        assert_eq!(ev["leads_returned"], 4);
+        // 4/5 命中；RY-A 无 th:utext lead（T001 是 onclick/js_string_concat）且 RY-B 无 match_strong_any 只有 all 组 → 强命中。
+        let per = ev["per_finding"].as_array().unwrap();
+        let by_id = |id: &str| per.iter().find(|f| f["id"] == id).unwrap().clone();
+        let a = by_id("RY-A");
+        assert_eq!(a["matched"], false, "RY-A should miss: {a}");
+        let b = by_id("RY-B");
+        assert_eq!(b["matched_strong"], true, "RY-B all-group should strong-hit: {b}");
+        assert_eq!(b["strong_evidence_count"], 1, "{b}");
+        let c = by_id("RY-C");
+        assert_eq!(c["matched_strong"], true, "RY-C via url_scheme_unbounded boolean in blob: {c}");
+        // RY-D：T003 命中 js_sprintf_html（any 与 all 第一组都成立）→ 1 条强证据（按 lead id 去重）。
+        let d = by_id("RY-D");
+        assert_eq!(d["matched_strong"], true, "{d}");
+        assert_eq!(d["strong_evidence_count"], 1, "{d}");
+        let e = by_id("RY-E");
+        assert_eq!(e["matched_strong"], true, "{e}");
+        assert_eq!(e["evidence_expected"], false, "{e}");
+        // 汇总：matched 4 / strong 4（含 evidence_expected=false 的 RY-E）；evidence_expected 分母=4、强中 3 → 0.75。
+        assert_eq!(ev["matched_findings"], 4, "{ev}");
+        assert_eq!(ev["matched_strong_findings"], 4, "{ev}");
+        assert_eq!(ev["evidence_expected_findings"], 4, "{ev}");
+        assert_eq!(ev["strong_matched_evidence_expected"], 3, "{ev}");
+        assert_eq!(ev["strong_recall_evidence_expected"], 0.75, "{ev}");
+        assert_eq!(ev["strong_recall"], 0.8, "{ev}");
+        assert_eq!(ev["recall"], 0.8, "{ev}");
+        // 独立强证据 lead 跨 finding 去重：RY-B/RY-C/RY-D/RY-E 分别命中 T001/T002/T003/T004 → 4 条不同 lead。
+        assert_eq!(ev["strong_evidence_leads_distinct"], 4, "{ev}");
+        assert_eq!(ev["returned_leads_matching_strong_truth"], 4, "{ev}");
+        assert_eq!(ev["returned_leads_matching_truth"], 4, "{ev}");
+        // 同一 lead 同时命中两条 finding 时，distinct 仍只算 1（T003 同时命中 RY-D 的 any 与 all 两组，但只有一条 lead）。
+        let truth2 = json!({"target": "unit-fixture-2", "findings": [
+            {"id": "X1", "title": "x1", "match_any": ["ry-ui.js"], "match_strong_any": ["js_sprintf_html"]},
+            {"id": "X2", "title": "x2", "match_any": ["ry-ui.js"], "match_strong_any": ["js_sprintf_html"]}
+        ]});
+        let ev2 = evaluate_triage_truth(&data, &truth2);
+        assert_eq!(ev2["matched_strong_findings"], 2, "{ev2}");
+        assert_eq!(ev2["strong_evidence_leads_distinct"], 1, "same lead counted once across findings: {ev2}");
+        let x1 = ev2["per_finding"].as_array().unwrap().iter().find(|f| f["id"] == "X1").unwrap();
+        assert_eq!(x1["strong_hits"], 1, "{x1}");
+        assert_eq!(x1["strong_evidence_count"], 1, "{x1}");
+    }
 }
