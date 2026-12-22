@@ -86,6 +86,105 @@ fn chain_missing_hint(killed: &str) -> &'static str {
     }
 }
 
+/// 模板 → 可能渲染它的控制器路由（保守链接，用于把 ui 模板 XSS 候选接到 HTTP 入口上）：
+/// 判据：模板路径 `/templates/<dir>/<name>.<ext>` 的 `<dir>`（如 system/notice）与 `<name>`（如 view）；
+/// 在路由表中找 handler 文件**同时**满足：① 文件内容含该目录字面量（`"system/notice"`，即控制器 prefix）；
+/// ② 文件内容含 `"/<name>` 字面量（如 `return prefix + "/view"` 的 `"/view"`）。
+/// 返回 template 相对路径 → 链接列表 [{route, method, file, line, handler_line, global_coverage, annotation_state, basis}]。
+/// 只是启发式链接（同目录/同名视图可能被多个控制器复用），不代表唯一对应；找不到时为空。
+pub(crate) fn template_render_links(project: &Path) -> std::collections::BTreeMap<String, Vec<Value>> {
+    use std::collections::BTreeMap;
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let loaded = super::index::load_files(project);
+    let id = super::index::build_id(&loaded.files);
+    let table = super::routes::compute_routes(project, &loaded.files, &id, false, &super::routes::RouteFilter::default(), false);
+    let routes = table.data["routes"].as_array().cloned().unwrap_or_default();
+    let content_of = |file: &str| -> &str {
+        loaded
+            .files
+            .iter()
+            .find(|(p, _)| p == file)
+            .map(|(_, c)| c.as_str())
+            .unwrap_or("")
+    };
+    let mut templates: Vec<(String, String, String)> = Vec::new();
+    for (p, _) in loaded.files.iter() {
+        let norm = p.replace('\\', "/");
+        let Some(idx) = norm.find("/templates/") else { continue };
+        let ext_ok = [".html", ".htm", ".ftl", ".jsp"].iter().any(|e| norm.to_ascii_lowercase().ends_with(e));
+        if !ext_ok { continue; }
+        let rel = &norm[idx + "/templates/".len()..];
+        let view = rel.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or_else(|| rel.to_string());
+        let Some((dir, name)) = view.rsplit_once('/') else { continue };
+        if dir.is_empty() || name.is_empty() { continue; }
+        templates.push((p.clone(), dir.to_string(), name.to_string()));
+    }
+    for (tpl, dir, name) in templates {
+        // 视图名字面量必须**带闭合引号**（`"/view"`/`'/view'`），否则 `"/notice"` 会误中 `"/notice/list"`。
+        let lit_dq = format!("\"/{name}\"");
+        let lit_sq = format!("'/{name}'");
+        let dir_dq = format!("\"{dir}\"");
+        let dir_sq = format!("'{dir}'");
+        let mut links: Vec<Value> = Vec::new();
+        for r in routes.iter() {
+            if r["scope"].as_str() != Some("method") { continue; }
+            let file = r["file"].as_str().unwrap_or("");
+            let content = content_of(file);
+            if content.is_empty() { continue; }
+            let has_dir = content.contains(&dir_dq) || content.contains(&dir_sq);
+            let route = r["route"].as_str().unwrap_or("");
+            let route_dir_match = route.trim_end_matches('/').ends_with(&format!("/{dir}")) || route == format!("/{dir}");
+            if !(has_dir || route_dir_match) { continue; }
+            // 只看该路由映射行起的 handler 窗口（≤45 行，遇下一个映射注解即停）：视图名字面量要出现在
+            // 该 handler 的返回语句附近，才算“这个路由渲染了这个视图”（避免整控制器所有路由都挂同一模板）。
+            let map_line = r["line"].as_u64().unwrap_or(0) as usize;
+            let all_lines: Vec<&str> = content.lines().collect();
+            let start = map_line.saturating_sub(1);
+            let mut end = (start + 45).min(all_lines.len());
+            let mut passed_route_line = false;
+            for (i, l) in all_lines.iter().enumerate().skip(start).take(45) {
+                let t = l.trim();
+                if i > start && (t.starts_with("@GetMapping") || t.starts_with("@PostMapping") || t.starts_with("@PutMapping") || t.starts_with("@DeleteMapping") || t.starts_with("@RequestMapping")) {
+                    end = i;
+                    break;
+                }
+                if t.starts_with("@") { passed_route_line = true; }
+            }
+            let _ = passed_route_line;
+            let mut hit_window: Option<(u64, String)> = None;
+            for (i, l) in all_lines.iter().enumerate().take(end).skip(start) {
+                let t = l.trim();
+                if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") { continue; }
+                // 映射注解行自身（`@GetMapping("/localrefresh")`）里的路径字面量不是视图返回：跳过注解行。
+                if t.starts_with('@') { continue; }
+                if l.contains(&lit_dq) || l.contains(&lit_sq) {
+                    hit_window = Some(((i + 1) as u64, t.chars().take(120).collect::<String>()));
+                    break;
+                }
+            }
+            let Some((hit_line, hit_text)) = hit_window else { continue };
+            links.push(json!({
+                "route": route,
+                "method": r["http_method"].clone(),
+                "file": file,
+                "line": r["line"].clone(),
+                "handler": r["handler"].clone(),
+                "handler_line": r["handler_line"].clone(),
+                "global_coverage": r["global_coverage"].clone(),
+                "annotation_state": r["annotation_state"].clone(),
+                "view_return_line": hit_line,
+                "view_return_text": hit_text,
+                "basis": "handler_window_view_literal",
+            }));
+            if links.len() >= 12 { break; }
+        }
+        if !links.is_empty() {
+            out.insert(tpl, links);
+        }
+    }
+    out
+}
+
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
     // --scan 时上限放宽到 800（默认 400；limit=0 仍 200），因为 scan 档会加数百条 leads，
@@ -119,6 +218,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let chain_report = super::chain_candidates_report(project, 0, None, None, None, true, None)?;
     let chains = chain_report["chains"].as_array().cloned().unwrap_or_default();
     let chain_funnel = chain_report["funnel"].clone();
+    // 模板→控制器视图渲染链接（ui 模板候选的 HTTP 入口线索；只在 ui 循环用，失败退化为空表）。
+    let template_links = template_render_links(project);
 
     // ── 4b) 配置事实（xss.excludes / csrf / druid statView / springdoc 开关） ──
     let config_facts = super::config_facts::project_config_facts(project);
@@ -267,6 +368,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         let line = it["line"].as_u64().unwrap_or(0);
         // 事实联动：该模板是否落在 xss.excludes 排除路径内（过滤器不覆盖 ⇒ 存储型 XSS 前提成立）。
         let xss_excluded = cfg_xss_enabled && kind == "xss" && xss_excludes_match(&cfg_xss_excludes, file, false);
+        // 模板→路由渲染链接（仅模板文件命中时存在）：把 ui 模板 XSS 候选挂到可能渲染它的控制器入口上。
+        let render_links: Vec<Value> = if kind == "xss" { template_links.get(file).cloned().unwrap_or_default() } else { Vec::new() };
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
@@ -283,6 +386,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "url_scheme_unbounded": it["url_scheme_unbounded"].as_bool().unwrap_or(false),
             "url_scheme_control_unproven": if kind == "url_binding" { let e = it["expr"].as_str().unwrap_or(""); let url_field = ["url", "Url", "target", "href", "src", "link", "Link", "redirect"].iter().any(|k| e.contains(k)); let scheme_guard = ["startsWith", "http://", "https://", "new URL", "URL(", "isSafeUrl", "sanitizeUrl", "allowSchemes"].iter().any(|k| e.contains(k)); url_field && !scheme_guard } else { false },
             "xss_filter_excluded": xss_excluded,
+            // 模板 XSS 的入口线索：可能渲染该模板的控制器路由（启发式链接，见 template_render_links）。
+            // 空数组=未找到（动态视图名/非控制器渲染/模板不在 controller 视图目录）。
+            "render_links": render_links.clone(),
+            "render_link_count": render_links.len(),
             "config_refs": if xss_excluded { json!(["xss_filter_excludes_path"]) } else { json!([]) },
             "fact": if xss_excluded {
                 format!("tier={tier} · kill={} · guard={} · xss.enabled=true 且该文件在 xss.excludes({}) 内（过滤器不覆盖）", it["evidence"]["killed_at"].as_str().unwrap_or("null"), it["guard"]["kind"].as_str().unwrap_or("none"), cfg_xss_excludes)
@@ -653,7 +760,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "by_coverage": perm_by_cov,
                 "note": "方法级未读到生效鉴权/权限注解的事实（annotation_state=absent/present_without_consumer）；缺注解≠无鉴权，须结合 global_coverage 与业务权限归属读",
             },
-            "ui": { "candidates": ui["candidates"].clone(), "by_kind": ui["by_kind"].clone(), "by_tier": ui["by_tier"].clone() },
+            "ui": {
+                "candidates": ui["candidates"].clone(),
+                "by_kind": ui["by_kind"].clone(),
+                "by_tier": ui["by_tier"].clone(),
+                // 模板 XSS 候选 → 控制器视图渲染链接（保守启发式：控制器文件含目录字面量+视图名字面量）。
+                "template_render_linked_candidates": leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count(),
+                "template_render_linked_files": template_links.len(),
+            },
             "chains": {
                 "funnel": chain_funnel,
                 "total": chains.len(),
@@ -688,7 +802,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
             "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
-            "模板 XSS 目前只在 ui 证据面（不进链层）；日志/跨方法污点见 scan --taint 覆盖边界",
+            "模板 XSS 目前只在 ui 证据面（不进链层；ui lead 的 render_links 只给控制器入口线索，不是 chain）；日志/跨方法污点见 scan --taint 覆盖边界",
         ],
     });
     if let Some(o) = out.as_object_mut() {
