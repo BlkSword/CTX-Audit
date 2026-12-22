@@ -218,8 +218,32 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     let chain_report = super::chain_candidates_report(project, 0, None, None, None, true, None)?;
     let chains = chain_report["chains"].as_array().cloned().unwrap_or_default();
     let chain_funnel = chain_report["funnel"].clone();
-    // 模板→控制器视图渲染链接（ui 模板候选的 HTTP 入口线索；只在 ui 循环用，失败退化为空表）。
+    // 模板→控制器视图渲染链接（ui 模板候选的 HTTP 入口线索；ui 循环直接挂到候选上）。
     let template_links = template_render_links(project);
+    // 反向索引：路由 → 该路由 handler 渲染的模板上的 XSS 证据（供 permission lead 互指）。
+    // 只收 kind==xss；tier 用于区分结构性 vs heuristic。键为 route（不含 method；同 path 的 GET/POST 共享表现）。
+    let mut route_to_xss_templates: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+    for it in ui_items.iter() {
+        if it["kind"].as_str() != Some("xss") {
+            continue;
+        }
+        let file = it["file"].as_str().unwrap_or("");
+        let Some(links) = template_links.get(file) else { continue };
+        for l in links {
+            let route = l["route"].as_str().unwrap_or("").to_string();
+            if route.is_empty() {
+                continue;
+            }
+            route_to_xss_templates.entry(route).or_default().push(json!({
+                "template": file,
+                "line": it["line"].clone(),
+                "sink": it["sink"].clone(),
+                "context": it["context"].clone(),
+                "tier": it["evidence"]["tier"].clone(),
+                "expr": truncate_str(it["expr"].as_str().unwrap_or(""), 100),
+            }));
+        }
+    }
 
     // ── 4b) 配置事实（xss.excludes / csrf / druid statView / springdoc 开关） ──
     let config_facts = super::config_facts::project_config_facts(project);
@@ -271,6 +295,19 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         if is_api_doc && cfg_springdoc_enabled { config_refs.push("springdoc_swagger_enabled"); }
         if state_changing && cfg_csrf_disabled { config_refs.push("csrf_disabled_by_config"); }
         if demo_ctrl { config_refs.push("demo_test_controller_no_annotations"); }
+        // 反向互指：该路由 handler 渲染的模板上有结构性 XSS 候选（ui 证据面）→ 这个“仅全局门覆盖、无方法级注解”的
+        // 路由就是那类模板的输出入口：缺细粒度权限 + 模板非转义输出 + （若在 xss.excludes 内）过滤器不覆盖，三者相接。
+        let rendered_xss: Vec<Value> = route_to_xss_templates.get(route).cloned().unwrap_or_default();
+        let strong_rendered: Vec<Value> = rendered_xss.iter().filter(|t| t["tier"].as_str() == Some("structural")).cloned().collect();
+        let renders_xss_template = !strong_rendered.is_empty();
+        if renders_xss_template && !config_refs.contains(&"xss_filter_excludes_path") {
+            // 仅当该模板命中 xss.excludes 时再加配置互指（与 ui lead 同口径）。
+            let excluded_any = strong_rendered.iter().any(|t| {
+                let tf = t["template"].as_str().unwrap_or("");
+                cfg_xss_enabled && xss_excludes_match(&cfg_xss_excludes, tf, false)
+            });
+            if excluded_any { config_refs.push("xss_filter_excludes_path"); }
+        }
         leads.push(json!({
             "priority": priority_label(p),
             "priority_rank": p,
@@ -278,6 +315,10 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "evidence_class": "fact",
             "kind": "missing_permission_annotation",
             "config_refs": json!(config_refs),
+            // 该路由（经 render_links 启发式）渲染的模板上的结构性 XSS 候选（反向互指；无则空数组）。
+            "renders_xss_template": renders_xss_template,
+            "rendered_xss_templates": strong_rendered.clone(),
+            "rendered_xss_template_count": strong_rendered.len(),
             "druid_console_route": is_druid_route,
             "api_doc_route": is_api_doc,
             "state_changing": state_changing,
@@ -306,6 +347,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             } },
             "file_has_peer_annotations": peer,
             "same_file_auth_annotations": peers,
+            "xref_hint": if renders_xss_template { format!("该路由渲染的模板有 {} 条结构性 XSS 候选（见 rendered_xss_templates / ui render_links）；结合缺方法级权限注解一起核对写侧权限与输出转义", strong_rendered.len()) } else { String::new() },
             "refute": format!("ctx-audit explain-route . {route} --method {method}"),
             "evidence": it["evidence"].clone(),
             "classification": it["classification"].clone(),
@@ -767,6 +809,13 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 // 模板 XSS 候选 → 控制器视图渲染链接（保守启发式：控制器文件含目录字面量+视图名字面量）。
                 "template_render_linked_candidates": leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_link_count"].as_u64().unwrap_or(0) > 0).count(),
                 "template_render_linked_files": template_links.len(),
+            },
+            // 反向互指：缺权限注解的端点中，有多少个（经 render_links）渲染了带结构性 XSS 候选的模板。
+            "xref": {
+                "permission_leads_rendering_xss_templates": leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count(),
+                "permission_leads_rendering_xss_templates_total": by_source.get("permission").copied().unwrap_or(0),
+                "routes_with_xss_templates": route_to_xss_templates.len(),
+                "note": "permission lead 的 renders_xss_template / rendered_xss_templates 来自 ui 模板候选的 render_links 反向索引（启发式链接；结构性 XSS 候选取 tier=structural）。三项互指：缺方法级权限注解 + 路由渲染的模板有非转义 XSS 候选 + （如命中）xss.excludes 不覆盖。不是漏洞结论。",
             },
             "chains": {
                 "funnel": chain_funnel,
