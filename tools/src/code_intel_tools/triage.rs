@@ -712,13 +712,20 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             let hint_text = f["reasoning_hint"].as_str().unwrap_or("");
                             let speculative_source = hint_text.contains("(callback param)") || hint_text.contains("(tainted param)");
                             let http_captured_param = hint_text.contains("(callback param)");
+                            // 捕获参数源的审阅确认（taint-confirmation/v1）：已确认的 finding
+                            // 由 core 恢复一档，这里透传确认证据，并在 why 里区分“审阅确认”
+                            // 与“仍为推测性源”（未确认者不能读成已证实外部输入）。
+                            let taint_confirmed = f["taint_confirmed"].as_bool() == Some(true);
+                            let taint_confirmation = f["taint_confirmation"].clone();
                             // 降档留痕：原始严重度/降档原因随扫描 lead 一起带出，避免调用方把 info 档当原始结论。
-                            let fact = if let Some(orig) = f["severity_original"].as_str() {
+                            let fact = if taint_confirmed {
+                                format!("severity={sev}（捕获参数源已审阅确认，恢复一档）· rule={}", f["rule"].as_str().unwrap_or(""))
+                            } else if let Some(orig) = f["severity_original"].as_str() {
                                 format!("severity={sev}（原 {orig}，降档: {}）· rule={}", f["severity_downgraded_by"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default(), f["rule"].as_str().unwrap_or(""))
                             } else {
                                 format!("severity={sev} · rule={}", f["rule"].as_str().unwrap_or(""))
                             };
-                            leads.push(json!({
+                            let mut lead = json!({
                                 "priority": priority_label(p),
                                 "priority_rank": p,
                                 "source": "scan",
@@ -735,7 +742,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                                 "speculative_source": speculative_source,
                                 "captured_callback_param": http_captured_param,
                                 "fact": fact,
-                                "why": if has_downgrade {
+                                "why": if taint_confirmed {
+                                    "扫描命中；捕获参数源已由审阅确认（taint-confirmation/v1：来源链/锚点/绑定），core 据此恢复一档严重度；属于审阅确认，不等于动态验证"
+                                } else if has_downgrade {
                                     "规则/污点扫描命中，但已按项目事实降档（见 severity_original / severity_downgraded_by / reasoning_hint）；按原档或 info 参考核实"
                                 } else if speculative_source {
                                     "污点扫描命中；源为推测性源（回调捕获参数/被污染参数，非已确认 HTTP 直接输入）→ core 已降一级严重度；核对捕获来源是否真来自可达入口且未净化（reasoning_hint）；升档需人工确认真实入口"
@@ -743,15 +752,26 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                                     "规则/污点扫描命中；未降档；核对是否在测试/死代码或已有净化（reasoning_hint）"
                                 },
                                 "refute": format!("ctx-audit scan . --taint --min-severity info  # line {line} of {file}"),
-                            }));
+                            });
+                            // 只有审阅确认（core taint_confirmation 已通过锚点/作用域/绑定校验）的
+                            // lead 才追加 taint_confirmed=true 与证据；未确认时保持旧输出形状。
+                            if taint_confirmed {
+                                lead["taint_confirmed"] = json!(true);
+                                lead["taint_confirmation"] = taint_confirmation;
+                            }
+                            leads.push(lead);
                         }
                         // 按检测器（rule）汇总：深层档（taint/deep）里 AstTaintScanner / CrossFileTaintAnalyzer 与 RegexRule 的占比
                         // 一眼可见（scan_report 只有 by_type/by_severity；by_rule 在 triage 侧从 findings 汇总）。
                         let mut by_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
                         let mut speculative_count = 0usize;
                         let mut speculative_examples: Vec<Value> = Vec::new();
+                        let mut taint_confirmed_count = 0usize;
                         for f2 in rep["findings"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
                             *by_rule.entry(f2["rule"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+                            if f2["taint_confirmed"].as_bool() == Some(true) {
+                                taint_confirmed_count += 1;
+                            }
                             let ht = f2["reasoning_hint"].as_str().unwrap_or("");
                             if ht.contains("(callback param)") || ht.contains("(tainted param)") {
                                 speculative_count += 1;
@@ -772,6 +792,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                             // 这些 low 命中不代表“已确认外部输入”，升档需人工确认真实入口。
                             "speculative_source_candidates": speculative_count,
                             "speculative_source_examples": speculative_examples,
+                            // 已由审阅确认（`.ctx-audit/taint-confirmations.json` 全部校验通过）
+                            // 并恢复一档严重度的捕获参数源条数；未确认的不计入。
+                            "taint_confirmed_candidates": taint_confirmed_count,
                             "returned": rep["returned"],
                             // scan_report 预览口径（b79 起提供 preview_limit/previewed；旧版回退为 None 时不输出该键）。
                             "preview_limit": rep["preview_limit"],
@@ -1176,7 +1199,8 @@ pub fn triage_markdown(v: &Value) -> String {
         }
         if let Some(ss) = sc.get("speculative_source_candidates").and_then(|z| z.as_u64()) {
             if ss > 0 {
-                s.push_str(&format!("  - 推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: {} 条\n", ss));
+                let tc = sc.get("taint_confirmed_candidates").and_then(|z| z.as_u64()).unwrap_or(0);
+                s.push_str(&format!("  - 推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: {} 条（其中已审阅确认 taint_confirmed={} 条，恢复一档）\n", ss, tc));
             }
         }
     }

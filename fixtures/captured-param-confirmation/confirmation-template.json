@@ -1,0 +1,72 @@
+{
+  "schema": "taint-confirmation/v1",
+  "confirmations": [
+    {
+      "id": "DEMO-CAPTURED-PARAM-1",
+      "file": "src/main/java/demo/AsyncFactory.java",
+      "callback_line": 14,
+      "param": "username",
+      "source_line": 17,
+      "sink_line": 17,
+      "vuln_type": "Log Injection",
+      "reviewer": "security-review@example.invalid",
+      "basis": "HTTP request parameter username reaches captured username without stripping line breaks; getBlock only wraps in brackets. This fixture is a schema example, not a product bug report.",
+      "confirmed_at": "2026-12-24T13:00:00+08:00",
+      "origin": [
+        "POST /login -> LoginController.login(HttpServletRequest) [LoginController.java:6,7] reads request.getParameter(\"username\") [line 8]",
+        "LoginController.java:9 passes username into AsyncFactory.recordLogininfor(username, fail, bad captcha)",
+        "AsyncFactory.java:12 declares final String username; line 14 declares an anonymous TimerTask whose run() captures username; line 20 logs StringBuilder s"
+      ],
+      "anchors": [
+        {
+          "file": "src/main/java/demo/LoginController.java",
+          "line": 6,
+          "excerpt": "@PostMapping(\"/login\")",
+          "role": "entry"
+        },
+        {
+          "file": "src/main/java/demo/LoginController.java",
+          "line": 8,
+          "excerpt": "String username = request.getParameter(\"username\");",
+          "role": "flow"
+        },
+        {
+          "file": "src/main/java/demo/LoginController.java",
+          "line": 9,
+          "excerpt": "AsyncFactory.recordLogininfor(username, \"fail\", \"bad captcha\");",
+          "role": "flow"
+        },
+        {
+          "file": "src/main/java/demo/AsyncFactory.java",
+          "line": 12,
+          "excerpt": "public static TimerTask recordLogininfor(final String username, final String status, final String message) {",
+          "role": "flow"
+        },
+        {
+          "file": "src/main/java/demo/AsyncFactory.java",
+          "line": 14,
+          "excerpt": "@Override",
+          "role": "capture"
+        },
+        {
+          "file": "src/main/java/demo/AsyncFactory.java",
+          "line": 17,
+          "excerpt": "s.append(LogUtils.getBlock(username));",
+          "role": "sink"
+        },
+        {
+          "file": "src/main/java/demo/AsyncFactory.java",
+          "line": 20,
+          "excerpt": "sys_user_logger.info(s.toString());",
+          "role": "sink"
+        },
+        {
+          "file": "src/main/java/demo/LogUtils.java",
+          "line": 9,
+          "excerpt": "return \"[\" + msg.toString() + \"]\";",
+          "role": "sink"
+        }
+      ]
+    }
+  ]
+}

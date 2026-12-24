@@ -104,7 +104,7 @@ pub fn scan_report(
         .iter()
         .take(cap)
         .map(|f| {
-            json!({
+            let mut item = json!({
                 "file": f.file_path,
                 "line": f.line_start,
                 "line_end": f.line_end,
@@ -118,7 +118,15 @@ pub fn scan_report(
                 "confidence": f.confidence,
                 "corroboration": f.corroboration_count,
                 "description": f.description.chars().take(300).collect::<String>(),
-            })
+            });
+            // 只有通过审阅确认（taint-confirmation/v1 的锚点/作用域/绑定校验）的
+            // finding 才追加 taint_confirmed=true 与证据对象；未确认时省略这两个键，
+            // 保持旧输出形状（不给每条 finding 加 null 噪声）。
+            if let Some(ev) = &f.taint_confirmation {
+                item["taint_confirmed"] = json!(true);
+                item["taint_confirmation"] = json!(ev);
+            }
+            item
         })
         .collect();
 
@@ -127,7 +135,11 @@ pub fn scan_report(
     let mut by_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut by_downgrade: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut downgraded = 0usize;
+    let mut taint_confirmed = 0usize;
     for f in kept.iter() {
+        if f.taint_confirmation.is_some() {
+            taint_confirmed += 1;
+        }
         *by_severity.entry(f.severity.clone()).or_insert(0) += 1;
         *by_type.entry(f.vuln_type.clone()).or_insert(0) += 1;
         // 检测器维度（rule）：regex/AST/污点/跨文件各报了多少——by_type 是漏洞类型，不是检测器。
@@ -161,6 +173,8 @@ pub fn scan_report(
         "by_rule": by_rule,
         "downgraded": downgraded,
         "by_downgrade_reason": by_downgrade,
+        // 人工确认捕获参数源并恢复一档的 finding 数（在 kept / 严重度过滤之后）。
+        "taint_confirmed": taint_confirmed,
         "findings": items,
         "limits": [
             "规则扫描是候选集，不是判定结论",

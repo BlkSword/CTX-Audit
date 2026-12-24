@@ -6,6 +6,11 @@ pub mod regex_scanner;
 pub mod sca_scanner;
 
 mod source_sink_patterns;
+pub mod source_confirmation;
+pub use source_confirmation::{
+    apply_taint_confirmations, TaintConfirmationAnchor, TaintConfirmationEvidence,
+    TaintConfirmationRecord, TAINT_CONFIRMATIONS_REL, TAINT_CONFIRMATIONS_SCHEMA,
+};
 
 // Re-export SCA types
 pub use sca_scanner::{ScaScanOptions, ScaSeverityMapping};
@@ -218,6 +223,11 @@ pub struct Finding {
     /// 每条降级原因的出处（如 `likely_fp:…` / `adjust_severity:critical→info (file_role=…)`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub severity_downgraded_by: Vec<String>,
+    /// 捕获参数污点源的人工确认证据（`.ctx-audit/taint-confirmations.json`）。
+    /// 仅当审阅者/依据/来源链/锚点文本/捕获作用域/finding 绑定全部校验通过，且
+    /// finding 原本仅因 `(callback param)` 推测性源降档时，才恢复一档并挂此证据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_confirmation: Option<source_confirmation::TaintConfirmationEvidence>,
 }
 
 // ── 证据引用类型 ──────────────────────────────────────────
@@ -3062,6 +3072,10 @@ pub async fn scan_directory_deep_with_rules_progress(
     downgrade_db_roundtrip_deserialization(&mut findings, std::path::Path::new(path));
     apply_datascope_clear_awareness(&mut findings, std::path::Path::new(path));
     apply_project_config_awareness(&mut findings, std::path::Path::new(path), &content_cache);
+    // 捕获参数污点源的人工确认（默认 no-op）：仅恢复推测性源降的那一档；
+    // 须由项目内 `.ctx-audit/taint-confirmations.json` 提供审阅者/依据/锚点，
+    // 引擎逐条校验锚点文本、捕获作用域与 finding 绑定。
+    apply_taint_confirmations(&mut findings, std::path::Path::new(path));
 
     // 二阶流闸门：项目内未检测到"污点写入存储点"（storage_write sink 命中）时，
     // 二阶 source（存储点读出）的 finding 降级为 info 参考——降权不丢弃。

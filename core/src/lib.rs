@@ -23,8 +23,10 @@ pub mod scanning {
         scan_directory_deep_with_rules_progress, scan_directory_with_attack_surface,
         scan_directory_with_opts, scan_directory_with_rules, scan_directory_with_rules_progress,
         scan_files_with_rules,
-        EvidenceRefs, Finding, PathStepRef, ProgressCallback, SanitizerEvidence, ScanOptions,
-        ScanPhase, ScanProgress, ScanResult, Scanner, SourceSinkEvidence,
+        apply_taint_confirmations, EvidenceRefs, Finding, PathStepRef, ProgressCallback,
+        SanitizerEvidence, ScanOptions, ScanPhase, ScanProgress, ScanResult, Scanner,
+        SourceSinkEvidence, TaintConfirmationAnchor, TaintConfirmationEvidence,
+        TaintConfirmationRecord, TAINT_CONFIRMATIONS_REL, TAINT_CONFIRMATIONS_SCHEMA,
     };
 }
 
