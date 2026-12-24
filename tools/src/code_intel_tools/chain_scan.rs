@@ -881,6 +881,368 @@ fn sink_uses_params(sink_expr: &str, params: &[String], derived: &BTreeSet<Strin
     derived.iter().any(|d| sink_expr.contains(d.as_str()))
 }
 
+// ── 参数级可控性（confirm 级）的严格证明 ─────────────────────────────
+// 2026-12-24：旧 `params_of`/`derived_from_params` 只是字符串启发式，会把
+//   - `HttpServletResponse response` 这个接收者当成可控数据；
+//   - 单字母参数 `s` 在 `response.addCookie(cookie)` 里 `contains` 命中；
+//   - `String data = service.downloadCode(tableName)`（未知调用的返回值）当成参数派生
+// 从而把 controller:255（data.length 数值）、utils:219（编码后的文件名）、cookie-utils:131
+// （跨语言伪链）误标 confirmed。`controllability_basis=param_def_use`
+// 必须意味着：HTTP handler 的请求数据参数（排除响应/会话/模型等框架对象），在同一函数体内
+// 经简单赋值/纯变换传播到 sink 的数据实参；只做跨语言名字级图内的保守证明（宁缺勿假）。
+
+#[derive(Clone, Debug)]
+struct RequestParam {
+    name: String,
+    ty: String,
+    bound: bool,
+}
+
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// 去掉 Java 注解（含带参数列表的注解），返回剩余声明文本。
+fn strip_leading_java_annotations(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with('@') {
+            return s;
+        }
+        let bytes = s.as_bytes();
+        let mut i = 1usize;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'(' {
+            let mut depth = 0i32;
+            let mut quote: Option<u8> = None;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        }
+        s = &s[i.min(s.len())..];
+    }
+}
+
+/// 顶层按逗号切分参数表（考虑 () [] {} <> 与引号）。
+fn split_signature_args(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, c) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(inner[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(inner[start..].to_string());
+    out
+}
+
+/// 解析 handler 形参：仅把可绑定请求数据的参数记为 bound。
+/// 排除响应/会话/模型/Writer 等框架对象；数值/布尔不能承载注入载荷；动态语言只认明确的
+/// 请求载体名（req/request/ctx/event/body/query/form/payload/input/data）。
+fn request_params_of(sig: &str) -> Vec<RequestParam> {
+    let Some(open) = sig.find('(') else { return Vec::new() };
+    let Some(close) = sig[open..].find(')').map(|i| open + i) else { return Vec::new() };
+    let inner = &sig[open + 1..close];
+    let mut out = Vec::new();
+    for raw in split_signature_args(inner) {
+        let seg = raw.trim();
+        if seg.is_empty() { continue; }
+        // 去掉 Java 注解与 Python 默认值（顶层 `=`）。
+        let mut s = strip_leading_java_annotations(seg);
+        let mut q: Option<char> = None;
+        let mut depth = 0i32;
+        let mut cut = None;
+        for (i, c) in s.char_indices() {
+            if let Some(qq) = q { if c == qq { q = None; } continue; }
+            match c {
+                '"' | '\'' => q = Some(c),
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth = (depth - 1).max(0),
+                '=' if depth == 0 && !s[i..].starts_with("==") => { cut = Some(i); break; }
+                _ => {}
+            }
+        }
+        if let Some(cu) = cut { s = &s[..cu]; }
+        let s = s.trim();
+        if s.is_empty() { continue; }
+        let toks: Vec<&str> = s.split_whitespace().collect();
+        let last_raw = toks.last().copied().unwrap_or("").trim_matches(|c| c == ',' || c == ';');
+        let last_raw = last_raw.trim_end_matches("[]");
+        let name = last_raw.trim_start_matches(|c| c == '*' || c == '&');
+        if name.is_empty() || !name.chars().next().map(|c| c == '_' || c == '$' || c.is_alphabetic()).unwrap_or(false) || !name.chars().all(ident_char) { continue; }
+        if name == "self" || name == "cls" { continue; }
+        if toks.len() == 1 {
+            let lower = name.to_ascii_lowercase();
+            let bound = matches!(lower.as_str(), "req" | "request" | "ctx" | "event" | "body" | "query" | "form" | "payload" | "input" | "data" | "params" | "args" | "cmd" | "target" | "filename" | "url" | "path");
+            out.push(RequestParam { name: name.to_string(), ty: String::new(), bound });
+            continue;
+        }
+        let ty_raw: Vec<&str> = toks[..toks.len() - 1].iter().copied().filter(|t| !matches!(*t, "final" | "const" | "volatile" | "transient")).collect();
+        let ty = ty_raw.join(" ");
+        let tl = ty.to_ascii_lowercase();
+        let simple = ty_raw.last().copied().unwrap_or("").to_ascii_lowercase();
+        let framework_obj = ["servletresponse", "servletoutputstream", "outputstream", "printwriter", "httpsession", "servletcontext", "modelmap", "modelandview", "bindingresult", "errors", "redirectattributes", "locale", "principal", "authentication", "httpservletresponse", "response"].iter().any(|t| simple == *t || tl.contains(t));
+        let numeric = matches!(simple.as_str(), "byte" | "short" | "int" | "long" | "float" | "double" | "boolean" | "integer" | "bigdecimal" | "biginteger" | "char");
+        let numeric = numeric || simple.trim_end_matches("[]").eq("byte");
+        let bound = !framework_obj && !numeric;
+        out.push(RequestParam { name: name.to_string(), ty: ty.trim().to_string(), bound });
+    }
+    out
+}
+
+/// 方法签名可能跨行：从 handler 定义行起拼到首个配对 `)` 的行（上限 10 行）。
+fn handler_signature_text(content: &str, handler_line: u32) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let start = handler_line.saturating_sub(1) as usize;
+    let mut out = String::new();
+    let mut depth = 0i32;
+    let mut seen_open = false;
+    for l in lines.iter().skip(start).take(10) {
+        out.push_str(l);
+        out.push(' ');
+        for c in l.chars() {
+            if c == '(' { depth += 1; seen_open = true; } else if c == ')' { depth -= 1; }
+        }
+        if seen_open && depth <= 0 { break; }
+        if !seen_open && l.contains(';') { break; }
+    }
+    out
+}
+
+/// 把“受污染标识符”的读取限制到真正可承载载荷的位置：`.length`/`.size()`/`.isEmpty()` 等
+/// 数值/布尔读取不构成注入值（如 `data.length`）。
+fn taint_ident_value_use(code: &str, ident: &str) -> bool {
+    if ident.is_empty() { return false; }
+    let bytes = code.as_bytes();
+    for (start, _) in code.match_indices(ident) {
+        let end = start + ident.len();
+        let prev_ok = code[..start].chars().next_back().map(|c| !ident_char(c)).unwrap_or(true);
+        let next_ok = code[end..].chars().next().map(|c| !ident_char(c)).unwrap_or(true);
+        if !prev_ok || !next_ok { continue; }
+        let after = code[end..].trim_start();
+        let after_code = after.trim_start_matches('(').trim_start();
+        let bounded = after.starts_with(".length") && after[".length".len()..].chars().next().map(|c| !ident_char(c)).unwrap_or(true)
+            || after.starts_with(".size(") || after.starts_with(".size (")
+            || after.starts_with(".isEmpty(") || after.starts_with(".isEmpty (")
+            || after.starts_with(".hashCode(") || after.starts_with(".hashCode (")
+            || after_code.starts_with(".size(") || after_code.starts_with(".isEmpty(");
+        if !bounded { return true; }
+        let _ = bytes;
+    }
+    false
+}
+
+/// RHS 的顶层纯变换白名单：只有可传递/加工值的纯函数才让污染继续传播；
+/// 未知调用的返回值（如下载/HTTP 响应对象）不再视为请求参数派生；净化器不传播。
+fn taint_preserving_call(name: &str) -> bool {
+    const SAN: [&str; 10] = ["encode", "escape", "htmlEscape", "escapeHtml", "escapeJava", "escapeXml", "sanitize", "encodeURIComponent", "encodeURI", "clean"];
+    if SAN.contains(&name) { return false; }
+    const ALLOW: [&str; 28] = ["toString", "trim", "strip", "substring", "split", "replace", "replaceAll", "replaceFirst", "toLowerCase", "toUpperCase", "getBytes", "toCharArray", "chars", "concat", "valueOf", "format", "join", "append", "insert", "copyOf", "copyOfRange", "of", "asList", "stream", "map", "collect", "toList", "toSet"];
+    // 不再把任意 get*()/is*() 当作纯变换：`service.getBy(name)` 里参数虽被 tainted 使用，
+    // 返回值是未知调用结果而非已证明的派生值；只有显式纯字符串/集合变换才传播污染。
+    ALLOW.contains(&name)
+}
+
+fn calls_taint_preserving(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i;
+            while j > 0 && bytes[j - 1].is_ascii_whitespace() { j -= 1; }
+            let end = j;
+            while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_' || bytes[j - 1] == b'$') { j -= 1; }
+            if j < end {
+                let callee = &code[j..end];
+                if !matches!(callee, "if" | "for" | "while" | "switch" | "catch" | "synchronized" | "return" | "throw" | "assert" | "super" | "this") && !taint_preserving_call(callee) {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 表达式（已含在 RHS / sink 实参中）是否携带可注入的请求污染。
+fn expr_carries_taint(expr: &str, tainted: &BTreeSet<String>) -> bool {
+    let code = strip_string_literals(expr);
+    if !calls_taint_preserving(&code) { return false; }
+    tainted.iter().any(|t| taint_ident_value_use(&code, t))
+}
+
+/// 取 sink 调用（最右顶层调用，方法链取最后一段）的实参文本。
+fn last_thinking_call_args(expr: &str) -> Option<&str> {
+    let bytes = expr.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    let mut open: Option<usize> = None;
+    let mut last: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped { escaped = false; } else if b == b'\\' { escaped = true; } else if b == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' { quote = Some(b); i += 1; continue; }
+        if b == b'(' {
+            if depth == 0 { open = Some(i + 1); }
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(o) = open.take() { last = Some((o, i)); }
+            }
+            if depth < 0 { break; }
+        }
+        i += 1;
+    }
+    last.map(|(a, b)| &expr[a..b])
+}
+
+/// sink 的可控实参：header_injection 的第二个参数（header 值）才是注入载值；
+/// 第一个参数（header 名）固定不算（如常量 Content-Length）。
+fn sink_control_args(kind: &str, sink_expr: &str) -> Option<String> {
+    let args = last_thinking_call_args(sink_expr)?;
+    let parts = split_top_args(args);
+    let parts: Vec<&str> = parts.into_iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() { return None; }
+    let use_parts: &[&str] = if kind == "header_injection" && parts.len() >= 2 { &parts[1..] } else { &parts[..] };
+    Some(use_parts.join(","))
+}
+
+#[derive(Debug, Clone)]
+struct ParamTaintProof {
+    sources: Vec<String>,
+    propagations: Vec<Value>,
+}
+
+/// 同一 HTTP handler 函数体内的参数级 def-use（保守）。
+/// 返回 Some 表示 sink 的可注入实参确实由请求绑定参数经赋值/纯变换得到；
+/// 空 sources 或 None 表示未成立（不把未知调用返回值/响应对象/长度当可控数据）。
+fn intraproc_param_taint(content: &str, handler_line: u32, sink_line: u32, kind: &str, sink_expr: &str) -> Option<ParamTaintProof> {
+    if sink_line <= handler_line { return None; }
+    let sig = handler_signature_text(content, handler_line);
+    let params = request_params_of(&sig);
+    if params.is_empty() { return None; }
+    let mut taint: BTreeSet<String> = BTreeSet::new();
+    let mut sources: Vec<String> = Vec::new();
+    for p in params.iter().filter(|p| p.bound) {
+        taint.insert(p.name.clone());
+        sources.push(format!("{}:{}", p.name, if p.ty.is_empty() { "untyped" } else { p.ty.as_str() }));
+    }
+    if taint.is_empty() { return None; }
+    let lines: Vec<&str> = content.lines().collect();
+    let lo = handler_line as usize;
+    let hi = (sink_line as usize).saturating_sub(1).min(lines.len());
+    let mut propagations: Vec<Value> = Vec::new();
+    for i in lo..hi {
+        let raw = lines.get(i).copied().unwrap_or("");
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") { continue; }
+        // 找顶层赋值符 `=`/`+=`（跳过比较、箭头、字符串）。
+        let bytes = raw.as_bytes();
+        let mut quote = false;
+        let mut esc = false;
+        let mut depth = 0i32;
+        let mut op: Option<(usize, bool)> = None; // (byte idx, is_plus_eq)
+        for (bi, ch) in raw.char_indices() {
+            if quote {
+                if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' || ch == '\'' { quote = false; }
+                continue;
+            }
+            if ch == '"' || ch == '\'' { quote = true; continue; }
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '=' if depth == 0 => {
+                    let prev = if bi == 0 { b' ' } else { bytes[bi - 1] };
+                    let next = bytes.get(bi + 1).copied().unwrap_or(b' ');
+                    if prev == b'+' {
+                        op = Some((bi, true));
+                        break;
+                    }
+                    if matches!(prev, b'=' | b'!' | b'<' | b'>') || next == b'=' || next == b'>' { continue; }
+                    op = Some((bi, false));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = t;
+        let Some((eq, plus)) = op else { continue };
+        let rhs = &raw[eq + 1 + if plus { 0 } else { 0 }..];
+        let lhs = raw[..if plus { eq.saturating_sub(1) } else { eq }].trim();
+        // LHS 必须是简单局部变量（允许 final/类型声明）；字段/数组元素/成员赋值不跟踪。
+        let lhs_tail = lhs.trim_end();
+        let lhs_name: String = lhs_tail.chars().rev().take_while(|c| ident_char(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        if lhs_name.is_empty() || matches!(lhs_name.as_str(), "if" | "for" | "while" | "switch" | "return") { continue; }
+        let before_name = &lhs_tail[..lhs_tail.len() - lhs_name.len()];
+        if before_name.trim_end().ends_with('.') || before_name.trim_end().ends_with(']') { continue; }
+        let rhs_tainted = expr_carries_taint(rhs, &taint);
+        if rhs_tainted || (plus && taint.contains(&lhs_name)) {
+            if taint.insert(lhs_name.clone()) {
+                propagations.push(json!({"to": lhs_name, "line": i + 1, "expr": t.chars().take(180).collect::<String>()}));
+            }
+        } else if !plus {
+            // 简单局部变量被不含污染的值重新赋值 ⇒ 旧污染被覆盖。
+            taint.remove(&lhs_name);
+        }
+    }
+    let args = sink_control_args(kind, sink_expr)?;
+    if expr_carries_taint(&args, &taint) {
+        Some(ParamTaintProof { sources, propagations })
+    } else {
+        None
+    }
+}
+
 fn request_sourced(sink_expr: &str, sink_def_sig: &str, context: &str, steps: &[Value]) -> bool {
     // 证据优先级：函数签名（参数/注解）> 表达式里的高信号请求对象。
     // 只看签名可避免把"远程响应 body"误判成请求输入（zfile 的 /115、/sharepoint 即此误报）。
@@ -2385,6 +2747,53 @@ pub(crate) fn candidates(
             "register(", "addListener(", "addHandler(", "subscribe(", "setHandler(", "on(",
             "addCallback(", "handler(",
         ];
+        // 2026-12-24：`on(` 这类带左括号的模式是**后缀**，旧实现用 `t.contains(r)` 会命中
+        // `setLoginLocation(` 里的 `on(` / `processTag(` 里的等任何以 on 结尾的方法名，
+        // 再把紧随其后的 `SomeHelper.getRealIp(...)` 误注册成 callback 入口。
+        // 必须要求模式左边界是标识符边界（行首或 `.`/`(` 等非标识符字符），且左括号不是
+        // 字符串里的文本；紧随其后的标识符还必须是函数引用（后面不是 `(`），不能是调用结果。
+        fn callback_pattern_at(text: &str, at: usize, pat: &str) -> bool {
+            let before_ok = at == 0
+                || text[..at]
+                    .chars()
+                    .next_back()
+                    .map(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(true);
+            if !before_ok {
+                return false;
+            }
+            // 单/双引号字符串内的 `on(` 不是可执行注册语法。
+            let mut quote: Option<char> = None;
+            let mut escaped = false;
+            for (i, c) in text.char_indices() {
+                if i >= at {
+                    break;
+                }
+                if let Some(q) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == q {
+                        quote = None;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                }
+            }
+            if quote.is_some() {
+                return false;
+            }
+            let tail = &text[at + pat.len()..];
+            let name_len = tail
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$' || *c == '.')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            let name_tail = &tail[name_len..];
+            let is_function_ref = !name_tail.trim_start().starts_with('(');
+            is_function_ref
+        }
         let mut added = 0usize;
         for (path, content) in files.iter() {
             if added >= 500 {
@@ -2392,23 +2801,36 @@ pub(crate) fn candidates(
             }
             for line_text in content.lines() {
                 let t = line_text.trim();
+                if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+                    continue;
+                }
                 if !REG.iter().any(|r| t.contains(r)) {
                     continue;
                 }
                 let mut hit: Option<(usize, u32, String)> = None;
                 for r in REG {
-                    let Some(pos) = t.find(r) else { continue };
-                    let after = t[pos + r.len()..].trim_start();
-                    let name: String = after
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
-                        .collect();
-                    let last = name.rsplit('.').next().unwrap_or("").to_string();
-                    if last.len() < 4 {
-                        continue;
+                    let mut from = 0usize;
+                    while let Some(rel) = t[from..].find(r) {
+                        let pos = from + rel;
+                        if !callback_pattern_at(t, pos, r) {
+                            from = pos + r.len();
+                            continue;
+                        }
+                        let after = t[pos + r.len()..].trim_start();
+                        let name: String = after
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                            .collect();
+                        let last = name.rsplit('.').next().unwrap_or("").to_string();
+                        if last.len() >= 4 {
+                            if let Some((f, l)) = pre.name_defs.get(&last).and_then(|v| v.first()).copied() {
+                                hit = Some((f, l, last));
+                                break;
+                            }
+                        }
+                        from = pos + r.len();
                     }
-                    if let Some((f, l)) = pre.name_defs.get(&last).and_then(|v| v.first()).copied() {
-                        hit = Some((f, l, last));
+                    if hit.is_some() {
                         break;
                     }
                 }
@@ -2677,12 +3099,24 @@ pub(crate) fn candidates(
                 .get(rev[0].0)
                 .and_then(|(_, c)| c.lines().nth(entry_handler_line.saturating_sub(1) as usize))
                 .unwrap_or("");
-            let params = params_of(entry_sig);
-            let derived = files
-                .get(rev[0].0)
-                .map(|(_, c)| derived_from_params(c, entry_handler_line, line, &params))
-                .unwrap_or_default();
-            let param_mapped = !params.is_empty() && sink_uses_params(sink_expr, &params, &derived);
+            // 旧 params_of/derived_from_params 仍由 request_sourced 的既有测试覆盖；
+            // confirm 路径不再读取这两个字符串启发式集合。
+            // 2026-12-24：`param_def_use` 只给**严格证明**的同函数参数级污点：
+            // 入口是真实 HTTP handler（非 callback/library_entry），sink 就在同一个函数体内，
+            // handler 的请求数据形参经简单赋值/纯变换到达 sink 的可注入实参。旧的字符串 contains
+            // 启发式（`params_of`/`derived_from_params`）只保留为 request_sourced 名字级线索，
+            // 不再允许触发 confirmed；否则 `data.length`、响应对象、单字母参数都能“变可控”。
+            let same_handler_fn = fi == rev[0].0 && sink_def_line == entry_handler_line;
+            let true_http = entry_info.get("entry_kind").and_then(|v| v.as_str()) == Some("http")
+                && entry_info.get("route").and_then(|v| v.as_str()).map(|r| !r.starts_with("callback:") && r != "library_entry").unwrap_or(false);
+            let proof = if same_handler_fn && true_http {
+                files
+                    .get(fi)
+                    .and_then(|(_, c)| intraproc_param_taint(c, entry_handler_line, line, kind, sink_expr))
+            } else {
+                None
+            };
+            let param_mapped = proof.is_some();
             let controllable = param_mapped || request_sourced(sink_expr, sink_sig, &ctx, &steps);
             let ctrl_label = if param_mapped { "parameter_mapped" } else { "request_sourced" };
             let ctrl_basis = if param_mapped { "param_def_use" } else { "name_heuristic" };
@@ -2754,7 +3188,8 @@ pub(crate) fn candidates(
             }
             let guard_ok = blocking_guards == 0 && direct_guards == 0;
             let control_ok = controllable && !arg_constant && !grammar_safe;
-            let strong_control = ctrl_basis == "param_def_use";
+            // confirm 只认本版新增的严格证明（proof），不是字符串 basis 标签本身。
+            let strong_control = proof.is_some();
             let mut evidence_passed: Vec<&'static str> = Vec::new();
             if locus_ok {
                 evidence_passed.push("locus");
@@ -2847,6 +3282,12 @@ pub(crate) fn candidates(
                 "breakpoints": breakpoints,
                 "controllability": if controllable { ctrl_label } else { "unknown" },
                 "controllability_basis": if controllable { ctrl_basis } else { "none" },
+                "controllability_proof": proof.as_ref().map(|p| json!({
+                    "kind": "intraproc_request_param_def_use",
+                    "scope": "same_handler_function",
+                    "sources": p.sources,
+                    "propagations": p.propagations,
+                })).unwrap_or(Value::Null),
                 "uncertainty": {"level": if reasons.is_empty() { "low" } else { "medium" }, "reasons": reasons},
                 "verdict_candidates": ["reachable_unauthenticated", "reachable_authenticated", "unreachable"],
                 "falsify": [format!("ctx-audit chain <ROOT> --id {cid}")],
@@ -3091,5 +3532,127 @@ mod literal_tests {
         ));
         assert!(!constant_sink_argument("header_injection", "response.addHeader(\"X\", userInput);"));
         assert!(!constant_sink_argument("header_injection", "response.addHeader(\"Content-Length\", \"\" + data.length);"));
+    }
+}
+
+#[cfg(test)]
+mod confirmed_chain_tests {
+    use super::*;
+
+    const DEMO: &str = r#"
+public class DemoController {
+    @GetMapping("/x")
+    public void direct(String name, HttpServletResponse response) {
+        response.setHeader("X-Name", name);
+    }
+
+    @GetMapping("/length")
+    public void length(HttpServletResponse response, String tables) {
+        byte[] data = service.downloadCode(tables);
+        int unused = data.length;
+        response.setHeader("Content-Length", "" + data.length);
+    }
+
+    @GetMapping("/constant")
+    public void constant(String name, HttpServletResponse response) {
+        response.setHeader("Content-Disposition", "attachment; filename=report.zip");
+    }
+
+    @GetMapping("/derived")
+    public void derived(String name, HttpServletResponse response) {
+        String lower = name.trim().toLowerCase();
+        String label = "Hello " + lower;
+        response.setHeader("X", label);
+    }
+
+    @GetMapping("/sanitized")
+    public void sanitized(String name, HttpServletResponse response) {
+        String safe = HtmlUtils.htmlEscape(name);
+        response.setHeader("X", safe);
+    }
+
+    @GetMapping("/reset")
+    public void reset(String name, HttpServletResponse response) {
+        String value = name;
+        value = "fixed";
+        response.setHeader("X", value);
+    }
+}
+public class Helper {
+    public static void child(HttpServletResponse response, String tables) {
+        byte[] data = service.downloadCode(tables);
+        response.setHeader("Content-Length", "" + data.length);
+    }
+}
+"#;
+
+    fn files_of(src: &str) -> Vec<(String, String)> {
+        vec![("DemoController.java".to_string(), src.to_string())]
+    }
+
+    fn chains_of(files: &[(String, String)]) -> Vec<Value> {
+        let entries = crate::code_intel_tools::chain::collect_entries(files, "demo-id");
+        let auth = BTreeMap::new();
+        let (chains, _stats) = candidates(files, &entries, &auth, None, None, None, true, 0, None);
+        chains
+    }
+
+    fn found<'a>(chains: &'a [Value], kind: &str, line: u64) -> Option<&'a Value> {
+        chains.iter().find(|c| c["sink"]["kind"] == kind && c["sink"]["line"] == line)
+    }
+
+    fn line_of(src: &str, needle: &str) -> u32 {
+        (src.lines().position(|l| l.contains(needle)).expect(needle) + 1) as u32
+    }
+
+    #[test]
+    fn confirmed_requires_request_param_to_reach_header_value() {
+        let chains = chains_of(&files_of(DEMO));
+        // response.setHeader("X-Name", name) with request param `name`.
+        let c = found(&chains, "header_injection", line_of(DEMO, "setHeader(\"X-Name\", name)") as u64).expect("direct tainted header chain");
+        assert_eq!(c["evidence"]["tier"], "confirmed", "{c}");
+        assert_eq!(c["controllability"], "parameter_mapped");
+        assert_eq!(c["controllability_basis"], "param_def_use");
+        let proof = &c["controllability_proof"];
+        assert_eq!(proof["kind"], "intraproc_request_param_def_use");
+        assert_eq!(proof["sources"][0], "name:String");
+        // Content-Length from data.length (numeric property) must NOT be confirmed.
+        let length = found(&chains, "header_injection", line_of(DEMO, "\"Content-Length\", \"\" + data.length") as u64).expect("length chain");
+        assert_ne!(length["evidence"]["tier"], "confirmed", "{length}");
+        assert!(length["controllability_proof"].is_null(), "{length}");
+        // constant filename must stay out of confirmed (killed at argument).
+        let constant = found(&chains, "header_injection", line_of(DEMO, "filename=report.zip") as u64).expect("constant chain");
+        assert_ne!(constant["evidence"]["tier"], "confirmed", "{constant}");
+    }
+
+    #[test]
+    fn transform_propagates_but_sanitizer_stops_and_overwrite_clears() {
+        // Intraprocedural proof is a function-level unit: probe the same helper used by candidates.
+        let (_, content) = &files_of(DEMO)[0];
+        let handler = line_of(DEMO, "public void derived(");
+        let sink = line_of(DEMO, "setHeader(\"X\", label)");
+        let p = intraproc_param_taint(content, handler, sink, "header_injection", "response.setHeader(\"X\", label);")
+            .expect("trim/toLower/label concat remains tainted");
+        assert_eq!(p.sources, vec!["name:String".to_string()]);
+        assert!(p.propagations.len() >= 2, "{:?}", p.propagations);
+        assert!(intraproc_param_taint(content, line_of(DEMO, "public void sanitized("), line_of(DEMO, "setHeader(\"X\", safe)"), "header_injection", "response.setHeader(\"X\", safe);").is_none());
+        assert!(intraproc_param_taint(content, line_of(DEMO, "public void reset("), line_of(DEMO, "setHeader(\"X\", value)"), "header_injection", "response.setHeader(\"X\", value);").is_none(), "reassignment to constant must clear taint");
+    }
+
+    #[test]
+    fn response_object_and_cross_function_are_not_confirmed() {
+        // `response` is HttpServletResponse, excluded from sources (only name is a source).
+        let params = request_params_of("public void f(String name, HttpServletResponse response)");
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].name, "name");
+        assert!(params[0].bound);
+        assert_eq!(params[1].name, "response");
+        assert!(!params[1].bound);
+        // Unknown call results and response getters do not count as tainted values.
+        let tainted: BTreeSet<String> = ["name".to_string()].into_iter().collect();
+        assert!(!expr_carries_taint("service.getBy(name)", &tainted));
+        assert!(!expr_carries_taint("data.length", &tainted));
+        assert!(expr_carries_taint("name.trim()", &tainted));
+        assert!(!expr_carries_taint("name.trim()", &BTreeSet::new()));
     }
 }

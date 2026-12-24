@@ -79,6 +79,123 @@ const KEYWORDS: [&str; 30] = [
     "println", "print", "log", "require", "import", "assert", "super", "this", "yield",
 ];
 
+/// Java 方法声明名（供名字级调用图建边）。
+///
+/// 旧实现要求 `(` `)` `{` 在同一行且无 `=`：
+/// - 注解行 `@GetMapping("/synchDb/{tableName}")` 的 `{tableName}` 被当成花括号，
+///   `ident_before_paren` 又把 `GetMapping` 收录为“方法定义” → 伪定义挤占了最近定义槽位；
+/// - Allman 花括号（常见于 `)`/`throws` 在签名行、`{` 在下一行的代码库）的真方法全部丢失 →
+///   私有 helper 不入图、入口 handler_line 指到上一条注解、链步骤 symbol 变成 `GetMapping`。
+///
+/// 这里按声明形状收窄：至少要有 `返回类型/修饰符 + 方法名` 两个 token、行首不是 `@`、
+/// 不是控制流/调用/匿名类/赋值；`)` 后的剩余部分要么同行有 `{`，要么下一非空行以 `{` 开头。
+/// 多行参数表仍由 `probe::definitions_multi` 补，不在本函数范围。
+fn java_method_name(raw: &str, next_nonempty: Option<&str>) -> Option<String> {
+    let mut t = raw.trim();
+    if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') || t.starts_with('}') {
+        return None;
+    }
+    // 行首注解（`@Override public Foo bar()` / `@SuppressWarnings("x") Foo bar()`）：剥掉后再判声明。
+    let mut stripped_annotation = false;
+    while t.starts_with('@') {
+        let mut end = 1usize;
+        let bytes = t.as_bytes();
+        while end < t.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.') {
+            end += 1;
+        }
+        if end < t.len() && bytes[end] == b'(' {
+            let mut depth = 0i32;
+            let mut j = end;
+            while j < t.len() {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            end = j;
+        }
+        t = t[end..].trim_start();
+        stripped_annotation = true;
+    }
+    if stripped_annotation && t.is_empty() {
+        return None;
+    }
+    if t.contains('=') {
+        return None;
+    }
+    let open = t.find('(')?;
+    let before = t[..open].trim_end();
+    let parts: Vec<&str> = before.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if matches!(
+        parts[0],
+        "if" | "else" | "for" | "while" | "do" | "switch" | "try" | "catch" | "finally" | "return"
+            | "throw" | "new" | "case" | "assert" | "class" | "interface" | "enum" | "record" | "package"
+            | "import" | "extends" | "implements" | "synchronized" | "this" | "super"
+    ) {
+        return None;
+    }
+    // 与首个 '(' 配对的 ')'（跳过字符串/字符字面量里的括号）。
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut close: Option<usize> = None;
+    for (i, c) in t[open..].char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let name = ident_before_paren(t)?;
+    if matches!(
+        name.as_str(),
+        "if" | "else" | "for" | "while" | "do" | "switch" | "try" | "catch" | "finally" | "return"
+            | "throw" | "new" | "case" | "assert" | "super" | "this" | "function" | "sizeof" | "typeof"
+    ) {
+        return None;
+    }
+    let rest = t[close + 1..].trim();
+    if rest.contains('{') {
+        return Some(name);
+    }
+    // 同行没有 `{`：只接受空尾或 `throws ...`，且下一非空行必须就是 `{`。
+    if (rest.is_empty() || rest.starts_with("throws"))
+        && next_nonempty.map(|n| n.trim_start().starts_with('{')).unwrap_or(false)
+    {
+        return Some(name);
+    }
+    None
+}
+
 pub(crate) fn definitions(content: &str, lang: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for (idx, raw) in content.lines().enumerate() {
@@ -126,17 +243,12 @@ pub(crate) fn definitions(content: &str, lang: &str) -> Vec<(String, u32)> {
                 }
             }
             "java" => {
-                if t.contains('(')
-                    && t.contains(')')
-                    && t.contains('{')
-                    && !t.contains('=')
-                    && !["if", "for", "while", "switch", "return", "new "]
-                        .iter()
-                        .any(|k| t.starts_with(k))
-                {
-                    if let Some(name) = ident_before_paren(t) {
-                        out.push((name, ln));
-                    }
+                let next_nonempty = content
+                    .lines()
+                    .skip(idx + 1)
+                    .find(|l| !l.trim().is_empty());
+                if let Some(name) = java_method_name(raw, next_nonempty) {
+                    out.push((name, ln));
                 }
             }
             "py" => {
@@ -1931,5 +2043,68 @@ mod tests {
             .filter(|(n, l, _, _, _)| n == "parseObject" && *l > 2)
             .count();
         assert!(real >= 2, "real={real}");
+    }
+
+    #[test]
+    fn java_definitions_accept_allman_and_skip_mapping_annotations() {
+        let src = concat!(
+            "public class DemoController {\n",
+            "    @GetMapping(\"/synchDb/{tableName}\")\n",
+            "    public List<Demo> list()\n",
+            "    {\n",
+            "        return null;\n",
+            "    }\n",
+            "    @Override public void inline(String x)\n",
+            "    {\n",
+            "    }\n",
+            "    private static void helper(String a, String b) throws IOException\n",
+            "    {\n",
+            "    }\n",
+            "    @PostMapping(\"/edit\") public AjaxResult edit(@Validated Demo d) { return null; }\n",
+            "    public void compact() { return; }\n",
+            "}\n",
+        );
+        let defs = definitions(src, "java");
+        let names: Vec<&str> = defs.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"list"), "{defs:?}");
+        assert!(names.contains(&"inline"), "{defs:?}");
+        assert!(names.contains(&"helper"), "{defs:?}");
+        assert!(names.contains(&"edit"), "{defs:?}");
+        assert!(names.contains(&"compact"), "{defs:?}");
+        // 注解名称（GetMapping / PostMapping）和类名/控制流关键字不得被当作方法定义。
+        assert!(!names.iter().any(|n| n.ends_with("Mapping")), "annotation pseudo-definition leaked: {defs:?}");
+        assert!(!names.iter().any(|n| *n == "if" || *n == "for" || *n == "return" || *n == "DemoController"), "{defs:?}");
+    }
+
+    #[test]
+    fn java_definitions_skip_anonymous_blocks_and_assignments() {
+        let src = concat!(
+            "public class Demo {\n",
+            "    Runnable r = () -> System.out.println(\"x\");\n",
+            "    Object x = callSomething();\n",
+            "    if (check(a, b)) {\n",
+            "    }\n",
+            "    private void real() throws Exception\n",
+            "    {\n",
+            "    }\n",
+            "}\n",
+        );
+        let defs = definitions(src, "java");
+        let names: Vec<&str> = defs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["real"], "{defs:?}");
+    }
+
+    #[test]
+    fn java_multiline_parameters_are_added_by_probe_definitions_multi() {
+        let src = concat!(
+            "public class Demo {\n",
+            "    public void multi(String first,\n",
+            "        String second) {}\n",
+            "}\n",
+        );
+        // chain::definitions 只处理完整签名；多行参数表由 probe::definitions_multi 补名。
+        assert!(definitions(src, "java").is_empty(), "{:?}", definitions(src, "java"));
+        let defs = probe::definitions_multi(src, "java");
+        assert!(defs.iter().any(|(n, _)| n == "multi"), "{defs:?}");
     }
 }

@@ -70,11 +70,13 @@ fn is_state_changing_method(m: &str) -> bool {
 }
 
 /// 候选链在漏斗被淘汰后“距 confirmed 还缺什么”的一句话说明（按 killed_at 分档）。
-/// confirmed 需全过且 controllability_basis=param_def_use、符号解析非 local_wrapper；
-/// 这些是证据条件，不是阈值——把启发式直接叫 confirmed 会变成误报。
+/// confirmed 需全过且严格同函数请求参数污点证明（controllability_proof.kind=...）、
+/// 符号解析非 local_wrapper；这些是证据条件，不是阈值——把启发式直接叫 confirmed 会变成误报。
+/// "proof" 是未到某一淘汰级、但 proof=null 的名字级/伪入口候选所缺的严格证明。
 fn chain_missing_hint(killed: &str) -> &'static str {
     match killed {
         "control" => "可控性未到参数级：需要入口参数 def-use 到汇（controllability=parameter_mapped）；当前仅名字级 request_sourced/unknown",
+        "proof" => "缺严格同函数请求参数污点证明（controllability_proof=null）：仅 HTTP handler 的请求数据形参经赋值/纯变换到汇的可注入实参才可确认，名字级线索/回调或库伪入口不够",
         "argument" => "汇目标参数是常量（如固定 header/固定文件名）；即便入口可控也不可注入",
         "reach" => "入口→汇的调用边证据不足（推断边过多或链不完整）",
         "guard" => "存在阻断/相关守卫，或守卫支配关系未排除",
@@ -503,11 +505,21 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "killed_at": ev["killed_at"].clone(),
             "passed": ev["passed"].clone(),
             "controllability": c["controllability"].clone(),
+            "controllability_basis": c["controllability_basis"].clone(),
+            "controllability_proof": c["controllability_proof"].clone(),
             "score": c["score"].clone(),
             "fact": format!("tier={tier} · killed_at={killed} · entry_auth={} · ctrl={}", entry["auth"].as_str().unwrap_or("unknown"), c["controllability"].as_str().unwrap_or("unknown")),
             "why": if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
             // 距 confirmed 缺什么（按 killed_at / 证据字段）；让读者知道“升档还差哪一步”而不是只看 tier。
-            "missing_for_confirmed": if tier == "confirmed" { "无（已 confirmed 需人工/动态终验）" } else if killed.is_empty() { chain_missing_hint("") } else { chain_missing_hint(killed) },
+            "missing_for_confirmed": if tier == "confirmed" && !c["controllability_proof"].is_null() {
+                "无（严格证据级已通过；仍需人工/动态终验）"
+            } else if killed.is_empty() && c["controllability_proof"].is_null() {
+                chain_missing_hint("proof")
+            } else if killed.is_empty() {
+                chain_missing_hint("")
+            } else {
+                chain_missing_hint(killed)
+            },
             "tier_basis": ev["tier_basis"].clone(),
             "symbol_resolution": ev["symbol_resolution"].clone(),
             "entry_kind": entry["entry_kind"].clone(),
@@ -910,12 +922,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "funnel": chain_funnel,
                 "total": chains.len(),
                 // 距 confirmed 的阻塞分布（tier 证据字段派生；明确 confirmed 需要的额外条件）：
-                // confirmed 需 control_ok + controllability_basis=param_def_use + 全漏斗通过 + 非 local_wrapper。
-                "confirmed_requirements": ["locus", "symbol", "reach", "guard", "control=parameter_mapped", "!argument_constant", "!grammar_safe", "symbol_resolution!=local_wrapper", "entry 明确（route 非 callback: 伪入口）"],
+                // confirmed 需严格同函数请求参数污点证明 + 全漏斗通过 + 非 local_wrapper。
+                // controllability_basis 的标签不再是证明；proof 必须非 null（见 lead.controllability_proof）。
+                "confirmed_requirements": ["locus", "symbol", "reach", "guard", "control=parameter_mapped", "controllability_proof.kind=intraproc_request_param_def_use", "entry_kind=http（非 callback/library_entry 伪入口）", "!argument_constant", "!grammar_safe", "symbol_resolution!=local_wrapper"],
+                "proof_required": true,
+                "proof_candidates_total": chains.iter().filter(|c| !c["controllability_proof"].is_null()).count(),
                 "by_tier": chain_funnel["by_tier"].clone(),
                 "killed_at": chain_funnel["killed_at"].clone(),
                 "confirmed_blockers": {
-                    "named_controllability": chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use")).count(),
+                    // 仅计严格证明候选；仅字符串 basis 标签而无 proof 的历史候选不算 named controllability。
+                    "named_controllability": chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use") && c["controllability_proof"]["kind"].as_str() == Some("intraproc_request_param_def_use")).count(),
                     "no_entry_or_callback_entry": chains.iter().filter(|c| c["entry"].is_null() || c["entry"]["route"].as_str().map(|r| r.starts_with("callback:")).unwrap_or(false)).count(),
                     "structural_but_not_confirmed": chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("structural")).count(),
                 },
@@ -1165,6 +1181,10 @@ pub fn triage_markdown(v: &Value) -> String {
                 let structural = cb.get("structural_but_not_confirmed").and_then(|z| z.as_u64()).unwrap_or(0);
                 line.push_str(&format!(" · 距 confirmed 阻塞: 无入口/callback 伪入口 {} · 有入口但缺参数级可控性 {} · structural 未 confirmed {}", no_entry, named, structural));
             }
+            // 严格 proof 候选数（新字段；旧最小报告缺字段时不输出）。
+            if let Some(p) = ch.get("proof_candidates_total").and_then(|z| z.as_u64()) {
+                line.push_str(&format!(" · 严格参数级证明 {}", p));
+            }
             s.push_str(&line);
             s.push('\n');
         }
@@ -1313,11 +1333,12 @@ mod tests {
 
     #[test]
     fn chain_missing_hint_is_non_empty_for_every_killed_stage() {
-        for k in ["control", "argument", "reach", "guard", "grammar", "symbol", "locus", ""] {
+        for k in ["proof", "control", "argument", "reach", "guard", "grammar", "symbol", "locus", ""] {
             assert!(!chain_missing_hint(k).is_empty(), "empty hint for {k}");
         }
         assert!(chain_missing_hint("control").contains("可控性"));
         assert!(chain_missing_hint("argument").contains("常量"));
+        assert!(chain_missing_hint("proof").contains("proof") && chain_missing_hint("proof").contains("证明"));
     }
 
     #[test]
@@ -1426,5 +1447,57 @@ mod tests {
         let x1 = ev2["per_finding"].as_array().unwrap().iter().find(|f| f["id"] == "X1").unwrap();
         assert_eq!(x1["strong_hits"], 1, "{x1}");
         assert_eq!(x1["strong_evidence_count"], 1, "{x1}");
+    }
+
+    /// 严格参数级证明进入 triage lead（而不是只让人看一个字符串标签）；
+    /// 无 proof 的名字级线索不计入“有入口但缺参数级可控性”的已证候选。
+    #[test]
+    fn triage_exposes_intraproc_proof_and_only_counts_proven_candidates() {
+        let root = std::env::temp_dir().join(format!("ctx-audit-param-proof-triage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("src/main/java/app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("DemoController.java"), concat!(
+            "package app;\n",
+            "@RestController\n",
+            "public class DemoController {\n",
+            "    @GetMapping(\"/greet\")\n",
+            "    public String greet(String name, HttpServletResponse response) {\n",
+            "        String label = name.trim();\n",
+            "        response.setHeader(\"X-Name\", label);\n",
+            "        response.setHeader(\"Content-Length\", \"\" + label.length());\n",
+            "        return \"ok\";\n",
+            "    }\n",
+            "}\n",
+        )).unwrap();
+        let report = audit_triage_report(&root, 0, None).expect("triage report");
+        let chains = report["facts"]["chains"].clone();
+        assert_eq!(chains["by_tier"]["confirmed"], 1, "{chains}");
+        assert_eq!(chains["confirmed_blockers"]["named_controllability"], 1, "{chains}");
+        assert_eq!(chains["confirmed_blockers"]["no_entry_or_callback_entry"], 0, "{chains}");
+        assert_eq!(chains["proof_required"], true, "{chains}");
+        assert_eq!(chains["proof_candidates_total"], 1, "{chains}");
+        let leads: Vec<&serde_json::Value> = report["leads"].as_array().unwrap().iter().filter(|l| l["source"] == "chain").collect();
+        assert_eq!(leads.len(), 2, "{}", report["leads"]);
+        let confirmed = leads.iter().find(|l| l["priority"] == "P1").expect("confirmed chain lead P1");
+        assert_eq!(confirmed["tier"], "confirmed", "{confirmed}");
+        assert_eq!(confirmed["controllability"], "parameter_mapped", "{confirmed}");
+        assert_eq!(confirmed["controllability_basis"], "param_def_use", "{confirmed}");
+        assert_eq!(confirmed["controllability_proof"]["kind"], "intraproc_request_param_def_use", "{confirmed}");
+        assert!(confirmed["controllability_proof"]["sources"].as_array().unwrap().iter().any(|s| s == "name:String"), "{confirmed}");
+        assert!(confirmed["controllability_proof"]["propagations"].as_array().unwrap().iter().any(|p| p["to"] == "label"), "{confirmed}");
+        // The sibling Content-Length uses label.length (numeric property), not the header value.
+        let other = leads.iter().find(|l| l["priority"] != "P1").expect("structural sibling chain");
+        assert_ne!(other["tier"], "confirmed", "{other}");
+        assert!(other["controllability_proof"].is_null(), "{other}");
+        // 数值实参链已被控制门拦在 control（不是“等人工终验”的已证候选）；
+        // 只有穿过所有漏斗级却无严格 proof 的伪/名字级候选才应给出 proof 缺失提示。
+        assert_eq!(other["tier"], "structural", "{other}");
+        assert_eq!(other["killed_at"], "control", "{other}");
+        assert!(other["missing_for_confirmed"].as_str().unwrap_or("").contains("可控性未到参数级"), "{other}");
+        let md = triage_markdown(&report);
+        assert!(md.contains("by_tier {confirmed=1, heuristic=0, structural=1}") || md.contains("confirmed=1"), "{md}");
+        assert!(md.contains("有入口但缺参数级可控性 1"), "{md}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
