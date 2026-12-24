@@ -2592,6 +2592,10 @@ fn chain_score(c: &Value) -> i32 {
     if c["entry"]["annotation_priority"].as_str() == Some("low") {
         s = s.saturating_sub(15);
     }
+    // 模板 XSS 桥接链：入口归属只是启发式渲染链接，证据强度按折扣排序（降权不改 tier / 可控性）。
+    if c["evidence"]["template_chain"].as_bool() == Some(true) {
+        s = s.saturating_sub(30);
+    }
     s
 }
 
@@ -3379,6 +3383,29 @@ pub(crate) fn candidates(
         }
     }
 
+    // 模板 XSS 候选：只由 project 驱动的内置模板证据面产生；
+    // 单独标记 evidence.template_chain=true，不经过 native 语法/调用图/守卫/可控性判据。
+    // 放在 native 循环之后、分层排序之前，由共用的 is_shown/score/sort/limit 统一处理。
+    if let Some(root) = project {
+        if include_builtin_sinks && sink_kind.map(|k| k == "xss").unwrap_or(true) {
+            let (tchains, tstats) = super::template_chain::template_xss_chains(root, files);
+            let raw = tchains.len();
+            let passed_locus = tchains.iter().filter(|c| {
+                c["evidence"]["passed"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("locus"))).unwrap_or(false)
+            }).count();
+            let passed_symbol = tchains.iter().filter(|c| {
+                c["evidence"]["passed"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("symbol"))).unwrap_or(false)
+            }).count();
+            let killed_reach = tchains.iter().filter(|c| c["evidence"]["killed_at"].as_str() == Some("reach")).count();
+            if raw > 0 {
+                *stats.entry("funnel_passed_locus".to_string()).or_default() += passed_locus;
+                *stats.entry("funnel_passed_symbol".to_string()).or_default() += passed_symbol;
+                *stats.entry("funnel_killed_reach".to_string()).or_default() += killed_reach;
+                chains.extend(tchains);
+            }
+            for (k, v) in tstats { stats.insert(k, v); }
+        }
+    }
     stats.insert("t_extract_ms".to_string(), t_extract as usize);
     stats.insert("t_sinks_ms".to_string(), t_sinks as usize);
     stats.insert("t_bfs_ms".to_string(), t2.elapsed().as_millis() as usize);
@@ -3397,8 +3424,11 @@ pub(crate) fn candidates(
     for c in chains.iter_mut() {
         let shown = is_shown(c);
         let mut score = chain_score(c);
+        // 模板桥接链的 "汇" 是模板指令，不是可被调用者引用的函数：不参与 native sink_dead_hint，
+        // 也不输出 sink_dead/sink_callers（缺省即未建模，不能写成 true 或 0 误导）。
+        let template_bridge = c["evidence"]["template_chain"].as_bool() == Some(true);
         // 死代码惩罚：汇所在函数在生产代码里没有调用者时，链的可达性不成立。
-        let dead = c
+        let dead = if template_bridge { (false, 0) } else { c
             .get("sink")
             .and_then(|s| s.get("file"))
             .and_then(|v| v.as_str())
@@ -3406,21 +3436,24 @@ pub(crate) fn candidates(
                 let line = c["sink"]["line"].as_u64().unwrap_or(0) as u32;
                 sink_dead_hint(files, f, line)
             })
-            .unwrap_or((false, 0));
+            .unwrap_or((false, 0))
+        };
         if dead.0 {
             score = score.saturating_sub(40);
         }
         if let Some(o) = c.as_object_mut() {
             o.insert("tier".to_string(), json!(if shown { "shown" } else { "candidate" }));
             o.insert("score".to_string(), json!(score));
-            if dead.1 == 0 {
-                o.insert("sink_dead".to_string(), json!(true));
-                o.insert(
-                    "sink_dead_basis".to_string(),
-                    json!("汇所在函数在生产代码里没有调用者（仅测试或无人调用）"),
-                );
+            if !template_bridge {
+                if dead.1 == 0 {
+                    o.insert("sink_dead".to_string(), json!(true));
+                    o.insert(
+                        "sink_dead_basis".to_string(),
+                        json!("汇所在函数在生产代码里没有调用者（仅测试或无人调用）"),
+                    );
+                }
+                o.insert("sink_callers".to_string(), json!(dead.1));
             }
-            o.insert("sink_callers".to_string(), json!(dead.1));
         }
     }
     chains.sort_by(|a, b| {

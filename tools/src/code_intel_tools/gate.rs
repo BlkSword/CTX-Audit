@@ -137,7 +137,7 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
     let auth = auth_map(root, &loaded.files, &id);
     let entries = collect_entries(&loaded.files, &id);
     let (chains, _stats) =
-        chain_scan::candidates(&loaded.files, &entries, &auth, None, None, None, true, 0, None);
+        chain_scan::candidates(&loaded.files, &entries, &auth, None, None, None, true, 0, Some(root));
 
     let mut routes: BTreeMap<String, Value> = BTreeMap::new();
     let mut route_guards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -208,7 +208,11 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
                 sink.get("kind").and_then(|v| v.as_str()),
             ) {
                 sinks.insert((f.to_string(), k.to_string()));
-                linked_sinks.insert((f.to_string(), k.to_string()));
+                // 模板桥接链的渲染边是启发式（tier=heuristic、killed_at=reach），不冒充已连到入口的
+                // linked_sink 让 --strict-sinks 直接阻断；模板 XSS 新增由 ui 证据面（可选 --strict-ui）报告。
+                if c["evidence"]["template_chain"].as_bool() != Some(true) {
+                    linked_sinks.insert((f.to_string(), k.to_string()));
+                }
                 let entry_auth = entry
                     .get("auth")
                     .and_then(|v| v.as_str())
@@ -920,7 +924,7 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
 
 fn tree_key(file_hash: &BTreeMap<String, u64>) -> u64 {
     // 版本盐：快照结构/判定规则变化时让旧缓存失效
-    let mut acc: u64 = fnv64("gate-snapshot-v6");
+    let mut acc: u64 = fnv64("gate-snapshot-v7");
     let mut items: Vec<(&String, &u64)> = file_hash.iter().collect();
     items.sort();
     for (p, h) in items {
@@ -949,7 +953,7 @@ fn load_snapshot_cached(
     let Some(dir) = cache_dir else { return load_snapshot_or_light(root, light) };
     // 有 git tree sha 时完全不用读文件即可判缓存；否则回退到"读文件 + 哈希"。
     let key = match explicit_key {
-        Some(ns) => fnv64(if light { "gate-snapshot-light-v3" } else { "gate-snapshot-v6" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
+        Some(ns) => fnv64(if light { "gate-snapshot-light-v4" } else { "gate-snapshot-v7" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
         None => {
             let loaded = super::index::load_files(root);
             let mut file_hash: BTreeMap<String, u64> = BTreeMap::new();
@@ -1513,4 +1517,60 @@ public class A {
         assert_eq!(r["summary"]["blocks"], 0);
         assert_eq!(r["summary"]["exit_code"], 0);
     }
+
+    /// 模板桥接链是启发式（killed_at=reach, tier=heuristic）：新增结构性模板 XSS 时，
+    /// 不能把它当作已连到入口的 linked sink 让 strict_sinks 直接阻断；仍由 ui 证据面 advisory 报出。
+    #[test]
+    fn template_bridge_chain_does_not_become_strict_linked_sink() {
+        let base = tmp("base-template-bridge");
+        let head = tmp("head-template-bridge");
+        let ctrl = r#"
+@RestController
+public class A {
+    @GetMapping("/ok")
+    public String ok() { return "ok"; }
+}
+"#;
+        let tpl_base = r#"<html><body><div th:text="${msg}">x</div></body></html>
+"#;
+        let tpl_head = r#"<html><body><div th:text="${msg}">x</div><div th:utext="${msg}">y</div></body></html>
+"#;
+        write_tree(&base, &[("src/A.java", ctrl), ("src/main/resources/templates/index.html", tpl_base)]);
+        write_tree(&head, &[("src/A.java", ctrl), ("src/main/resources/templates/index.html", tpl_head)]);
+        let strict = GateOptions { strict_sinks: true, strict_ui: false, ..GateOptions::default() };
+        let same = gate_report_with_options(&head, &head, &strict).unwrap();
+        assert_eq!(same["summary"]["blocks"], 0, "self compare no verdicts: {}", same["verdicts"]);
+        let snap = load_snapshot(&head).unwrap();
+        let xss_tpl: Vec<_> = snap.linked_sinks.iter().filter(|(f, k)| k == "xss" && f.starts_with("src/main/resources/templates/")).cloned().collect();
+        assert!(xss_tpl.is_empty(), "heuristic template chain must not enter linked_sinks: {xss_tpl:?}");
+        let r = gate_report_with_options(&base, &head, &strict).unwrap();
+        let kinds: Vec<&str> = r["verdicts"].as_array().unwrap().iter().map(|v| v["kind"].as_str().unwrap_or("")).collect();
+        assert!(kinds.contains(&"ui_xss_sink_added"), "template XSS drift is still visible via ui evidence: {kinds:?} {}", r["verdicts"]);
+        assert!(!kinds.contains(&"dangerous_sink_added"), "heuristic template bridge is not a strict linked sink: {kinds:?}");
+        assert_eq!(r["summary"]["blocks"], 0);
+        assert_eq!(r["summary"]["exit_code"], 0);
+    }
+
+/// 对照：直接构造 gate 的严格汇输入（head.linked_sinks 有 xss 汇、base 没有），严格模式仍判 dangerous_sink_added。
+/// 只验证 diff_fields 的闸门行为，不声称这是从真实 JS 源码得到的 native 链。
+#[test]
+fn native_linked_xss_sink_still_blocks_strict_sinks() {
+    let mk = |linked: bool| Snapshot {
+        file_hash: BTreeMap::new(), routes: BTreeMap::new(), route_guards: BTreeMap::new(), route_auth: BTreeMap::new(),
+        sinks: if linked { [("app/X.java".to_string(), "xss".to_string())].into_iter().collect() } else { BTreeSet::new() },
+        shown_sinks: BTreeSet::new(),
+        linked_sinks: if linked { [("app/X.java".to_string(), "xss".to_string())].into_iter().collect() } else { BTreeSet::new() },
+        indirect_sinks: BTreeSet::new(), auth_patterns: BTreeMap::new(), route_annotations: BTreeMap::new(),
+        ui_candidates: BTreeSet::new(), ui_tiers: BTreeMap::new(), url_candidates: BTreeSet::new(), url_tiers: BTreeMap::new(),
+        chain_count: if linked { 1 } else { 0 }, shown_count: 0,
+    };
+    let base = mk(false);
+    let head = mk(true);
+    let diffs = diff_fields(&base, &head, true, false, false);
+    let kinds: Vec<&str> = diffs.3.iter().map(|v| v["kind"].as_str().unwrap_or("")).collect();
+    assert!(kinds.contains(&"dangerous_sink_added"), "strict linked xss must block: {kinds:?}");
+    assert!(diffs.3.iter().any(|v| v["severity"] == "block"));
+    let default = diff_fields(&base, &head, false, false, false);
+    assert!(default.3.iter().all(|v| v["kind"] != "dangerous_sink_added"), "default must not block via linked_sinks: {:?}", default.3);
+}
 }

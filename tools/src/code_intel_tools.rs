@@ -38,6 +38,7 @@ mod routes;
 pub(crate) use routes::*;
 mod chain;
 mod chain_scan;
+mod template_chain;
 pub mod ant;
 pub mod di;
 mod chain_vocab;
@@ -3008,7 +3009,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let min_tier = input["min_tier"].as_str().unwrap_or("");
                 let auth = chain::auth_map(root, files, &id);
                 let entries = chain::collect_entries(files, &id);
-                let (mut chains, stats) = chain_scan::candidates(files, &entries, &auth, sink, entry, None, true, limit, None);
+                let (mut chains, stats) = chain_scan::candidates(files, &entries, &auth, sink, entry, None, true, limit, Some(root));
                 let rank = |t: &str| match t {
                     "confirmed" => 3,
                     "structural" => 2,
@@ -3059,7 +3060,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let chain_id = input["chain_id"].as_str().unwrap_or("");
                 let auth = chain::auth_map(root, files, &id);
                 let entries = chain::collect_entries(files, &id);
-                let (chains, _stats) = chain_scan::candidates(files, &entries, &auth, None, None, None, true, 0, None);
+                let (chains, _stats) = chain_scan::candidates(files, &entries, &auth, None, None, None, true, 0, Some(root));
                 let found = chains
                     .into_iter()
                     .find(|c| c.get("chain_id").and_then(|v| v.as_str()) == Some(chain_id));
@@ -3082,7 +3083,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let expect = input["expect"].as_str().unwrap_or("line_present");
                 let auth = chain::auth_map(root, files, &id);
                 let entries = chain::collect_entries(files, &id);
-                let (chains, _stats) = chain_scan::candidates(files, &entries, &auth, None, None, None, true, 0, None);
+                let (chains, _stats) = chain_scan::candidates(files, &entries, &auth, None, None, None, true, 0, Some(root));
                 let detail = chains
                     .into_iter()
                     .find(|c| c.get("chain_id").and_then(|v| v.as_str()) == Some(chain_id));
@@ -4511,7 +4512,7 @@ pub fn chain_dossier_report(project: &Path, chain_id: &str) -> Result<Value, Str
     let id = index::build_id(&loaded.files);
     let auth = chain::auth_map(project, &loaded.files, &id);
     let entries = chain::collect_entries(&loaded.files, &id);
-    let (chains, _stats) = chain_scan::candidates(&loaded.files, &entries, &auth, None, None, chain_vocab::load_vocab(project).as_ref(), true, 0, None);
+    let (chains, _stats) = chain_scan::candidates(&loaded.files, &entries, &auth, None, None, chain_vocab::load_vocab(project).as_ref(), true, 0, Some(project));
     let found = chains
         .into_iter()
         .find(|c| c.get("chain_id").and_then(|v| v.as_str()) == Some(chain_id))
@@ -4709,8 +4710,14 @@ pub fn trace_vulnerability_chain_report(
         .map(|s| s.to_string())
         .unwrap_or_else(|| archetype_for_sink(&sink_kind).to_string());
 
-    let payload = ant::payload_viability_report(project, &ef, el, &sf, sl, &arch)
-        .unwrap_or_else(|e| json!({"tier": "error", "error": e }));
+    let template_bridge = chain_obj.as_ref().map(|c| c["evidence"]["template_chain"].as_bool() == Some(true)).unwrap_or(false);
+    // 模板桥接链的渲染关系是启发式、模板侧数据流未建模；SSA/ant 的“找不到路径”不能报告为不可达。
+    let payload = if template_bridge {
+        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_dataflow_not_modelled"})
+    } else {
+        ant::payload_viability_report(project, &ef, el, &sf, sl, &arch)
+            .unwrap_or_else(|e| json!({"tier": "error", "error": e }))
+    };
     let mut ssa = ssa::param_flow_report(project, &ef, el).unwrap_or_else(|_| json!({}));
     for key in ["calls", "assignments", "params"] {
         if let Some(v) = ssa.get_mut(key) {
@@ -4770,7 +4777,7 @@ pub fn trace_vulnerability_chain_report(
             "steps": steps,
         },
         "verdict": {
-            "reachable": payload.get("reachable").cloned().unwrap_or(json!(false)),
+            "reachable": if template_bridge { Value::Null } else { payload.get("reachable").cloned().unwrap_or(json!(false)) },
             "payload_tier": tier,
             "viability": payload.get("viability").cloned().unwrap_or(Value::Null),
             "killed_at": payload.get("killed_at").cloned().unwrap_or(Value::Null),
@@ -4815,7 +4822,11 @@ fn attach_payload_verdict(project: &Path, mut chain: Value) -> Value {
         "xss" => "xss",
         other => other,
     };
-    let payload = if entry_file.is_empty() || sink_file.is_empty() || entry_line == 0 || sink_line == 0 {
+    let payload = if chain["evidence"]["template_chain"].as_bool() == Some(true) {
+        // 模板桥接链的渲染归属只是启发式，模板数据流/接收者可控性未建模；
+        // 不能把 SSA 调用图里的"找不到路径"当作不可利用（那样会误报 unreachable）。
+        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_dataflow_not_modelled"})
+    } else if entry_file.is_empty() || sink_file.is_empty() || entry_line == 0 || sink_line == 0 {
         json!({"tier": "unavailable", "reason": "entry_or_sink_coordinates_missing"})
     } else {
         match ant::payload_viability_report(project, entry_file, entry_line, sink_file, sink_line, archetype) {

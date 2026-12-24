@@ -88,6 +88,26 @@ fn chain_missing_hint(killed: &str) -> &'static str {
     }
 }
 
+/// 从映射注解之后、视图返回之前定位控制器 handler 声明（方法名 + 行号）。
+/// 轻量文本启发：取首个带返回类型/修饰符的 `name(` 行；不解析注解参数，也不跨文件。
+fn render_handler_decl(content: &str, mapping_line: u64, before_line: u64) -> Option<(String, u64)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let start = mapping_line.saturating_sub(1) as usize;
+    let end = (before_line.saturating_sub(1) as usize).min(lines.len());
+    const KEYWORDS: [&str; 12] = ["if", "for", "while", "switch", "catch", "return", "new", "throw", "else", "try", "do", "case"];
+    for i in start..end {
+        let t = lines.get(i)?.trim();
+        if t.is_empty() || t.starts_with('@') || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with("<!--") { continue; }
+        let Some(open) = t.find('(') else { continue };
+        let before = t[..open].trim_end();
+        if before.is_empty() || before.contains('=') || before.contains(';') || !before.contains(char::is_whitespace) { continue; }
+        let name: String = before.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect::<Vec<_>>().into_iter().rev().collect();
+        if name.is_empty() || KEYWORDS.contains(&name.as_str()) || name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true) { continue; }
+        return Some((name, (i + 1) as u64));
+    }
+    None
+}
+
 /// 模板 → 可能渲染它的控制器路由（保守链接，用于把 ui 模板 XSS 候选接到 HTTP 入口上）：
 /// 判据：模板路径 `/templates/<dir>/<name>.<ext>` 的 `<dir>`（如 system/notice）与 `<name>`（如 view）；
 /// 在路由表中找 handler 文件**同时**满足：① 文件内容含该目录字面量（`"system/notice"`，即控制器 prefix）；
@@ -165,15 +185,23 @@ pub(crate) fn template_render_links(project: &Path) -> std::collections::BTreeMa
                 }
             }
             let Some((hit_line, hit_text)) = hit_window else { continue };
+            // handler 方法名/定义行：路由表只带映射注解行；从映射行到视图返回行之间取方法声明。
+            // 视图返回字面量仍可能被同目录/同名视图复用，链接只给启发式归属。
+            let declared = render_handler_decl(content, r["line"].as_u64().unwrap_or(0), hit_line);
+            let handler_name = r.get("handler").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| declared.as_ref().map(|(n, _)| n.clone()));
+            let handler_line_value = r.get("handler_line").filter(|v| !v.is_null()).cloned().or_else(|| declared.as_ref().map(|(_, l)| json!(*l)));
             links.push(json!({
                 "route": route,
                 "method": r["http_method"].clone(),
                 "file": file,
                 "line": r["line"].clone(),
-                "handler": r["handler"].clone(),
-                "handler_line": r["handler_line"].clone(),
+                "handler": handler_name,
+                "handler_line": handler_line_value,
                 "global_coverage": r["global_coverage"].clone(),
                 "annotation_state": r["annotation_state"].clone(),
+                "annotations_present": r.get("annotations_present").cloned().unwrap_or(json!([])),
+                "annotation_effective_by": r.get("annotation_effective_by").cloned().unwrap_or(Value::Null),
+                "annotation_aspect_by": r.get("annotation_aspect_by").cloned().unwrap_or(Value::Null),
                 "view_return_line": hit_line,
                 "view_return_text": hit_text,
                 // 该渲染路由的鉴权缺口标记：annotation_state=absent（方法级无生效权限注解）→ 与 ui XSS 候选互指。
@@ -483,8 +511,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         let entry = &c["entry"];
         let route = entry["route"].as_str().unwrap_or("");
         let has_entry = !route.is_empty();
+        // 模板桥接链的渲染关系仅是启发式链接（evidence.tier=heuristic），不是调用图证据：
+        // 降为 P3 弱线索，避免 89 条桥接候选挤占默认窗口里的 native P2 / P3 证据；链候选总数与 tier 不变。
+        let template_bridge = ev["template_chain"].as_bool() == Some(true);
         let p = match (tier, has_entry) {
             ("confirmed", _) => 1u8,
+            (_, _) if template_bridge => 3u8,
             ("structural", true) => 2u8,
             (_, true) => 2u8,
             _ => 3u8,
@@ -509,9 +541,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "controllability_proof": c["controllability_proof"].clone(),
             "score": c["score"].clone(),
             "fact": format!("tier={tier} · killed_at={killed} · entry_auth={} · ctrl={}", entry["auth"].as_str().unwrap_or("unknown"), c["controllability"].as_str().unwrap_or("unknown")),
-            "why": if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
+            "why": if ev["template_chain"].as_bool() == Some(true) { "模板结构性 XSS 候选经控制器视图名字面量启发式挂到入口，但未证明该路由实际渲染模板，也未建模模板数据流/参数级可控性（heuristic 候选，不是 confirmed）" } else if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
             // 距 confirmed 缺什么（按 killed_at / 证据字段）；让读者知道“升档还差哪一步”而不是只看 tier。
-            "missing_for_confirmed": if tier == "confirmed" && !c["controllability_proof"].is_null() {
+            // 模板桥接链的 tier 固定为 heuristic；先给桥接专用缺口说明，其余沿用严格参数级 proof 门。
+            "missing_for_confirmed": if ev["template_chain"].as_bool() == Some(true) {
+                "仅启发式模板渲染链接：尚未证明该入口实际渲染此模板，也未建模模板数据流与外部可控性；需参数级 def-use 或更强证据并人工复核"
+            } else if tier == "confirmed" && !c["controllability_proof"].is_null() {
                 "无（严格证据级已通过；仍需人工/动态终验）"
             } else if killed.is_empty() && c["controllability_proof"].is_null() {
                 chain_missing_hint("proof")
@@ -527,6 +562,21 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "refute": format!("ctx-audit chain . --id {chain_id}"),
             "evidence": ev.clone(),
             "entry_auth_annotation": entry["entry_auth_annotation"].clone(),
+            "template_xss_candidate": ev["template_chain"].as_bool() == Some(true),
+            "template_render": if ev["template_chain"].as_bool() == Some(true) {
+                json!({
+                    "ui_file": c["template_render"]["ui_candidate"]["file"].clone(),
+                    "ui_line": c["template_render"]["ui_candidate"]["line"].clone(),
+                    "ui_sink": c["template_render"]["ui_candidate"]["sink"].clone(),
+                    "ui_context": c["template_render"]["ui_candidate"]["context"].clone(),
+                    "ui_expr": c["template_render"]["ui_candidate"]["expr"].clone(),
+                    "ui_tier": c["template_render"]["ui_candidate"]["evidence"]["tier"].clone(),
+                    "render_link": c["template_render"]["render_link"].clone(),
+                    "basis": "handler_window_view_literal",
+                    "confidence": "heuristic",
+                    "note": "启发式渲染归属；仅作链层候选线索，不是调用图/数据流证明"
+                })
+            } else { Value::Null },
         }));
     }
 
@@ -874,6 +924,18 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         *chain_by_kind_map.entry(c["sink"]["kind"].as_str().unwrap_or("unknown").to_string()).or_default() += 1;
     }
     let chain_by_kind = json!(chain_by_kind_map);
+    // 模板 XSS 桥接链（evidence.template_chain）：仅启发式渲染链接 + ui structural 候选。
+    // facts 须同时给全量与 native 分母，避免把桥接候选误读成调用图证明或 confirmed。
+    let template_chains: Vec<&Value> = chains.iter().filter(|c| c["evidence"]["template_chain"].as_bool() == Some(true)).collect();
+    let native_chain_count = chains.len().saturating_sub(template_chains.len());
+    let mut template_by_tier: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut template_killed: std::collections::BTreeMap<String, usize> = Default::default();
+    for c in template_chains.iter() {
+        *template_by_tier.entry(c["evidence"]["tier"].as_str().unwrap_or("heuristic").to_string()).or_default() += 1;
+        *template_killed.entry(c["evidence"]["killed_at"].as_str().unwrap_or("unknown").to_string()).or_default() += 1;
+    }
+    let template_auth_gap = template_chains.iter().filter(|c| c["template_render"]["render_link"]["auth_gap"].as_bool() == Some(true)).count();
+    let template_confirmed = template_chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("confirmed")).count();
     let mut out = json!({
         "schema": "audit-triage/v1",
         "project": bundle["project"].clone(),
@@ -937,6 +999,20 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 },
                 // 按汇类型分布（便于和 ui/scan 的 kind 对照；此前 facts.chains 无 by_kind）。
                 "by_kind": chain_by_kind.clone(),
+                // 桥接候选与 native 调用图链分开报账；total/by_tier/by_kind 含两者。
+                "native_total": native_chain_count,
+                "template_xss_total": template_chains.len(),
+                "template_xss": {
+                    "total": template_chains.len(),
+                    "by_tier": json!(template_by_tier),
+                    "killed_at": json!(template_killed),
+                    "confirmed": template_confirmed,
+                    "render_link_basis": "handler_window_view_literal",
+                    "render_links_auth_gap": template_auth_gap,
+                    "dataflow_modelled": false,
+                    "controllability_modelled": false,
+                    "note": "ui structural XSS 模板候选 + 控制器视图渲染字面量启发式链接；tier=heuristic、killed_at=reach（实际渲染/数据流/参数级可控性未证明）。它们是桥接候选而非 native 调用图链，不计 confirmed；只接 ui_sinks 判为 structural 且 guard.present=false 的候选；heuristic/命中守卫的不接；沿用 ui 侧表达式判定，不在桥接层另行校正字面量或数据流。"
+                },
             },
             "config": config_facts,
             "scan": scan_opt,
@@ -958,7 +1034,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
             "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
-            "模板 XSS 目前只在 ui 证据面（不进链层；ui lead 的 render_links 只给控制器入口线索，不是 chain）；日志/跨方法污点见 scan --taint 覆盖边界",
+            "模板 XSS 桥接链（evidence.template_chain=true）来自 ui structural 候选 + handler_window_view_literal 启发式渲染链接：tier=heuristic、killed_at=reach、controllability=unknown；不是 native 调用图/模板数据流证明，永不计 confirmed；heuristic/命中守卫的模板候选不接；沿用 ui 侧表达式/字面量判定，不做额外校正；ui lead 的 render_links 仍只是入口线索，chain lead 才是链层候选；日志/跨方法污点见 scan --taint 覆盖边界",
         ],
     });
     if let Some(o) = out.as_object_mut() {
@@ -1187,6 +1263,16 @@ pub fn triage_markdown(v: &Value) -> String {
             }
             s.push_str(&line);
             s.push('\n');
+            if let Some(tpl) = ch.get("template_xss").and_then(|z| z.as_object()) {
+                if let Some(n) = tpl.get("total").and_then(|z| z.as_u64()) {
+                    let mut tb: Vec<String> = Vec::new();
+                    if let Some(m) = tpl.get("by_tier").and_then(|z| z.as_object()) { for (k, val) in m.iter() { tb.push(format!("{k}={}", val.as_u64().unwrap_or(0))); } }
+                    let mut kb: Vec<String> = Vec::new();
+                    if let Some(m) = tpl.get("killed_at").and_then(|z| z.as_object()) { for (k, val) in m.iter() { kb.push(format!("{k}={}", val.as_u64().unwrap_or(0))); } }
+                    let gap = tpl.get("render_links_auth_gap").and_then(|z| z.as_u64()).unwrap_or(0);
+                    s.push_str(&format!("- 模板 XSS 桥接链: {} 条（tier {{{}}} · killed_at {{{}}} · render links auth_gap {}）——ui structural 候选 + 控制器视图渲染启发式链接；未证明实际渲染/数据流/可控性，全部 candidate，不计 confirmed\n", n, tb.join(", "), kb.join(", "), gap));
+                }
+            }
         }
     }
     // 扫描摘要（仅当本次跑了 --scan）：total → after_severity_filter → returned，预览上限与降档、检测器、推测性源。
@@ -1380,6 +1466,14 @@ mod tests {
         assert!(md2.contains("preview_limit 500 · previewed 313"), "{md2}");
         assert!(md2.contains("AstTaintScanner=12"), "{md2}");
         assert!(md2.contains("推测性源（回调捕获参数/被污染参数，core 已降一级严重度）: 6 条"), "{md2}");
+        // 旧报告无 template_xss 子块 → 不输出桥接链摘要，不能凭空显示 0。
+        assert!(!md.contains("模板 XSS 桥接链:"), "{md}");
+        // 带桥接子块时渲染一行且明确不计 confirmed。
+        let mut v3 = v.clone();
+        v3["facts"]["chains"]["template_xss"] = json!({"total": 89, "by_tier": {"heuristic": 89}, "killed_at": {"reach": 89}, "render_links_auth_gap": 25});
+        let md3 = triage_markdown(&v3);
+        assert!(md3.contains("模板 XSS 桥接链: 89 条（tier {heuristic=89} · killed_at {reach=89} · render links auth_gap 25）"), "{md3}");
+        assert!(md3.contains("不计 confirmed"), "{md3}");
     }
 
     /// evaluate_triage_truth：match_strong_all（AND 组）与 match_strong_any（OR）并用；
