@@ -892,18 +892,18 @@ fn sink_uses_params(sink_expr: &str, params: &[String], derived: &BTreeSet<Strin
 // 经简单赋值/纯变换传播到 sink 的数据实参；只做跨语言名字级图内的保守证明（宁缺勿假）。
 
 #[derive(Clone, Debug)]
-struct RequestParam {
-    name: String,
-    ty: String,
-    bound: bool,
+pub(crate) struct RequestParam {
+    pub(crate) name: String,
+    pub(crate) ty: String,
+    pub(crate) bound: bool,
 }
 
-fn ident_char(c: char) -> bool {
+pub(crate) fn ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 /// 去掉 Java 注解（含带参数列表的注解），返回剩余声明文本。
-fn strip_leading_java_annotations(mut s: &str) -> &str {
+pub(crate) fn strip_leading_java_annotations(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if !s.starts_with('@') {
@@ -947,7 +947,7 @@ fn strip_leading_java_annotations(mut s: &str) -> &str {
 }
 
 /// 顶层按逗号切分参数表（考虑 () [] {} <> 与引号）。
-fn split_signature_args(inner: &str) -> Vec<String> {
+pub(crate) fn split_signature_args(inner: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -982,7 +982,7 @@ fn split_signature_args(inner: &str) -> Vec<String> {
 /// 解析 handler 形参：仅把可绑定请求数据的参数记为 bound。
 /// 排除响应/会话/模型/Writer 等框架对象；数值/布尔不能承载注入载荷；动态语言只认明确的
 /// 请求载体名（req/request/ctx/event/body/query/form/payload/input/data）。
-fn request_params_of(sig: &str) -> Vec<RequestParam> {
+pub(crate) fn request_params_of(sig: &str) -> Vec<RequestParam> {
     let Some(open) = sig.find('(') else { return Vec::new() };
     let Some(close) = sig[open..].find(')').map(|i| open + i) else { return Vec::new() };
     let inner = &sig[open + 1..close];
@@ -1034,7 +1034,7 @@ fn request_params_of(sig: &str) -> Vec<RequestParam> {
 }
 
 /// 方法签名可能跨行：从 handler 定义行起拼到首个配对 `)` 的行（上限 10 行）。
-fn handler_signature_text(content: &str, handler_line: u32) -> String {
+pub(crate) fn handler_signature_text(content: &str, handler_line: u32) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let start = handler_line.saturating_sub(1) as usize;
     let mut out = String::new();
@@ -1054,7 +1054,7 @@ fn handler_signature_text(content: &str, handler_line: u32) -> String {
 
 /// 把“受污染标识符”的读取限制到真正可承载载荷的位置：`.length`/`.size()`/`.isEmpty()` 等
 /// 数值/布尔读取不构成注入值（如 `data.length`）。
-fn taint_ident_value_use(code: &str, ident: &str) -> bool {
+pub(crate) fn taint_ident_value_use(code: &str, ident: &str) -> bool {
     if ident.is_empty() { return false; }
     let bytes = code.as_bytes();
     for (start, _) in code.match_indices(ident) {
@@ -1077,7 +1077,7 @@ fn taint_ident_value_use(code: &str, ident: &str) -> bool {
 
 /// RHS 的顶层纯变换白名单：只有可传递/加工值的纯函数才让污染继续传播；
 /// 未知调用的返回值（如下载/HTTP 响应对象）不再视为请求参数派生；净化器不传播。
-fn taint_preserving_call(name: &str) -> bool {
+pub(crate) fn taint_preserving_call(name: &str) -> bool {
     const SAN: [&str; 10] = ["encode", "escape", "htmlEscape", "escapeHtml", "escapeJava", "escapeXml", "sanitize", "encodeURIComponent", "encodeURI", "clean"];
     if SAN.contains(&name) { return false; }
     const ALLOW: [&str; 28] = ["toString", "trim", "strip", "substring", "split", "replace", "replaceAll", "replaceFirst", "toLowerCase", "toUpperCase", "getBytes", "toCharArray", "chars", "concat", "valueOf", "format", "join", "append", "insert", "copyOf", "copyOfRange", "of", "asList", "stream", "map", "collect", "toList", "toSet"];
@@ -1108,7 +1108,7 @@ fn calls_taint_preserving(code: &str) -> bool {
 }
 
 /// 表达式（已含在 RHS / sink 实参中）是否携带可注入的请求污染。
-fn expr_carries_taint(expr: &str, tainted: &BTreeSet<String>) -> bool {
+pub(crate) fn expr_carries_taint(expr: &str, tainted: &BTreeSet<String>) -> bool {
     let code = strip_string_literals(expr);
     if !calls_taint_preserving(&code) { return false; }
     tainted.iter().any(|t| taint_ident_value_use(&code, t))
@@ -1148,7 +1148,7 @@ fn last_thinking_call_args(expr: &str) -> Option<&str> {
 
 /// sink 的可控实参：header_injection 的第二个参数（header 值）才是注入载值；
 /// 第一个参数（header 名）固定不算（如常量 Content-Length）。
-fn sink_control_args(kind: &str, sink_expr: &str) -> Option<String> {
+pub(crate) fn sink_control_args(kind: &str, sink_expr: &str) -> Option<String> {
     let args = last_thinking_call_args(sink_expr)?;
     let parts = split_top_args(args);
     let parts: Vec<&str> = parts.into_iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
@@ -1279,7 +1279,7 @@ fn request_sourced(sink_expr: &str, sink_def_sig: &str, context: &str, steps: &[
 }
 
 /// 去掉字符串字面量（双引号/单引号），用于判断实参是否"纯字面量"。
-fn strip_string_literals(s: &str) -> String {
+pub(crate) fn strip_string_literals(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
     let mut quote: Option<char> = None;
@@ -1306,7 +1306,7 @@ fn strip_string_literals(s: &str) -> String {
 }
 
 /// 顶层实参切分（考虑括号/方括号/花括号与字符串）。
-fn split_top_args(s: &str) -> Vec<&str> {
+pub(crate) fn split_top_args(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
     let mut quote: Option<char> = None;
@@ -2912,6 +2912,7 @@ pub(crate) fn candidates(
         }
     }
     let mut budget = WorkBudget { visits: 0 };
+    let mut interproc_analyzer: Option<super::interproc::InterprocAnalyzer<'_>> = None;
     let mut chains: Vec<Value> = Vec::new();
     let mut reached = 0usize;
 
@@ -3120,10 +3121,46 @@ pub(crate) fn candidates(
             } else {
                 None
             };
-            let param_mapped = proof.is_some();
+            // 跨函数函数摘要：沿既有名字级链（steps）把 HTTP handler 的请求数据形参经
+            // param→return / 局部变换 / param→field-store 记录 / sink 实参 的保守摘要传下去。
+            // 只给参数级控制证据（controllability_basis=param_summary），**不单独触发 confirmed**：
+            // confirmed 仍只接受同一 handler 函数体内的严格证明（proof.kind=intraproc_request_param_def_use）。
+            let mut interproc_proof: Option<Value> = None;
+            let mut interproc_rejection: Option<Value> = None;
+            if proof.is_none() && true_http && steps_total >= 2 {
+                if interproc_analyzer.is_none() {
+                    interproc_analyzer = Some(super::interproc::InterprocAnalyzer::new(files));
+                }
+                if let Some(an) = interproc_analyzer.as_mut() {
+                    match super::interproc::interprocedural_param_proof(
+                        an, &steps, &entry_info, entry_handler_line, sink_def_line, &sink_def_name,
+                        kind, sink_expr, line,
+                    ) {
+                        super::interproc::InterprocOutcome::Proved(p) => {
+                            interproc_proof = Some(p.value);
+                            *stats.entry("interproc_proved".to_string()).or_default() += 1;
+                        }
+                        super::interproc::InterprocOutcome::Rejected(r) => {
+                            *stats.entry("interproc_rejected".to_string()).or_default() += 1;
+                            *stats.entry(format!("interproc_rejected_{}", r.reason)).or_default() += 1;
+                            interproc_rejection = Some(json!({
+                                "stage": "control",
+                                "kind": "interproc_summary_rejected",
+                                "reason": r.reason,
+                                "detail": r.detail,
+                                "confirmation_eligible": false,
+                            }));
+                        }
+                        super::interproc::InterprocOutcome::NotApplicable(_) => {
+                            *stats.entry("interproc_not_applicable".to_string()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let param_mapped = proof.is_some() || interproc_proof.is_some();
             let controllable = param_mapped || request_sourced(sink_expr, sink_sig, &ctx, &steps);
             let ctrl_label = if param_mapped { "parameter_mapped" } else { "request_sourced" };
-            let ctrl_basis = if param_mapped { "param_def_use" } else { "name_heuristic" };
+            let ctrl_basis = if proof.is_some() { "param_def_use" } else if interproc_proof.is_some() { "param_summary" } else { "name_heuristic" };
             let cid = fnv_chain_id(file, line, &steps);
             // ── 证据漏斗：locus → symbol → reach → guard → control → argument ──
             // 每个候选记录"在哪一级被淘汰"，供 agent/CI 按 tier 消费；confirmed 需全过且可控性为参数级 SSA。
@@ -3264,6 +3301,8 @@ pub(crate) fn candidates(
             };
             let tier_basis = if tier == "confirmed" {
                 "param_def_use"
+            } else if tier == "structural" && control_ok && interproc_proof.is_some() {
+                "param_summary_control"
             } else if tier == "structural" && control_ok {
                 "name_heuristic_control"
             } else if tier == "structural" {
@@ -3289,9 +3328,11 @@ pub(crate) fn candidates(
                 "controllability_proof": proof.as_ref().map(|p| json!({
                     "kind": "intraproc_request_param_def_use",
                     "scope": "same_handler_function",
+                    "confirmation_eligible": true,
                     "sources": p.sources,
                     "propagations": p.propagations,
-                })).unwrap_or(Value::Null),
+                })).or(interproc_proof.clone()).unwrap_or(Value::Null),
+                "controllability_rejection": interproc_rejection.clone(),
                 "uncertainty": {"level": if reasons.is_empty() { "low" } else { "medium" }, "reasons": reasons},
                 "verdict_candidates": ["reachable_unauthenticated", "reachable_authenticated", "unreachable"],
                 "falsify": [format!("ctx-audit chain <ROOT> --id {cid}")],

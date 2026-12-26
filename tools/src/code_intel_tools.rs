@@ -38,6 +38,7 @@ mod routes;
 pub(crate) use routes::*;
 mod chain;
 mod chain_scan;
+mod interproc;
 mod template_chain;
 pub mod chain_confirmation;
 mod template_dataflow;

@@ -5,6 +5,9 @@
 //!
 //! 支持内置工具和外部工具适配器
 
+// 分诊结果的大型 json! 字面量（阶段 C 模板数据流 + 跨函数摘要字段）在合并后超过默认展开深度。
+#![recursion_limit = "256"]
+
 #[cfg(feature = "legacy-tools")]
 pub mod ast_tools;
 pub mod bridge;

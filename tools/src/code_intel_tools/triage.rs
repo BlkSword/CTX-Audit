@@ -88,6 +88,36 @@ fn chain_missing_hint(killed: &str) -> &'static str {
     }
 }
 
+/// 跨函数摘要拒绝理由 → 人读短语（triage lead 用；依据链层的 controllability_rejection 对象）。
+fn interproc_rejection_label(reason: &str) -> &'static str {
+    match reason {
+        "http_response_body_not_request_input" => "HTTP 客户端响应体不是 HTTP 请求输入（不传播）",
+        "numeric_or_boolean_derivation" => "数值/布尔派生（.length/.size/.isEmpty/.hashCode 或比较/算术）不可注入",
+        "sanitizer_or_encoded_value" => "净化器/编码结果（encode/escape/URLEncoder 等）截断传播",
+        "http_object_api_return" => "HTTP 对象 API 返回值（getCookies/getHeader/getOutputStream 等）不是请求参数",
+        "unknown_deserialize_argument" => "序列化库调用返回值未建模（未知 API 返回值不传播）",
+        "unknown_call_return_not_propagated" => "未知调用返回值不传播（仅同文件真实函数的摘要可传播）",
+        "unknown_library_api_return" => "库 API 返回值不传播",
+        "not_derived_from_request_param" => "sink 实参/调用实参未由请求数据形参派生",
+        "callee_parameters_unparsed" => "被调函数形参表无法解析",
+        "call_site_not_found_in_caller" => "调用者函数体内未找到对应 callee 的调用点",
+        "no_bound_request_param" => "HTTP handler 没有可绑定的请求数据形参",
+        "constant_or_literal_only" => "sink/调用实参是纯字面量或常量拼接（不含请求参数值）",
+        "ambiguous_overloaded_callee" => "同名同参数个数的多个定义：名字级链无法唯一消歧，不做重载/类型推断",
+        "callee_takes_no_arguments" => "被调函数无参数，摘要无实参可传",
+        "callee_arity_mismatch" => "调用点实参个数与定位到的定义形参个数不一致（疑似名字级重载误连）",
+        "callee_definition_mismatch" => "调用实参个数对应的定义不是链上定位到的定义（疑似名字级重载误连）",
+        "no_tainted_return_value" => "被调函数返回值不是形参派生（无污点 return）",
+        "sink_argument_unparsed" => "sink 可注入实参无法解析",
+        _ => "跨函数摘要未成立",
+    }
+}
+
+/// 跨函数摘要的 proof 标记：non-null 且 confirmation_eligible=false（或 kind 是摘要 kind）。
+fn is_interproc_summary_proof(p: &Value) -> bool {
+    p["kind"].as_str() == Some("interproc_request_param_summary") || p["confirmation_eligible"].as_bool() == Some(false)
+}
+
 /// 从映射注解之后、视图返回之前定位控制器 handler 声明（方法名 + 行号）。
 /// 轻量文本启发：取首个带返回类型/修饰符的 `name(` 行；不解析注解参数，也不跨文件。
 fn render_handler_decl(content: &str, mapping_line: u64, before_line: u64) -> Option<(String, u64)> {
@@ -522,6 +552,13 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             _ => 3u8,
         };
         let chain_id = c["chain_id"].as_str().unwrap_or("");
+        let interproc_gap: Option<String> = if is_interproc_summary_proof(&c["controllability_proof"]) {
+            if killed == "control" { Some("跨函数摘要控制证据未能到达 sink 的可注入实参（见 controllability_rejection）".to_string()) } else { None }
+        } else if c["controllability_rejection"].is_object() {
+            let reason = c["controllability_rejection"]["reason"].as_str().unwrap_or("");
+            let detail = c["controllability_rejection"]["detail"].as_str().unwrap_or("");
+            Some(format!("跨函数函数摘要未成立：{}（{}）；{}；controllability_rejection.detail={}", interproc_rejection_label(reason), reason, chain_missing_hint(if killed.is_empty() { "control" } else { killed }), detail))
+        } else { None };
         let mut lead = json!({
             "priority": priority_label(p),
             "priority_rank": p,
@@ -539,21 +576,32 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "controllability": c["controllability"].clone(),
             "controllability_basis": c["controllability_basis"].clone(),
             "controllability_proof": c["controllability_proof"].clone(),
+            "controllability_rejection": c["controllability_rejection"].clone(),
             "score": c["score"].clone(),
             "fact": format!("tier={tier} · killed_at={killed} · entry_auth={} · ctrl={}", entry["auth"].as_str().unwrap_or("unknown"), c["controllability"].as_str().unwrap_or("unknown")),
             "why": if ev["template_chain"].as_bool() == Some(true) { "模板结构性 XSS 候选经控制器视图名字面量启发式挂到入口，但未证明该路由实际渲染模板，也未建模模板数据流/参数级可控性（heuristic 候选，不是 confirmed）" } else if killed.is_empty() { "通过漏斗全部检查，未在某一级被淘汰（仍需人工/动态确认）" } else { "到达候选清单但在漏斗中被淘汰：仅作排序参考，不要当发现" },
             // 距 confirmed 缺什么（按 killed_at / 证据字段）；让读者知道“升档还差哪一步”而不是只看 tier。
             // 模板桥接链的 tier 固定为 heuristic；先给桥接专用缺口说明，其余沿用严格参数级 proof 门。
             "missing_for_confirmed": if ev["template_chain"].as_bool() == Some(true) {
-                "仅启发式模板渲染链接：尚未证明该入口实际渲染此模板，也未建模模板数据流与外部可控性；需参数级 def-use 或更强证据并人工复核"
+                "仅启发式模板渲染链接：尚未证明该入口实际渲染此模板，也未建模模板数据流与外部可控性；需参数级 def-use 或更强证据并人工复核".to_string()
             } else if tier == "confirmed" && !c["controllability_proof"].is_null() {
-                "无（严格证据级已通过；仍需人工/动态终验）"
+                "无（严格证据级已通过；仍需人工/动态终验）".to_string()
+            } else if is_interproc_summary_proof(&c["controllability_proof"]) {
+                if killed.is_empty() {
+                    "已通过证据漏斗并取得跨函数函数摘要控制证据（controllability_proof.kind=interproc_request_param_summary，confirmation_eligible=false）：摘要只沿既有名字级调用图组合、不做类型/重载/别名/对象建模，不足以 confirmed；仍需同函数严格证明或人工/动态复核".to_string()
+                } else if killed == "control" {
+                    interproc_gap.clone().unwrap_or_default()
+                } else {
+                    chain_missing_hint(killed).to_string()
+                }
+            } else if c["controllability_rejection"].is_object() {
+                interproc_gap.clone().unwrap_or_else(|| chain_missing_hint(if killed.is_empty() { "control" } else { killed }).to_string())
             } else if killed.is_empty() && c["controllability_proof"].is_null() {
-                chain_missing_hint("proof")
+                chain_missing_hint("proof").to_string()
             } else if killed.is_empty() {
-                chain_missing_hint("")
+                chain_missing_hint("").to_string()
             } else {
-                chain_missing_hint(killed)
+                chain_missing_hint(killed).to_string()
             },
             "tier_basis": ev["tier_basis"].clone(),
             "symbol_resolution": ev["symbol_resolution"].clone(),
@@ -956,6 +1004,24 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     // 阶段 C 大事一：模板侧数据流/写侧来源模型（启发式静态证据）。汇总与逐链视图分开存放；
     // facts.template_xss.dataflow_modelled 只表示“做了启发式模板侧建模”，不表示已证 confirmed。
     let template_dataflow_summary = super::template_dataflow::aggregate_template_dataflow(&template_chains);
+    let mut interproc_rejection_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for c in chains.iter() {
+        if let Some(reason) = c["controllability_rejection"]["reason"].as_str() {
+            *interproc_rejection_counts.entry(reason.to_string()).or_insert(0) += 1;
+        }
+    }
+    let interproc_rejection_reasons = json!(interproc_rejection_counts);
+    let interproc_proof_candidates_total = chains.iter().filter(|c| c["controllability_proof"]["kind"].as_str() == Some("interproc_request_param_summary")).count();
+    let controllability_proved_total = chains.iter().filter(|c| !c["controllability_proof"].is_null()).count();
+    let interproc_rejections_total = chains.iter().filter(|c| c["controllability_rejection"].is_object()).count();
+    let named_controllability = chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use") && c["controllability_proof"]["kind"].as_str() == Some("intraproc_request_param_def_use") && c["controllability_proof"]["confirmation_eligible"].as_bool() != Some(false)).count();
+    let named_summary_control = chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_summary") && c["controllability_proof"]["kind"].as_str() == Some("interproc_request_param_summary")).count();
+    let interproc_summary = json!({
+        "proof_kind": "interproc_request_param_summary",
+        "confirmation_eligible": false,
+        "basis": "param_summary",
+        "note": "函数级摘要沿既有名字级调用图组合（param→return / 局部纯变换 / store 记录 / sink 实参）；不做类型/重载/别名/对象建模，不新建边，不升 confirmed。只有 kind=intraproc_request_param_def_use 且 confirmation_eligible=true 才触发 confirmed。"
+    });
     let mut out = json!({
         "schema": "audit-triage/v1",
         "project": bundle["project"].clone(),
@@ -1006,9 +1072,15 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 // 距 confirmed 的阻塞分布（tier 证据字段派生；明确 confirmed 需要的额外条件）：
                 // confirmed 需严格同函数请求参数污点证明 + 全漏斗通过 + 非 local_wrapper。
                 // controllability_basis 的标签不再是证明；proof 必须非 null（见 lead.controllability_proof）。
-                "confirmed_requirements": ["locus", "symbol", "reach", "guard", "control=parameter_mapped", "controllability_proof.kind=intraproc_request_param_def_use", "entry_kind=http（非 callback/library_entry 伪入口）", "!argument_constant", "!grammar_safe", "symbol_resolution!=local_wrapper"],
+                "confirmed_requirements": ["locus", "symbol", "reach", "guard", "control=parameter_mapped", "controllability_proof.kind=intraproc_request_param_def_use", "controllability_proof.confirmation_eligible=true", "controllability_basis=param_def_use", "entry_kind=http（非 callback/library_entry 伪入口）", "!argument_constant", "!grammar_safe", "symbol_resolution!=local_wrapper"],
                 "proof_required": true,
-                "proof_candidates_total": chains.iter().filter(|c| !c["controllability_proof"].is_null()).count(),
+                "proof_required_kind": "intraproc_request_param_def_use",
+                "proof_candidates_total": chains.iter().filter(|c| c["controllability_proof"]["kind"].as_str() == Some("intraproc_request_param_def_use")).count(),
+                "interproc_proof_candidates_total": interproc_proof_candidates_total,
+                "controllability_proved_total": controllability_proved_total,
+                "interproc_rejections_total": interproc_rejections_total,
+                "interproc_rejection_reasons": interproc_rejection_reasons,
+                "interproc_summary": interproc_summary,
                 "by_tier": chain_funnel["by_tier"].clone(),
                 "killed_at": chain_funnel["killed_at"].clone(),
                 // 人工/动态复核通道独立计数（与 by_tier/proof_candidates_total 分开；
@@ -1019,7 +1091,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "dynamic_verified": chains.iter().filter(|c| c["dynamic_verified"].as_bool() == Some(true)).count(),
                 "confirmed_blockers": {
                     // 仅计严格证明候选；仅字符串 basis 标签而无 proof 的历史候选不算 named controllability。
-                    "named_controllability": chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use") && c["controllability_proof"]["kind"].as_str() == Some("intraproc_request_param_def_use")).count(),
+                    "named_controllability": named_controllability,
+                    "named_summary_control": named_summary_control,
                     "no_entry_or_callback_entry": chains.iter().filter(|c| c["entry"].is_null() || c["entry"]["route"].as_str().map(|r| r.starts_with("callback:")).unwrap_or(false)).count(),
                     "structural_but_not_confirmed": chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("structural")).count(),
                 },
@@ -1061,6 +1134,8 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "facts 只陈述引擎读到/没读到的事实；absent 注解不等于未授权",
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
+            "controllability_proof.kind=interproc_request_param_summary 是沿名字级调用图组合的跨函数函数摘要控制证据（controllability_basis=param_summary，confirmation_eligible=false），不做类型/重载/别名/对象建模，不升 confirmed；controllability_rejection 记录摘要在哪条不传播规则/调用实参上失败",
+            "只有 controllability_proof.kind=intraproc_request_param_def_use 且 confirmation_eligible=true（同一 handler 函数体严格请求参数污点）才可进 confirmed",
             "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
             "模板 XSS 桥接链（evidence.template_chain=true）来自 ui structural 候选 + handler_window_view_literal 启发式渲染链接，并附 template_dataflow（变量抽取/model→service→mapper→表列/写侧同列语句与路由注解/输出与过滤器事实）：全部是启发式静态证据，tier=heuristic、killed_at=reach、controllability=unknown，establishes_confirmed=false；不是 native 调用图/confirmed 证明，永不计 confirmed；heuristic/命中守卫的模板候选不接；沿用 ui 侧表达式/字面量判定；ui lead 的 render_links 仍只是入口线索，chain lead 才是链层候选；日志/跨方法污点见 scan --taint 覆盖边界",
         ],
@@ -1288,6 +1363,12 @@ pub fn triage_markdown(v: &Value) -> String {
             // 严格 proof 候选数（新字段；旧最小报告缺字段时不输出）。
             if let Some(p) = ch.get("proof_candidates_total").and_then(|z| z.as_u64()) {
                 line.push_str(&format!(" · 严格参数级证明 {}", p));
+            }
+            if let Some(p) = ch.get("interproc_proof_candidates_total").and_then(|z| z.as_u64()) {
+                line.push_str(&format!(" · 跨函数摘要控制证据 {}（不升 confirmed）", p));
+            }
+            if let Some(p) = ch.get("interproc_rejections_total").and_then(|z| z.as_u64()) {
+                line.push_str(&format!(" · 跨函数摘要拒绝 {}", p));
             }
             s.push_str(&line);
             s.push('\n');
