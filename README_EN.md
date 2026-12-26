@@ -209,7 +209,11 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ctx-audit triage ./myproject --limit 100 -o md
 ctx-audit triage ./myproject --limit 100 --scan taint -o json
 
-# 11) MCP server (stdio)
+# 11) Human/dynamic review (chain-confirmation/v1): print a fill-in template; blank reviewer/basis/verdict is ignored
+ctx-audit chain-review ./myproject --id <chain-id>
+ctx-audit chain-review ./myproject --status
+
+# 12) MCP server (stdio)
 ctx-audit mcp
 ```
 

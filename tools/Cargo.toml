@@ -20,6 +20,9 @@ rayon = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# 锚点整行摘要（人工/动态复核记录核验）
+sha2 = "0.10"
+
 # 异步运行时
 tokio = { workspace = true }
 async-trait = { workspace = true }

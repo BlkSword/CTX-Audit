@@ -522,7 +522,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             _ => 3u8,
         };
         let chain_id = c["chain_id"].as_str().unwrap_or("");
-        leads.push(json!({
+        let mut lead = json!({
             "priority": priority_label(p),
             "priority_rank": p,
             "source": "chain",
@@ -577,7 +577,16 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "note": "启发式渲染归属；仅作链层候选线索，不是调用图/数据流证明"
                 })
             } else { Value::Null },
-        }));
+        });
+        // 人工/动态复核通道：三个独立布尔（不做成 tier=confirmed，不影响 priority/排序）。
+        // 在 json! 宏之外补齐，避免巨型字面量触发宏递归上限。
+        if let Some(o) = lead.as_object_mut() {
+            o.insert("confirmed_by_engine".to_string(), json!(c["confirmed_by_engine"].as_bool().unwrap_or(false)));
+            o.insert("reviewed_confirmed".to_string(), json!(c["reviewed_confirmed"].as_bool().unwrap_or(false)));
+            o.insert("dynamic_verified".to_string(), json!(c["dynamic_verified"].as_bool().unwrap_or(false)));
+            o.insert("review".to_string(), c.get("review").cloned().unwrap_or(Value::Null));
+        }
+        leads.push(lead);
     }
 
     // ── 5b) 配置事实 → leads（只报读到的开关；P2 配置事实，不是漏洞结论） ────
@@ -991,6 +1000,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "proof_candidates_total": chains.iter().filter(|c| !c["controllability_proof"].is_null()).count(),
                 "by_tier": chain_funnel["by_tier"].clone(),
                 "killed_at": chain_funnel["killed_at"].clone(),
+                // 人工/动态复核通道独立计数（与 by_tier/proof_candidates_total 分开；
+                // 不进入 priority、不改 truth 口径）。
+                "confirmation_summary": chain_report["confirmation_summary"].clone(),
+                "confirmed_by_engine": chains.iter().filter(|c| c["confirmed_by_engine"].as_bool() == Some(true)).count(),
+                "reviewed_confirmed": chains.iter().filter(|c| c["reviewed_confirmed"].as_bool() == Some(true)).count(),
+                "dynamic_verified": chains.iter().filter(|c| c["dynamic_verified"].as_bool() == Some(true)).count(),
                 "confirmed_blockers": {
                     // 仅计严格证明候选；仅字符串 basis 标签而无 proof 的历史候选不算 named controllability。
                     "named_controllability": chains.iter().filter(|c| c["controllability_basis"].as_str() == Some("param_def_use") && c["controllability_proof"]["kind"].as_str() == Some("intraproc_request_param_def_use")).count(),
@@ -1310,6 +1325,27 @@ pub fn triage_markdown(v: &Value) -> String {
             }
         }
     }
+    // 人工/动态复核摘要（新通道；旧报告缺该键时不输出）。三个判定字段分开，不改 tier。
+    if let Some(cf) = v["facts"]["chains"].get("confirmation_summary") {
+        if cf.is_object() {
+            let st = cf["status"].as_str().unwrap_or("absent");
+            s.push_str(&format!(
+                "- 人工/动态复核（chain-confirmation/v1 · status={}）: 记录 {} 条，生效 {}，忽略 {} · confirmed_by_engine {} / reviewed_confirmed（人工声明）{} / dynamic_verified（白名单本地 fixture 实跑）{}\n",
+                st,
+                cf["records_total"].as_u64().unwrap_or(0),
+                cf["records_applied"].as_u64().unwrap_or(0),
+                cf["records_ignored"].as_u64().unwrap_or(0),
+                cf["confirmed_by_engine"].as_u64().unwrap_or(0),
+                cf["reviewed_confirmed"].as_u64().unwrap_or(0),
+                cf["dynamic_verified"].as_u64().unwrap_or(0),
+            ));
+            if let Some(ig) = cf["ignored"].as_array() {
+                for it in ig.iter().take(5) {
+                    s.push_str(&format!("  - 未生效 `{}`（{}）: {}\n", it["id"].as_str().unwrap_or(""), it["chain_id"].as_str().unwrap_or(""), it["reason"].as_str().unwrap_or("")));
+                }
+            }
+        }
+    }
     s.push('\n');
     if let Some(sm) = v["facts"]["config"]["summary"].as_object() {
         let mut bits: Vec<String> = Vec::new();
@@ -1364,6 +1400,15 @@ pub fn triage_markdown(v: &Value) -> String {
                         let cb = if it["entry_is_callback"].as_bool() == Some(true) { "（入口为 callback 伪入口）" } else { "" };
                         why.push_str(&format!(" \u{3010}距 confirmed: {}{}\u{3011}", m, cb));
                     }
+                }
+                // 人工/动态复核标记（独立于 tier）；只在有结论时追加。
+                if it["reviewed_confirmed"].as_bool() == Some(true) {
+                    why.push_str(" 【人工审阅确认，非引擎证明】");
+                } else if it["review"].is_object() && !it["review"].is_null() {
+                    why.push_str(&format!(" 【人工结论: {}】", it["review"]["human_verdict"].as_str().unwrap_or("")));
+                }
+                if it["dynamic_verified"].as_bool() == Some(true) {
+                    why.push_str(" 【本地白名单 fixture 复跑: payload_verified】");
                 }
             }
             let next = it["refute"].as_str().unwrap_or("");

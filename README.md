@@ -202,7 +202,11 @@ ctx-audit poc ./myproject --chain-id <chain-id> -o md
 ctx-audit triage ./myproject --limit 100 -o md
 ctx-audit triage ./myproject --limit 100 --scan taint -o json
 
-# 11) MCP server（stdio）
+# 11) 人工/动态复核（chain-confirmation/v1）：只生成可填写的模板；reviewer/basis/verdict 留空、引擎逐条核验
+ctx-audit chain-review ./myproject --id <chain-id>
+ctx-audit chain-review ./myproject --status
+
+# 12) MCP server（stdio）
 ctx-audit mcp
 ```
 

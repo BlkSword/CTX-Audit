@@ -38,6 +38,7 @@ pub use code_intel_tools::{
     learn_vocab,
     coverage_triage_report,
     explain_route_report, is_code_intel_tool, project_route_report,
+    chain_confirmation_fields, chain_confirmation_status, chain_confirmed_by_engine, chain_review_template_report,
     register_code_intel_tools, register_code_intel_tools_with_legacy, security_baseline_report,
     CODE_INTEL_LEGACY_SURFACE,
     CODE_INTEL_TOOL_SURFACE,

@@ -6,6 +6,7 @@
 pub mod analyze;
 pub mod audit;
 pub mod chain;
+pub mod chain_review;
 pub mod baseline;
 pub mod config;
 pub mod daemon;

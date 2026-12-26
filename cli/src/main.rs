@@ -407,6 +407,22 @@ enum Commands {
         output: String,
     },
 
+    /// 人工/动态复核辅助（只读）：按链 ID 生成可填写的 chain-confirmation/v1 模板，或查看记录文件状态
+    ChainReview {
+        /// 项目路径
+        #[arg(value_name = "PATH")]
+        path: String,
+        /// 链 ID（来自 chain --list）；生成复核模板时必填
+        #[arg(long)]
+        id: Option<String>,
+        /// 只查看 .ctx-audit/chain-confirmations.json 的文件级状态
+        #[arg(long)]
+        status: bool,
+        /// 输出格式 (json, md)
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+
     /// 受限动态验证（Python fixture；需设置 CTX_AUDIT_VERIFY_DIR）
     Verify {
         /// 项目根目录
@@ -1201,6 +1217,10 @@ async fn async_main() -> Result<()> {
                 output,
             )
             .await
+        }
+
+        Commands::ChainReview { path, id, status, output } => {
+            commands::chain_review::execute(path, id, status, output).await
         }
 
         Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,

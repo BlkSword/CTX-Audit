@@ -243,6 +243,8 @@ try {
 process.stdout.write(JSON.stringify({ calls, raised }));
 "#;
 
+/// 对外入口：在内层报告上加 `evidence_sha256`（只覆盖判定与证据字段，不含墙钟时间）。
+/// 复核记录引用动态结果时以该摘要绑定「实际重跑的证据」与「记录里的期望摘要」。
 pub fn verify_payload_report(
     project: &Path,
     file: &str,
@@ -250,9 +252,47 @@ pub fn verify_payload_report(
     payload: &str,
     archetype: &str,
 ) -> Result<Value, String> {
-    let allow_env = match std::env::var("CTX_AUDIT_VERIFY_DIR") {
-        Ok(v) => v,
-        Err(_) => {
+    verify_payload_report_with_dir(project, file, function, payload, archetype, std::env::var("CTX_AUDIT_VERIFY_DIR").ok())
+}
+
+/// 同一验证器，允许调用方显式传入白名单目录（供复核通道：绝不读取记录里的任意环境，只读进程环境）。
+/// 传 None 等价于未设置 CTX_AUDIT_VERIFY_DIR → disabled。
+#[allow(clippy::too_many_arguments)]
+pub fn verify_payload_report_with_dir(
+    project: &Path,
+    file: &str,
+    function: &str,
+    payload: &str,
+    archetype: &str,
+    allow_env: Option<String>,
+) -> Result<Value, String> {
+    let mut out = verify_payload_report_inner(project, file, function, payload, archetype, allow_env)?;
+    let canonical = json!({
+        "schema": out.get("schema").cloned().unwrap_or(Value::Null),
+        "tier": out.get("tier").cloned().unwrap_or(Value::Null),
+        "function": out.get("function").cloned().unwrap_or(Value::Null),
+        "archetype": out.get("archetype").cloned().unwrap_or(Value::Null),
+        "payload": out.get("payload").cloned().unwrap_or(Value::Null),
+        "evidence": out.get("evidence").cloned().unwrap_or(Value::Null),
+    });
+    let digest = super::chain_confirmation::sha256_hex(canonical.to_string().as_bytes());
+    if let Some(o) = out.as_object_mut() {
+        o.insert("evidence_sha256".to_string(), json!(digest));
+    }
+    Ok(out)
+}
+
+fn verify_payload_report_inner(
+    project: &Path,
+    file: &str,
+    function: &str,
+    payload: &str,
+    archetype: &str,
+    allow_env: Option<String>,
+) -> Result<Value, String> {
+    let allow_env = match allow_env {
+        Some(v) => v,
+        None => {
             return Ok(json!({
                 "schema": "verify/v1",
                 "tier": "disabled",

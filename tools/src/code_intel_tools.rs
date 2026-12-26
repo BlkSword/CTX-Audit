@@ -39,6 +39,7 @@ pub(crate) use routes::*;
 mod chain;
 mod chain_scan;
 mod template_chain;
+pub mod chain_confirmation;
 pub mod ant;
 pub mod di;
 mod chain_vocab;
@@ -61,6 +62,7 @@ pub mod scan_tool;
 pub use chain_vocab::learn_vocab;
 pub(crate) use chain::*;
 pub(crate) use chain_scan::*;
+pub use chain_confirmation::{chain_confirmation_fields, chain_confirmation_status, chain_confirmed_by_engine, chain_review_template_report};
 pub(crate) use chain_vocab::load_vocab;
 mod baseline;
 #[allow(unused_imports)]
@@ -3026,6 +3028,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                         ) >= want
                     });
                 }
+                let confirmation_summary = chain_confirmation::annotate_chains_with_reviews(root, &mut chains);
                 let funnel = json!({
                     "returned": chains.len(),
                     "by_tier": {
@@ -3051,7 +3054,7 @@ all_chains.extend(sa_token_security_chains(policy_files));
                     },
                 });
                 IntelEnvelope {
-                    data: json!({"schema": "chain-candidates/v1", "funnel": funnel, "stats": stats, "chains": chains}),
+                    data: json!({"schema": "chain-candidates/v1", "funnel": funnel, "stats": stats, "confirmation_summary": confirmation_summary, "chains": chains}),
                     provenance: vec![prov(".", 0, &id)],
                     uncertainty: Uncertainty::new("medium", &["call_graph_reachability"], 0),
                 }
@@ -3061,15 +3064,23 @@ all_chains.extend(sa_token_security_chains(policy_files));
                 let auth = chain::auth_map(root, files, &id);
                 let entries = chain::collect_entries(files, &id);
                 let (chains, _stats) = chain_scan::candidates(files, &entries, &auth, None, None, None, true, 0, Some(root));
+                let mut chains = chains;
+                let confirmation_summary = chain_confirmation::annotate_chains_with_reviews(root, &mut chains);
                 let found = chains
                     .into_iter()
                     .find(|c| c.get("chain_id").and_then(|v| v.as_str()) == Some(chain_id));
                 match found {
-                    Some(d) => IntelEnvelope {
-                        data: attach_payload_verdict(root, d),
+                    Some(d) => {
+                        let mut out = attach_payload_verdict(root, d);
+                        if let Some(o) = out.as_object_mut() {
+                            o.insert("confirmation_summary".to_string(), confirmation_summary);
+                        }
+                        IntelEnvelope {
+                        data: out,
                         provenance: vec![prov(".", 0, &id)],
                         uncertainty: Uncertainty::new("medium", &["call_graph_reachability"], 0),
-                    },
+                        }
+                    }
                     None => IntelEnvelope {
                         data: json!({"error": format!("chain not found: {chain_id}")}),
                         provenance: vec![prov(".", 0, &id)],
@@ -4295,6 +4306,9 @@ pub fn chain_candidates_report(
             chains.retain(|c| rank(c["evidence"]["tier"].as_str().unwrap_or("heuristic")) >= want);
         }
     }
+    // 人工/动态复核通道（chain-confirmation/v1）：只做逐条核验并挂独立字段，
+    // 不改 evidence.tier / controllability_proof / 排序 / funnel 计数。
+    let confirmation_summary = chain_confirmation::annotate_chains_with_reviews(project, &mut chains);
     let funnel = json!({
         "returned": chains.len(),
         "by_tier": {
@@ -4378,6 +4392,7 @@ pub fn chain_candidates_report(
             "note": "按入口聚合的候选视图；auth 为 permitted/no_global/unknown 的入口排在最前（优先人工看）",
         },
         "stats": stats,
+        "confirmation_summary": confirmation_summary,
         "chains": chains,
     }))
 }
@@ -4513,11 +4528,17 @@ pub fn chain_dossier_report(project: &Path, chain_id: &str) -> Result<Value, Str
     let auth = chain::auth_map(project, &loaded.files, &id);
     let entries = chain::collect_entries(&loaded.files, &id);
     let (chains, _stats) = chain_scan::candidates(&loaded.files, &entries, &auth, None, None, chain_vocab::load_vocab(project).as_ref(), true, 0, Some(project));
+    let mut chains = chains;
+    let confirmation_summary = chain_confirmation::annotate_chains_with_reviews(project, &mut chains);
     let found = chains
         .into_iter()
         .find(|c| c.get("chain_id").and_then(|v| v.as_str()) == Some(chain_id))
         .ok_or_else(|| format!("chain not found: {chain_id}"))?;
-    Ok(attach_payload_verdict(project, found))
+    let mut out = attach_payload_verdict(project, found);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("confirmation_summary".to_string(), confirmation_summary);
+    }
+    Ok(out)
 }
 
 /// 给链档附加载荷存活判定（装配层；失败时返回 unavailable，不影响链档本身）。

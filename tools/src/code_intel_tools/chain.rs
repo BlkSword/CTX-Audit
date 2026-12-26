@@ -1958,6 +1958,36 @@ pub(crate) fn dossier_markdown(d: &Value) -> String {
             }
         }
     }
+    // 人工/动态复核（chain-confirmation/v1）：只读展示，三个判定字段分开。
+    if let Some(r) = d.get("review") {
+        if r.is_object() {
+            s.push_str("\n## 人工/动态复核（声明式记录 + 引擎核验）\n\n");
+            s.push_str(&format!("- 结论（人工声明，非引擎证明）: `{}`（reviewed_confirmed={}）\n", r["human_verdict"].as_str().unwrap_or(""), r["reviewed_confirmed"].as_bool().unwrap_or(false)));
+            s.push_str(&format!("- 引擎严格证明 confirmed_by_engine={}\n", d["confirmed_by_engine"].as_bool().unwrap_or(false)));
+            s.push_str(&format!("- 白名单本地 fixture 复跑 dynamic_verified={}\n", d["dynamic_verified"].as_bool().unwrap_or(false)));
+            s.push_str(&format!("- 记录 `{}` · reviewer `{}`（声明式标识，非身份认证）\n", r["id"].as_str().unwrap_or(""), r["reviewer"].as_str().unwrap_or("")));
+            s.push_str(&format!("- 依据: {}\n", r["basis"].as_str().unwrap_or("")));
+            if let Some(us) = r["uncertainty"].as_array() {
+                if !us.is_empty() {
+                    let list: Vec<&str> = us.iter().filter_map(|v| v.as_str()).collect();
+                    s.push_str(&format!("- 未解决的不确定性: {}\n", list.join("；")));
+                }
+            }
+            if let Some(flags) = r["flags"].as_array() {
+                if !flags.is_empty() {
+                    let list: Vec<&str> = flags.iter().filter_map(|v| v.as_str()).collect();
+                    s.push_str(&format!("- 口径标记: {}\n", list.join(", ")));
+                }
+            }
+            s.push_str(&format!("- 锚点核验: {}\n", r["engine_checks"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ")).unwrap_or_default()));
+            if let Some(dv) = r.get("dynamic_verification") {
+                if dv.is_object() {
+                    s.push_str(&format!("- 动态证据: status={} · actual_tier={} · dynamic_verified={}\n", dv["status"].as_str().unwrap_or(""), dv["actual_tier"].as_str().unwrap_or(""), dv["dynamic_verified"].as_bool().unwrap_or(false)));
+                }
+            }
+            s.push_str(&format!("\n> {}\n", r["note"].as_str().unwrap_or("")));
+        }
+    }
     s
 }
 
