@@ -40,6 +40,7 @@ mod chain;
 mod chain_scan;
 mod template_chain;
 pub mod chain_confirmation;
+mod template_dataflow;
 pub mod ant;
 pub mod di;
 mod chain_vocab;
@@ -4732,9 +4733,9 @@ pub fn trace_vulnerability_chain_report(
         .unwrap_or_else(|| archetype_for_sink(&sink_kind).to_string());
 
     let template_bridge = chain_obj.as_ref().map(|c| c["evidence"]["template_chain"].as_bool() == Some(true)).unwrap_or(false);
-    // 模板桥接链的渲染关系是启发式、模板侧数据流未建模；SSA/ant 的“找不到路径”不能报告为不可达。
+    // 模板桥接链的渲染关系是启发式；模板侧数据流只到启发式静态证据，载荷/可控性仍未证明；SSA/ant 的“找不到路径”不能报告为不可达。
     let payload = if template_bridge {
-        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_dataflow_not_modelled"})
+        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_payload_not_proven"})
     } else {
         ant::payload_viability_report(project, &ef, el, &sf, sl, &arch)
             .unwrap_or_else(|e| json!({"tier": "error", "error": e }))
@@ -4844,9 +4845,9 @@ fn attach_payload_verdict(project: &Path, mut chain: Value) -> Value {
         other => other,
     };
     let payload = if chain["evidence"]["template_chain"].as_bool() == Some(true) {
-        // 模板桥接链的渲染归属只是启发式，模板数据流/接收者可控性未建模；
+        // 模板桥接链的渲染归属只是启发式，模板数据流只是启发式静态证据，接收者可控性/载荷存活未建模；
         // 不能把 SSA 调用图里的"找不到路径"当作不可利用（那样会误报 unreachable）。
-        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_dataflow_not_modelled"})
+        json!({"tier": "unavailable", "reason": "template_render_link_is_heuristic_and_template_payload_not_proven"})
     } else if entry_file.is_empty() || sink_file.is_empty() || entry_line == 0 || sink_line == 0 {
         json!({"tier": "unavailable", "reason": "entry_or_sink_coordinates_missing"})
     } else {

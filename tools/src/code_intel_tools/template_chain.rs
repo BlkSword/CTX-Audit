@@ -15,6 +15,7 @@
 
 use super::chain::{fnv_chain_id, is_test_or_example_path, DOSSIER_SCHEMA};
 use super::triage::template_render_links;
+use super::template_dataflow::TemplateDataflowModel;
 use super::ui_sinks::ui_candidates_report;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -102,6 +103,9 @@ pub(crate) fn template_xss_chains(
         }
     };
     let links_map = template_render_links(project);
+    // 模板侧数据流/写侧来源模型（阶段 C 大事一）：一次性构建，逐链产出启发式静态证据；
+    // 不参与 tier/killed_at/controllability 判定。
+    let dataflow_model = TemplateDataflowModel::build(project, files);
     let items = report["items"].as_array().cloned().unwrap_or_default();
     let mut out: Vec<Value> = Vec::new();
     for it in items.iter() {
@@ -252,7 +256,7 @@ pub(crate) fn template_xss_chains(
                     "level": "high",
                     "reasons": [
                         "template_render_link_heuristic",
-                        "template_dataflow_not_modelled",
+                        "template_dataflow_is_heuristic_static_evidence",
                         "template_sink_not_a_call_target"
                     ]
                 },
@@ -279,16 +283,17 @@ pub(crate) fn template_xss_chains(
                     "entry_auth": auth,
                     "entry_auth_annotation": entry_ann,
                     "template_chain": true,
-                    "template_model": "ui structural XSS + handler_window_view_literal render link; not a call-graph or dataflow proof",
+                    "template_model": "ui structural XSS + handler_window_view_literal render link + heuristic template/write-side dataflow (template_dataflow; not a control-flow or confirmed proof)",
                     "meaning": "locus=能定位入口/汇行；symbol=模板指令或拼接形态可定位；reach=入口→模板实际渲染的边未证明（inferred 边过半）；control=外部可控性未建模；tier=heuristic 候选，不是 confirmed；entry_auth=全局覆盖判定，entry_auth_annotation=方法级鉴权注解证据"
                 },
                 "template_render": {
                     "basis": link["basis"].clone(),
                     "confidence": "heuristic",
-                    "note": "当前只做启发式渲染归属；未证明该路由实际/唯一渲染此模板，也未做模板数据流或参数级可控性",
+                    "note": "渲染归属仍是启发式；模板侧数据流/写侧来源见 template_dataflow（启发式静态证据，不是 confirmed 证明）",
                     "render_link": link,
                     "ui_candidate": it
-                }
+                },
+                "template_dataflow": dataflow_model.chain_view(files, it, link)
             }));
             emitted_for_candidate += 1;
         }
@@ -489,7 +494,7 @@ public class OtherController {
         let d = chain_dossier_report(&root, id).unwrap();
         assert_eq!(d["chain_id"], id);
         assert_eq!(d["payload"]["tier"], "unavailable");
-        assert_eq!(d["payload"]["reason"], "template_render_link_is_heuristic_and_template_dataflow_not_modelled");
+        assert_eq!(d["payload"]["reason"], "template_render_link_is_heuristic_and_template_payload_not_proven");
         for step in 1..=3usize {
             let asserted = chain_assert_step_report(&root, id, step, "line_present").unwrap();
             assert_eq!(asserted["pass"], true, "step {step}: {asserted}");

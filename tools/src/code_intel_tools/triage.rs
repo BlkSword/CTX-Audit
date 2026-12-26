@@ -33,7 +33,7 @@ fn truncate_str(s: &str, n: usize) -> String {
 
 /// xss.excludes 模式（如 `/system/notice/*`）是否覆盖给定文件（模板路径）或路由。
 /// 只做模式→路径的保守匹配（去掉尾部 `*`/`/` 后检查 `/templates<prefix>` 或路由前缀）。
-fn xss_excludes_match(excludes: &str, file_or_route: &str, is_route: bool) -> bool {
+pub(crate) fn xss_excludes_match(excludes: &str, file_or_route: &str, is_route: bool) -> bool {
     let target = file_or_route.replace('\\', "/");
     for pat in excludes.split(',') {
         let p = pat.trim();
@@ -577,6 +577,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "note": "启发式渲染归属；仅作链层候选线索，不是调用图/数据流证明"
                 })
             } else { Value::Null },
+            // 模板侧数据流与写侧来源模型（template-dataflow/v1）：启发式静态证据，挂在桥接 lead 上，
+            // 明确 establishes_confirmed=false / verdict_effect=none，绝不参与 tier/优先级/truth 口径。
+            "template_dataflow": if ev["template_chain"].as_bool() == Some(true) {
+                c["template_dataflow"].clone()
+            } else { Value::Null },
+            "template_dataflow_summary": if ev["template_chain"].as_bool() == Some(true) {
+                c["template_dataflow"]["summary"].clone()
+            } else { Value::Null },
         });
         // 人工/动态复核通道：三个独立布尔（不做成 tier=confirmed，不影响 priority/排序）。
         // 在 json! 宏之外补齐，避免巨型字面量触发宏递归上限。
@@ -945,6 +953,9 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     }
     let template_auth_gap = template_chains.iter().filter(|c| c["template_render"]["render_link"]["auth_gap"].as_bool() == Some(true)).count();
     let template_confirmed = template_chains.iter().filter(|c| c["evidence"]["tier"].as_str() == Some("confirmed")).count();
+    // 阶段 C 大事一：模板侧数据流/写侧来源模型（启发式静态证据）。汇总与逐链视图分开存放；
+    // facts.template_xss.dataflow_modelled 只表示“做了启发式模板侧建模”，不表示已证 confirmed。
+    let template_dataflow_summary = super::template_dataflow::aggregate_template_dataflow(&template_chains);
     let mut out = json!({
         "schema": "audit-triage/v1",
         "project": bundle["project"].clone(),
@@ -1024,12 +1035,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                     "confirmed": template_confirmed,
                     "render_link_basis": "handler_window_view_literal",
                     "render_links_auth_gap": template_auth_gap,
-                    "dataflow_modelled": false,
+                    "dataflow_modelled": "heuristic_static_only",
+                    "dataflow_establishes_confirmed": false,
                     "controllability_modelled": false,
-                    "note": "ui structural XSS 模板候选 + 控制器视图渲染字面量启发式链接；tier=heuristic、killed_at=reach（实际渲染/数据流/参数级可控性未证明）。它们是桥接候选而非 native 调用图链，不计 confirmed；只接 ui_sinks 判为 structural 且 guard.present=false 的候选；heuristic/命中守卫的不接；沿用 ui 侧表达式判定，不在桥接层另行校正字面量或数据流。"
+                    "note": "ui structural XSS 模板候选 + 控制器视图渲染字面量启发式链接 + 启发式模板侧数据流/写侧来源（见 facts.template_dataflow）；tier=heuristic、killed_at=reach（实际渲染/参数级可控性/载荷存活未证明）。它们是桥接候选而非 native 调用图链，不计 confirmed；只接 ui_sinks 判为 structural 且 guard.present=false 的候选；heuristic/命中守卫的不接。"
                 },
             },
             "config": config_facts,
+            "template_dataflow": template_dataflow_summary,
             "scan": scan_opt,
             "scan_errors": scan_errors,
         },
@@ -1049,7 +1062,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
             "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
-            "模板 XSS 桥接链（evidence.template_chain=true）来自 ui structural 候选 + handler_window_view_literal 启发式渲染链接：tier=heuristic、killed_at=reach、controllability=unknown；不是 native 调用图/模板数据流证明，永不计 confirmed；heuristic/命中守卫的模板候选不接；沿用 ui 侧表达式/字面量判定，不做额外校正；ui lead 的 render_links 仍只是入口线索，chain lead 才是链层候选；日志/跨方法污点见 scan --taint 覆盖边界",
+            "模板 XSS 桥接链（evidence.template_chain=true）来自 ui structural 候选 + handler_window_view_literal 启发式渲染链接，并附 template_dataflow（变量抽取/model→service→mapper→表列/写侧同列语句与路由注解/输出与过滤器事实）：全部是启发式静态证据，tier=heuristic、killed_at=reach、controllability=unknown，establishes_confirmed=false；不是 native 调用图/confirmed 证明，永不计 confirmed；heuristic/命中守卫的模板候选不接；沿用 ui 侧表达式/字面量判定；ui lead 的 render_links 仍只是入口线索，chain lead 才是链层候选；日志/跨方法污点见 scan --taint 覆盖边界",
         ],
     });
     if let Some(o) = out.as_object_mut() {
@@ -1290,6 +1303,12 @@ pub fn triage_markdown(v: &Value) -> String {
             }
         }
     }
+    // 模板侧数据流/写侧来源（启发式静态证据；旧报告缺该块时跳过）。
+    if let Some(tdf) = v["facts"]["template_dataflow"].as_object() {
+        if let Some(considered) = tdf.get("chains_considered").and_then(|z| z.as_u64()) {
+            s.push_str(&format!("- 模板侧数据流（启发式静态证据，establishes_confirmed=false）: 考察 {} 条桥接链 · 模板变量 {} 个（已接 model→mapper 列 {} 个）· 有读路径 {} 条 · 写侧路由 {} 条（带方法级权限注解 {} · 缺注解 {} · 落在 xss.excludes 前缀 {}）· 未证明渲染/赋值控制/参数绑定，不计 confirmed\n", considered, tdf.get("variables_total").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("variables_resolved_to_mybatis").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("chains_with_read_path").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("write_routes_total").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("write_routes_with_method_permission_annotation").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("write_routes_without_method_permission_annotation").and_then(|z| z.as_u64()).unwrap_or(0), tdf.get("write_routes_excluded_by_xss_config").and_then(|z| z.as_u64()).unwrap_or(0)));
+        }
+    }
     // 扫描摘要（仅当本次跑了 --scan）：total → after_severity_filter → returned，预览上限与降档、检测器、推测性源。
     if let Some(sc) = v["facts"]["scan"].as_object() {
         let mode = sc.get("mode").and_then(|z| z.as_str()).unwrap_or("?");
@@ -1395,6 +1414,11 @@ pub fn triage_markdown(v: &Value) -> String {
             }
             // 链 lead：把「距 confirmed 还缺什么」也带进人读表格的 why 列（JSON 里已有 missing_for_confirmed 字段）。
             if it["source"].as_str() == Some("chain") {
+                if let Some(m) = it["template_dataflow_summary"].as_str() {
+                    if !m.is_empty() {
+                        why.push_str(&format!(" \u{3010}模板侧数据流（启发式）: {}\u{3011}", m));
+                    }
+                }
                 if let Some(m) = it["missing_for_confirmed"].as_str() {
                     if !m.is_empty() {
                         let cb = if it["entry_is_callback"].as_bool() == Some(true) { "（入口为 callback 伪入口）" } else { "" };
