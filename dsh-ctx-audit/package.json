@@ -1,0 +1,80 @@
+{
+  "name": "@local/dsh-ctx-audit",
+  "version": "0.2.1",
+  "description": "CTX-Audit for DeepSeek Harness: discovers the local engine, publishes its read-only evidence tools as native DSH tools, and adds a /ctx-audit command, bundled auditor skill, system-prompt section, settings page and per-conversation target picker.",
+  "icon": "./icon.svg",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml",
+        "./presets/ctx-audit.patch.yml"
+      ]
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.3.0-rc.4": "compatible"
+      },
+      "dsh": "0.3.0-rc.4"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": "0.3.0-rc.4"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-commands": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-skill": "0.3.0-rc.4",
+    "@deepseek-ai/schemastery": "~3.20.1"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "link-runtime": "node scripts/link-runtime-packages.mjs",
+    "check": "node --check lib/index.js && node --check lib/client.js && node --test tests/*.test.js"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "presets",
+    "skills",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "ctx-audit",
+    "static-analysis",
+    "mcp",
+    "plugin"
+  ],
+  "author": "CTX-Audit Contributors",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BlkSword/CTX-Audit.git"
+  }
+}

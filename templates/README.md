@@ -13,8 +13,8 @@
 
 ```bash
 # 公共 harness 安装到本地 DSH home，再覆盖私有方法论/密钥/profile
-DSH_HOME="$HOME/.dsh" ./harness/install.sh
-CTX_AUDIT_MCP_CMD=ctx-audit ./harness/bin/ctx-audit-dsh "对 ./project 做安全审计"
+./harness/bin/install-dsh-plugin.sh   # 把独立插件 @local/dsh-ctx-audit 装进已存在的 DSH profile
+# 重开 DSH，在会话中选择 CTX-Audit Auditor 预设；/ctx-audit target <path> 或输入框目标控件选择项目
 ```
 
 ## 公共/私有边界

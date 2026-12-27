@@ -42,7 +42,7 @@
 
 ## 2. 流程：选点 → 取证 → 判定
 
-> 完整的执行手册（工具成本表、档位选择、反模式）见 `harness/skills/ctx-audit-auditor/SKILL.md`。
+> 完整的执行手册（工具成本表、档位选择、反模式）见随包 skill `dsh-ctx-audit/skills/ctx-audit-auditor/SKILL.md`（由 `@local/dsh-ctx-audit` 在 `ctx.skills` 中注册为 `ctx-audit-auditor`）。
 > 本节只讲**推理主线**。
 
 ### 2.1 选点（先拿到一个点）
@@ -115,6 +115,11 @@ provenance，实测同一位置 3KB vs 10KB。只有需要 `reachability` / `dis
 | `routes[].global_coverage` / `global_match` / `global_scope` | 框架证据 | 该路由是否被鉴权链覆盖、命中哪条规则（带出处）、无匹配时到底声明了哪些范围——**读法与六种判定见 §3.4** |
 | `routes[].coverage_caveat` | 框架证据 | 判定不完整的自述；**非空即不得把该判定当定论**（取值见 §3.4） |
 | `routes[].csrf` / `auth_effect` / `container_filters` / `interceptors` | 框架证据 | 另外三个保护面的事实（CSRF 声明、授权落点、容器过滤器、拦截器），口径见 §3.4 |
+| `by_rule` / `by_type` / `by_severity` | `scan_code` 报告 | 严重度过滤后 finding 集的计数：`by_rule` 按**检测器**（regex/AST/污点/跨文件），`by_type` 按漏洞类型。`by_rule` 回答“是哪个检测器报的”，不是置信度判定 |
+| `taint_confirmed` / `taint_confirmation` | `scan_code` findings 与报告 | **仅**挂在经审阅 `taint-confirmation/v1` 记录（`.ctx-audit/taint-confirmations.json`）恢复一档的 finding 上：捕获参数源通过锚点原文/作用域/绑定校验后 low→medium。报告级 `taint_confirmed` 是条数。审阅确认只核定来源归属，**不是**自动确认、动态验证或最终漏洞判定；未确认 finding 省略这两个键 |
+| `confirmed_by_engine` / `reviewed_confirmed` / `dynamic_verified` | 链记录（JSON / `chain_dossier`，CLI `chain`、`triage`） | 三个**独立布尔**：`confirmed_by_engine` 是严格引擎门（同一函数请求参数证明到达 sink 实参；启发式和跨函数摘要永不置真）；`reviewed_confirmed` 是人工对 `.ctx-audit/chain-confirmations.json` 的声明经锚点整行 SHA-256 + 原文 + 步骤绑定核验后成立（`likely`/`rejected` 不算确认）；`dynamic_verified` 只在白名单本地 fixture 实跑 `payload_verified` 且 evidence 摘要匹配时为真。三者都不改 `evidence.tier`；后两者不是引擎证明，须分开读 |
+| `sink_dead` / `sink_callers` | native 链记录 | `sink_callers` 数汇所在函数在生产代码里的名字级调用点数（Java 方法；Python/Rust/Go 按模块限定）。`sink_dead=true` 只在确定是 **private** Java 方法零调用且非框架回调/入口（或旧 Python/Rust/Go 路径）时给出——未建模时省略该键，**省略不等于存活/已证明**。死代码只是评分提示，不是可达性证明 |
+| `controllability_proof` / `controllability_rejection` | 链记录 | `controllability_proof` 带控制证据及其 `kind`/`confirmation_eligible`：`intraproc_request_param_def_use`（同函数严格门，可确认）vs `interproc_request_param_summary`（沿链组合的保守函数摘要，**不可**单独确认）。`controllability_rejection` 说明未建立控制证据的原因（`stage`/`kind`/`reason`/`detail`）。摘要或拒绝都是证据材料，不是漏洞判定 |
 
 ### 3.2 `provenance` 与 `uncertainty`
 
@@ -224,6 +229,12 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 `file_role`（`production` / `test` / `build` / `vendor`），以及 §3.1 的降级字段。非生产角色的候选、
 或被降级的候选，**仍然值得看一眼**——引擎从不静默删除候选，你也不该。
 
+### 5.1 人工 / 动态复核辅助（只读）
+
+`ctx-audit triage <PATH> [--limit N] [--scan rules|taint|deep] [--truth-file FILE] [-o json|md]` 输出统一分诊板（事实、带 `missing_for_confirmed` 的排序 leads、真值评测）。
+`ctx-audit chain-review <PATH> --id <CHAIN_ID> [-o json|md]` 按链打印可填写的 `chain-confirmation/v1` 模板：锚点原文摘录与整行 SHA-256 已按当前源码算好，reviewer/basis/verdict 留空。`chain-review <PATH> --status` 只报告 `.ctx-audit/chain-confirmations.json` 的文件级状态。
+两者都只读：不写项目文件、不执行动态验证，也不会自己把链标成 confirmed。填好的记录在下次 `chain` / `triage` 重算时由引擎逐条核验：`reviewed_confirmed=true` 只表示人工声明通过锚点与步骤绑定校验；`dynamic_verified=true` 需要 `CTX_AUDIT_VERIFY_DIR` 白名单内的本地 fixture 实跑达到 `payload_verified` 且 `evidence_sha256` 匹配。二者都不改 `evidence.tier` 或 `confirmed_by_engine`。污点 finding 的同类审阅记录是 `.ctx-audit/taint-confirmations.json`（`taint-confirmation/v1`）。
+
 ---
 
 ## 6. 输出契约（除任务另有要求外输出 JSON）
@@ -309,7 +320,7 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 1–23KB |
 
-`scan_code` 同时返回 `preview_limit` / `previewed`（与 `total` / `after_severity_filter` / `returned` / `truncated` 并列），可区分 findings 预览与全量；`pr_drift_gate` 保留 `strict_sinks`，新增 `strict_annotations`（注解回退/注解消费者缺失升 block）与 `strict_ui`（模板/前端 XSS、URL 绑定证据面新增或升级为结构性升 block），默认均为 warn。
+`scan_code` 同时返回 `preview_limit` / `previewed`（与 `total` / `after_severity_filter` / `returned` / `truncated` 并列），可区分 findings 预览与全量；`pr_drift_gate` 保留 `strict_sinks`，新增 `strict_annotations`（注解回退/注解消费者缺失升 block）与 `strict_ui`（模板/前端 XSS、URL 绑定证据面新增或升级为结构性升 block），默认均为 warn。 扫描报告里的链是候选材料：`candidate_chains` / 链记录带 `evidence.tier`（`confirmed` / `structural` / `heuristic`）、三个独立确认布尔（`confirmed_by_engine`、`reviewed_confirmed`、`dynamic_verified`，见 §3.1）、`controllability_proof`（同函数严格证明 vs 不可确认的 `interproc_request_param_summary`）与 `controllability_rejection`。只有 `confirmed_by_engine=true` 表示引擎严格门成立；人工/动态确认、跨函数摘要、模板桥接候选都不会成为 engine-confirmed 链。
 
 **G. 证据面与版本归因面**
 

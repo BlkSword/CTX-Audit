@@ -1,0 +1,4 @@
+{
+  "title": "CTX-Audit",
+  "description": "Native DSH adapter for the local CTX-Audit evidence engine: 29 read-only tools, /ctx-audit, auditor skill and per-conversation target selection."
+}

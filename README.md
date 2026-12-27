@@ -8,7 +8,7 @@
 
 <div align="center">
 
-**确定性代码安全事实引擎 · PR 漂移闸门 · 面向 Agent 的取证工具面（MCP）· 审计控制台**
+**确定性代码安全事实引擎 · PR 漂移闸门 · 面向 Agent 的取证工具面（MCP）· DSH 插件（预设 / 工具卡）**
 
 确定性地回答四类问题：**这个 PR 是否引入安全漂移**、**这些端点谁有鉴权**、**入口到汇的路径通不通**、**载荷能否活着到达 sink**。
 
@@ -34,7 +34,6 @@
 - [PoC 工件打包](#poc-工件打包)
 - [PR 安全漂移闸门](#pr-安全漂移闸门)
 - [MCP 工具面](#mcp-工具面)
-- [审计控制台](#审计控制台)
 - [实测数据与验证方法](#实测数据与验证方法)
 - [能力边界](#能力边界)
 - [架构](#架构)
@@ -120,10 +119,17 @@ CTX-Audit 是**事实引擎**，不是漏洞扫描器：
 
 在预算内自主循环：工作流 → 排序 → 动态验证 → PoC 打包 → 结论，每步写入决策轨迹。
 
-### 10. 审计控制台
+### 10. DSH 原生适配插件
 
-由 DSH 插件 `@local/ctx-audit-web` 提供：侧边栏入口 **CTX-Audit**，中心页面内嵌控制台 SPA（`/ctx-audit-console/`）。视图分组：**审计**（关系图谱 · 覆盖与待审 · 候选链（↔ 载荷档位）· 证据面 · 审计会话）、**CI / PR**（漂移闸门 ↔ 报告）、**运行时**（设置 · 能力动作）。数据来自插件 host 半区的只读端点 `/ctx-audit/api/*` 与共享 console API `/ctx-audit-console/api`；LLM 对话与 Agent 循环由 DSH 自身提供（预设 `CTX-Audit Auditor`），控制台只负责工作区、引擎调用与证据展示。
+`dsh-ctx-audit/` 是独立的 DSH 插件包 `@local/dsh-ctx-audit`；独立 `console/` 应用不再存在，DSH 中也没有控制台页面。插件自己发现并启动本机 `ctx-audit mcp` 引擎，把工具列表转换为 **DSH 原生 `ctx.tools` 定义**（`mcp__ctxaudit__*`，默认 29 个只读工具），并提供：
 
+- 审计预设 `ctx-audit` 与随包 `ctx-audit-auditor` skill；
+- `/ctx-audit` 命令（`status | reload | tools | target | call | help`）；
+- **Settings → CTX-Audit** 页面（引擎状态、重新发现并连接、已发布工具清单）；
+- 输入框里的目标选择控件，**按会话**选择审计目录（或 `/ctx-audit target <path>`）；
+- 31 张 keyed 会话工具卡与简短的系统提示词 section。
+
+不注册 `main` 页面、`sidebar.panellist` 入口、iframe/SPA/静态资源；HTTP 只有 owner-only 的 `/ctx-audit/api/*` 状态、重连与 scope 端点。
 ---
 
 ## 快速开始
@@ -141,27 +147,24 @@ cargo build --release
 
 上面的二进制就是完整的确定性分析能力，不依赖任何 agent 环境。
 
-### 审计 Agent（DSH 插件 + skill + MCP）
+### 审计 Agent（DSH 原生插件 + skill + MCP）
 
-需要会读证据、做判定的 Agent 时，把 CTX-Audit 作为 **DSH 插件**装进一个已有的 DSH profile
-（默认 `web`）——它同时带来控制台、审计预设 `CTX-Audit Auditor`（`ctx-audit`）与 MCP 服务器行：
+需要会读证据、做判定的 Agent 时，把 CTX-Audit 作为 **DSH 原生插件**装进一个已有的 DSH profile（默认 `web`）——它带来审计预设 `CTX-Audit Auditor`、随包 `ctx-audit-auditor` skill、会话内原生 `mcp__ctxaudit__*` 工具（默认 29 个只读）与 31 张工具卡：
 
 ```bash
 cargo build --release                        # 引擎
-cd console && npm install && npm run build   # 控制台 SPA（产物 console/dist）
-cd .. && ./harness/bin/install-dsh-plugin.sh # 装进 DSH profile；校验三行进入组合树
+./harness/bin/install-dsh-plugin.sh          # 把 @local/dsh-ctx-audit 装入选定 profile；无需构建控制台
 
-# 重开 DSH（web profile）：新建会话 → 预设选择 CTX-Audit Auditor；侧栏 CTX-Audit 打开控制台
-CTX_AUDIT_MCP_CMD=/abs/path/to/ctx-audit dsh web --no-open
+# 重开 DSH（web profile）：新建会话 → 预设选择 CTX-Audit Auditor
+# Settings → CTX-Audit 查看引擎状态；输入框的目标控件按会话选择审计目录
 ```
 
-- **预设 `ctx-audit`**：审计 persona（证据优先、硬规则、用整台机器）+ skill 工具 + MCP 工具
-  （`mcp --read-only`，29 工具）。会话里调用 `mcp__ctxaudit__*` 时渲染专用工具卡。
-- **skill `ctx-audit-auditor`**：安装脚本会复制到 `$DSH_HOME/skills/`；persona 第一条动作就是加载它。
-- **独立控制台**（不经 DSH）：`cd console && CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs`（默认 4317）。
-
-架构上只有三块：引擎（CLI/MCP）、判定层（skill + preset 注入的审计 persona）、控制台（DSH 插件）；控制台不托管模型对话，也不存在第二套宿主框架。
-细节见 [harness/README.md](harness/README.md) 与 [插件 README](harness/plugins/ctx-audit-web/README.md)。
+- 插件**自己发现**引擎：配置 `enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 其工作区下 Cargo `target/{release,fast,debug}/ctx-audit(.exe)` → PATH；在选中的目录里启动 `ctx-audit mcp --read-only`（stdio JSON-RPC），将引擎工具原生注册到 `ctx.tools`。**不再**另挂 `dsh-mcp-client` 行，避免重复工具面。
+- **目标按会话绑定**：默认是本次会话的 cwd；输入框左侧的 CTX-Audit 控件或 `/ctx-audit target <path>` 可为该会话存储一个已存在目录覆盖。桥接层用该目录作为引擎 cwd，`project_path` 由宿主侧自动设置、不暴露给模型；`/ctx-audit target auto` 清除覆盖。
+- **默认只读**：引擎以 `mcp --read-only` 启动且宿主不发布 `report_finding` / `finish_analysis`，即 **29 个只读原生工具**；配置 `readOnly: false` 才发布 31 个，`writeApproval` 支持 `off | dangerous | all`。
+- 随包 **skill `ctx-audit-auditor`** 由插件自己在 `ctx.skills` 注册（不再安装第二份全局 skill）；预设 persona 第一条动作就是加载它。
+- 会话中可用 `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help`；`/ctx-audit reload` 重新发现并重连引擎、重扫工具面。
+- 没有独立 Web 控制台、没有第二套宿主框架、不需要构建 SPA。细节见 [harness/README.md](harness/README.md) 与 [插件 README](dsh-ctx-audit/README.md)。
 
 ### 常用命令
 
@@ -379,7 +382,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 
 ## MCP 工具面
 
-默认 **28 个高阶工具 + 3 个基础工具（read_file / list_files / finish_analysis，共 31 个；只读模式 29 个）**；遗留细粒度工具面（7 个：项目索引/符号跳转/调用层级/数据流/增量状态/基线）需 `--legacy-tools` 或 `CTX_AUDIT_LEGACY_TOOLS=1` 开启。所有响应使用统一 envelope：`data` + `provenance` + `uncertainty`。
+默认 **28 个高阶工具 + 3 个基础工具（read_file / list_files / finish_analysis，共 31 个；只读模式 29 个）**；遗留细粒度工具面（7 个：项目索引/符号跳转/调用层级/数据流/增量状态/基线）需 `--legacy-tools` 或 `CTX_AUDIT_LEGACY_TOOLS=1` 开启。所有响应使用统一 envelope：`data` + `provenance` + `uncertainty`。 在 DSH 插件下默认 `readOnly: true`，原生只发布 29 个只读工具；`legacyTools: false` 默认不包含遗留 7 个工具。
 
 <!-- MCP_TABLE -->
 
@@ -438,103 +441,13 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 }
 ```
 
-工具支持 `project_path` 参数覆盖索引根目录，因此一个会话可以审计多个仓库。
+直接使用原生 MCP 客户端（如 Claude Code）时，工具支持 `project_path` 覆盖索引根目录，可在一个会话中审计多个仓库。**通过 DSH 插件**时该参数从模型参数中隐藏，由宿主按会话选择的目录自动绑定（见下面「快速开始」与插件 README）。
 
 ---
 
-## 审计控制台
+## 没有独立 Web 控制台
 
-`console/` 是面向审计员的 Web 控制台：每个审计项目 = 一个 workspace。它是 DSH 插件 `@local/ctx-audit-web` 的一部分（侧边栏入口 **CTX-Audit**，中心页内嵌 `/ctx-audit-console/` 的构建产物），也可以独立起服务（`node console/server/index.mjs`）。
-
-### 视图
-
-按使用者分组，同一份数据的两种切法做成页内分页而不是并列菜单：
-
-| 分组 | 视图 |
-|---|---|
-| **审计** | 关系图谱 · 覆盖与待审 · 候选链（↔ 载荷档位）· 证据面 · 审计会话 |
-| **CI / PR** | 漂移闸门（↔ 报告） |
-| **运行时** | 设置 · 能力动作 |
-
-**证据面**页把此前只在 CLI 的 `ui`（模板/前端 sink）、`authz`（越权线索）和流水线报告并排展示：
-`/ctx-audit-console/api/workspaces/<id>/surfaces`（只读、有界、带缓存）一次返回三类；流水线报告按
-`<workspace>/.ctx-audit/pipeline/report.json` 或控制台状态目录读取（控制台不代跑流水线）。
-
-![工作区](assets/console/workspaces.png)
-
-![总览](assets/console/overview.png)
-
-![覆盖与待审](assets/console/coverage.png)
-
-![候选链](assets/console/chains.png)
-
-![审计会话](assets/console/sessions.png)
-
-> 截图取自一个**合成的示例项目**（5 个端点 / 1 条候选链），用于展示界面形态，不含任何真实审计目标的数据。
-
-### 一键审计的边界
-
-一键审计跑的是**确定性流水线**，五阶段固定、可中断、有界：
-
-```
-coverage → triage → chains → dossier → payload
-```
-
-它**产出证据，不产出判定**：
-
-| 它做 | 它不做 |
-|---|---|
-| 覆盖率、排序待审清单、候选链、链档、载荷档位 | **不判 TP/FP**——只给 `payload_may_survive` 这类档位 |
-| 每条证据分配稳定 ID（`EV-coverage-1`、`EV-payload-1`…） | 不调用 LLM，全程零模型 |
-| 显式记录每阶段的上限与截断 | 不做动态验证（那要 `verify_payload` + 运行环境） |
-
-判定由人或 Agent 在证据之上给出——这正是控制台把「引擎证据」与「判定」分成两个计数器的原因。
-
-### 审计会话
-
-- **一键审计**：在总览页选预算后点一下，跑完整 SOP 并把结果落为会话；
-- **台账**：会话数 / 证据数 / 发现数 / 完成失败统计；
-- **证据表**：每条证据带稳定 ID，可被 Agent 按 ID 引用；
-- **多会话**：一个工作区可保留多次审计记录，跨重启持久化。
-
-### 工作目录语义
-
-「项目在哪」这件事分四层，四层最终对齐到同一个绝对路径：
-
-| 层 | 由什么决定 |
-|---|---|
-| **引擎项目根** | `ctx-audit mcp` **进程启动时的 cwd**——没有 `--project` 参数 |
-| **MCP 工具的项目根** | 上一层，但每次调用可用 `project_path` **覆盖**（一个 MCP 进程可服务多个项目） |
-| **控制台工作区** | 注册时写入的绝对路径，经 `realpath` 规范化（避免同一目录注册两次） |
-| **插件 / 工具调用的 cwd** | 控制台把工作区路径作为 CLI 子进程的 cwd；插件的 `/project` 体检以所选目标为 cwd 起 `ctx-audit mcp` 调 `coverage_summary` |
-
-链条：
-
-```
-工作区 path → 控制台 CLI 子进程 cwd → 引擎项目根
-插件所选目标 → MCP 子进程 cwd → 引擎项目根
-```
-
-注意事项：
-
-- **相对路径相对 cwd，不是项目根**。`audit` 的 `-O report` 默认落在 cwd 下；控制台因此始终给 `audit` 动作传状态目录（`stateDir/analysis/<workspace>`），**读取一个项目不会在它里面留下任何东西**；
-- **工作区里的大型构建目录会拖慢一切**：索引有文件数上限，爬到 `target/`、`node_modules/` 这类目录会先做大量无效解析再截断；
-- **daemon 按规范化绝对路径匹配**，所以 `./proj` 与 `/abs/proj` 指向同一个项目。
-
-### 两种运行方式
-
-```bash
-# 独立运行（不经 DSH）
-cd console && npm install && npm run build
-CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs        # 默认 http://127.0.0.1:4317
-
-# 由 DSH 插件挂到 Web 面（侧栏 CTX-Audit → /ctx-audit-console/）
-./harness/bin/install-dsh-plugin.sh
-```
-
-- **16 个受校验动作**：`audit` / `chains` / `chain-dossier` / `explain-route` / `payload` / `baseline` / `probe-reach` / `probe-slice` / `analyze` / `ui` / `authz` / `drift-signals` / `diff-routes` / `gate` / `scan` / `report`；参数在服务端按形状校验，异常值直接 400；每个动作的 argv 首 token 都对应真实 CLI 子命令（契约检查覆盖）；
-- **设置**：引擎二进制 / 单次工具响应上限 / 索引文件上限（默认 20000）/ 动态验证目录 / 结果缓存 TTL / 单次运行超时——全部接到真实 CLI spawn（env + 超时 + 缓存键），只作用于当前工作区覆盖；
-- **安全边界**：仅回环监听、无 shell（argv spawn）、请求体/输出/耗时都有上限、只读分析；工具面是只读 29 个（MCP 行挂 `mcp --read-only`）。
+独立 `console/` 应用、其共享 API、Vue 源码、依赖、状态与截图已从仓库移除。CTX-Audit 在 DSH 中的全部界面只是插件原生的 **Settings → CTX-Audit**、输入框 **CTX-Audit 目标控件**与会话内工具卡；既没有 DSH 中心页/侧栏入口/iframe，也没有第二套 Web UI。若需看证据或选择项目，直接用 DSH 会话和插件控件（`/ctx-audit status | tools | target`）。
 
 ---
 
@@ -575,14 +488,15 @@ CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs        # 默认 http://127.0.
 | 自动驾驶（fixture，预算 3） | `has_verified_payload`：**1 verified / 2 killed / 3 packaged** |
 | 自动驾驶确定性 | 同输入两次运行结论一致 |
 
-### 控制台
+### DSH 原生插件（本机验证）
 
 | 项目 | 结果 |
 |---|---|
-| 控制台单测（actions/sessions/loop-guard/api 契约） | **20/20**（2026-12-17：actions 8 + sessions 7 + loop-guard 4 + api 契约 1） |
-| 三面契约检查（`check-surface-parity.mjs`） | **242/242**（CLI 22 命令、MCP 49、控制台动作 35、设置 8、双份 server 10、工具卡 17、体检 2、MCP 行 1、skill 45、preset 11、文档 24、SKILLS 指南 18） |
-| 插件静态验证 | `verify-ctx-audit-web.mjs` 34 rows = 26 ok / 8 skip / 0 fail；`probe-ctx-audit-web.mjs` 32 slots / 2 components / no throw |
-| 浏览器冒烟（无头 Chrome，CDP 驱动） | 脚本随仓库提供（`console/scripts/browser-smoke.mjs`）；旧的 **11/11** 属早期记录、已作废，**2026-12-17 三面耦合轮未复跑浏览器目视**，当前不主张新的通过数 |
+| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **43/43 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
+| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **32 rows checked: 27 ok, 5 skipped, 0 failed** |
+| 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`、`agent-preset-registry`，且无 `ctx-audit-mcp` |
+| 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
+
 
 ---
 
@@ -606,33 +520,20 @@ CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs        # 默认 http://127.0.
 cli/      命令行（ctx-audit）：gate / chain / probe / explain-route / workflow / autopilot / poc / mcp ...
 core/     基础分析引擎（AST/规则/索引/差异）
 daemon/   常驻进程与增量缓存
-tools/    高阶代码智能工具面（MCP）
-  code_intel_tools.rs     工具面与 envelope
-  framework.rs/routes.rs  端点枚举、鉴权覆盖、中间件建模
-  chain.rs/chain_scan.rs  候选链、链档、证伪、修复差分
-  gate.rs                 PR 漂移判决
-  ssa.rs                  mini-SSA（trace_params）
-  ant.rs                  载荷存活推演（payload_viability）
-  verify.rs               受限动态验证（verify_payload）
-  verify_java.rs          Java 动态验证（桩注入 + javac/java）
-  probe.rs                can_reach / slice_between
-  harness.rs              验证骨架
-  workflow.rs             一键审计工作流（五阶段 + 证据 ID）
-  autopilot.rs            自动驾驶（预算内自主循环）
-  poc.rs                  PoC 工件打包（Mermaid + 修复建议）
-  file_cache.rs           文件表/解析表缓存
-console/  审计控制台（Vue 3 + Element Plus + Vite SPA + 零依赖 Node API）
-  server/api.mjs          共享 API（独立服务与 DSH 插件共用）
-  server/sessions.mjs     审计会话持久化与台账
-  server/actions.mjs      16 个受校验动作
-  scripts/browser-smoke.mjs  无头浏览器冒烟（CDP，零依赖）
+tools/    高阶代码智能工具面（MCP，31 工具 / 只读 29）
+dsh-ctx-audit/   独立的 DSH 深度适配插件包（@local/dsh-ctx-audit）
+  lib/index.js       宿主：发现并启动引擎、原生注册 ctx.tools、/ctx-audit 命令、skill、系统提示、写策略、owner-only HTTP API、清理
+  lib/engine.js      ctx-audit 发现 + MCP stdio NDJSON 会话 + 按目标目录复用的引擎池
+  lib/tool-bridge.js JSON Schema → DSH 工具参数/输出 DSL 转换、展示摘要、结果裁剪
+  lib/scope.js       按会话的目标目录存储（绑定/清除；仅已存在目录）
+  lib/client.js      浏览器：Settings 页面、输入框目标控件、31 张 tool.call.toolview 卡
+  skills/ctx-audit-auditor/SKILL.md   随包运行时注册的审计 skill
+  presets/ctx-audit.patch.yml  审计预设（native 工具，无重复 MCP 行）
+  tests/, scripts/   43 项测试；真实 DSH schema 与运行时链接脚本
 harness/
-  bin/pipeline.sh          一键流水线（coverage→chains→ui→authz→scan→gate→history→drift→report）
-  bin/check-surfaces.sh    三面契约 + 控制台单测 + 插件探针一键回归
-  bin/install-dsh-plugin.sh  把控制台装进 DSH profile（预设 + MCP 行 + bundle）
+  bin/pipeline.sh          一键审计流水线
+  bin/install-dsh-plugin.sh  把 dsh-ctx-audit 原生插件装进已存在的 DSH profile 并校验组合
   bin/cve-replay.sh        7-CVE 回放基准
-  skills/ctx-audit-auditor/SKILL.md  审计 skill（v3，31 工具面 / 只读 29）
-  plugins/ctx-audit-web/   DSH 插件：host 端点、client 工具卡、预设、构建好的 SPA
 ```
 
 ---
@@ -645,13 +546,12 @@ cargo test --workspace
 cargo fmt
 cargo clippy --workspace -- -D warnings   # 咨询性质，逐步收敛
 
-# 控制台 / 插件 / 三面契约
-cd console && node --test tests/actions.test.mjs tests/sessions.test.mjs tests/loop-guard.test.mjs tests/api.test.mjs
-cd .. && node harness/scripts/check-surface-parity.mjs --bin target/release/ctx-audit
-CTX_AUDIT_BIN=target/release/ctx-audit bash harness/bin/check-surfaces.sh
+# 独立 DSH 插件（在 dsh-ctx-audit/ 内）
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 43 tests
+node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 
-单元/集成测试覆盖工具面、鉴权覆盖、中间件建模、链档、闸门、SSA、载荷判定、三类动态验证器、工作流、自动驾驶、PoC 打包、会话存储；私有评测集（不随仓库公开）包含种子 PR、真实仓库链、死链标注与动态验证 fixture。
+单元/集成测试覆盖工具面、鉴权覆盖、中间件建模、链档、闸门、SSA、载荷判定、三类动态验证器、工作流、自动驾驶、PoC 打包；插件侧覆盖引擎发现/stdio 会话、目标隔离、写保护、HTTP 权限、客户端组件与真实驱动。私有评测集（不随仓库公开）包含种子 PR、真实仓库链、死链标注与动态验证 fixture。
 
 ---
 

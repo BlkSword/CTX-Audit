@@ -10,7 +10,7 @@
 
 <div align="center">
 
-**Deterministic code-security fact engine · PR drift gate · MCP surface for agents · audit console**
+**Deterministic code-security fact engine · PR drift gate · MCP surface for agents · DSH plugin (preset / tool cards)**
 
 Answers four questions deterministically: **does this PR introduce security drift**, **which endpoints are authenticated**, **is the entry-to-sink path real**, **can a payload survive to the sink**.
 
@@ -36,7 +36,6 @@ It is not a general vulnerability scanner: candidates and facts are for LLM/huma
 - [PoC packaging](#poc-packaging)
 - [PR security drift gate](#pr-security-drift-gate)
 - [MCP surface](#mcp-surface)
-- [Audit console](#audit-console)
 - [Measured results](#measured-results)
 - [Boundaries](#boundaries)
 - [Architecture](#architecture)
@@ -66,7 +65,7 @@ There are three current parts:
 |---|---|---|
 | **Engine** | `ctx-audit` CLI / `ctx-audit mcp` (31 tools full, 29 read-only) | Deterministic facts: routes/coverage, candidate chains/dossiers, payload tiers, evidence surfaces (template sinks, authz candidates, drift signals) |
 | **Verdict layer** | `ctx-audit-auditor` skill (v3) + the `ctx-audit` auditor agent preset injected by DSH | Makes an agent gather evidence, judge and output structured JSON; the engine itself never judges |
-| **Console** | DSH plugin `@local/ctx-audit-web` | Sidebar entry **CTX-Audit**; center page embeds the built console SPA; read-only host endpoints and the console API |
+| **DSH plugin** | standalone bundle `@local/dsh-ctx-audit` (`dsh-ctx-audit/`) | Discovers and launches the local engine over stdio and publishes its tools as native `ctx.tools` (29 read-only by default); adds the `ctx-audit` preset, bundled skill, `/ctx-audit`, Settings page, composer target picker, 31 tool cards and a short prompt section. There is no standalone console or DSH console page. |
 
 ---
 
@@ -130,10 +129,17 @@ Five fixed SOP stages; every step yields a **stable evidence id** that an agent 
 
 A fixed decision loop inside a budget: workflow → rank → dynamic verification → PoC packaging → conclusion, with every step written to a trace.
 
-### 10. Audit console
+### 10. DSH-native adaptation plugin
 
-Provided by the DSH plugin `@local/ctx-audit-web`: sidebar entry **CTX-Audit**, center page embeds the console SPA (`/ctx-audit-console/`). View groups: **Audit** (relationship graph · coverage & triage · candidate chains ↔ payload tiers · evidence surfaces · audit sessions), **CI / PR** (drift gate ↔ reports), **Runtime** (settings · capability actions). Data comes from the plugin host half's read-only endpoints `/ctx-audit/api/*` and the shared console API `/ctx-audit-console/api`; there is no separate agent-runtime page.
+`dsh-ctx-audit/` is a standalone DSH package (`@local/dsh-ctx-audit`); there is no standalone `console/` app and no console page. The plugin discovers and spawns the local `ctx-audit mcp` engine over stdio, converts the tools list into **native DSH `ctx.tools` definitions** (`mcp__ctxaudit__*`, default 29 read-only), and adds:
 
+- the `ctx-audit` audit preset and the bundled `ctx-audit-auditor` skill;
+- `/ctx-audit` (`status | reload | tools | target | call | help`);
+- **Settings → CTX-Audit** (engine status, reconnect, published tool list);
+- a composer target chip that chooses the audited directory **per conversation** (or `/ctx-audit target <path>`);
+- 31 keyed session tool cards and a short system-prompt section.
+
+It registers no `main` page, no `sidebar.panellist` entry, no iframe/SPA/static assets. The only HTTP routes are owner-only `/ctx-audit/api/*` status/reload/scope endpoints.
 ---
 
 ## Quick start
@@ -151,24 +157,24 @@ cargo build --release
 
 The binaries above are the complete deterministic analysis capability and need no agent environment.
 
-### Audit agent (DSH plugin + skill + MCP)
+### Audit agent (DSH native plugin + skill + MCP)
 
-When you want an agent that reads evidence and decides, install CTX-Audit as a **DSH plugin** into an existing DSH profile (default `web`). It brings the console, the auditor preset `CTX-Audit Auditor` (`ctx-audit`) and the MCP server row:
+When you want an agent that reads evidence and decides, install CTX-Audit as a **DSH native plugin** into an existing DSH profile (default `web`). It brings the auditor preset `CTX-Audit Auditor` (`ctx-audit`), the bundled `ctx-audit-auditor` skill, the native `mcp__ctxaudit__*` tools (29 read-only by default) and 31 tool cards:
 
 ```bash
 cargo build --release                        # engine
-cd console && npm install && npm run build   # console SPA (writes console/dist)
-cd .. && ./harness/bin/install-dsh-plugin.sh # install into a DSH profile; verifies all three rows enter the composition
+./harness/bin/install-dsh-plugin.sh          # install @local/dsh-ctx-audit into the selected profile; never builds a console
 
-# reopen DSH (web profile): new session -> preset CTX-Audit Auditor; sidebar CTX-Audit opens the console
-CTX_AUDIT_MCP_CMD=/abs/path/to/ctx-audit dsh web --no-open
+# reopen DSH (web profile): new session -> preset CTX-Audit Auditor
+# Settings -> CTX-Audit shows engine status; composer target chip selects the audited directory per conversation
 ```
 
-- **Preset `ctx-audit`**: audit persona (evidence first, hard rules, "use the whole machine") + the skill tool + MCP tools (`mcp --read-only`, 29 tools). Calls to `mcp__ctxaudit__*` render dedicated tool cards in the session.
-- **Skill `ctx-audit-auditor`**: the installer copies it to `$DSH_HOME/skills/`; the persona's first action is to load it.
-- **Standalone console** (without DSH): `cd console && CTX_AUDIT_BIN=/abs/ctx-audit node server/index.mjs` (default port 4317).
-
-There is no separate agent-runtime page and no second host framework: engine, verdict layer (skill/preset) and console (plugin) are the three parts. See [harness/README.md](harness/README.md) and the [plugin README](harness/plugins/ctx-audit-web/README.md) for details.
+- The plugin **discovers** `ctx-audit` itself: explicit `enginePath` in its config → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → Cargo `target/{release,fast,debug}/ctx-audit(.exe)` under its workspace → PATH. It starts `ctx-audit mcp --read-only` (stdio JSON-RPC) and publishes the engine's tools natively on `ctx.tools`. No second `dsh-mcp-client` row is mounted, so the two copies of the surface cannot exist.
+- **Targets are bound per conversation**: the default is the session cwd. The composer target chip or `/ctx-audit target <path>` stores an existing-directory override; the bridge starts/reuses an engine session in that cwd and sets `project_path` itself. The model does not see or control `project_path`. Clear with `/ctx-audit target auto`.
+- **Default read-only**: the engine runs with `mcp --read-only` and `report_finding` / `finish_analysis` are not published: **29 read-only tools**. Setting `readOnly: false` publishes all 31; `writeApproval` can be `off | dangerous | all`.
+- The bundled **skill `ctx-audit-auditor`** is registered by the host plugin itself on `ctx.skills` (no separate global skill copy is needed). The preset persona's first action is to load it.
+- `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help` are available in an agent session. `/ctx-audit reload` rediscovers and reconnects the engine and republishes tools.
+- There is no standalone Web console, no second host framework, no console SPA build. See [harness/README.md](harness/README.md) and the [plugin README](dsh-ctx-audit/README.md) for details.
 
 ### Common commands
 
@@ -386,7 +392,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # machine-readable ga
 
 ## MCP surface
 
-Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `finish_analysis`, 31 in total; read-only mode 29)**. The legacy fine-grained surface (7 tools: project index / symbol jump / call hierarchy / dataflow / incremental status / baseline) needs `--legacy-tools` or `CTX_AUDIT_LEGACY_TOOLS=1`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`.
+Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `finish_analysis`, 31 in total; read-only mode 29)**. The legacy fine-grained surface (7 tools: project index / symbol jump / call hierarchy / dataflow / incremental status / baseline) needs `--legacy-tools` or `CTX_AUDIT_LEGACY_TOOLS=1`. Every response uses the same envelope: `data` + `provenance` + `uncertainty`. Under the DSH plugin the default is `readOnly: true`, publishing 29 read-only tools natively; `legacyTools: false` excludes the 7 legacy fine-grained tools by default.
 
 ### Read-only mode
 
@@ -443,101 +449,13 @@ Default: **28 high-level tools + 3 base tools (`read_file` / `list_files` / `fin
 }
 ```
 
-Every tool accepts an optional `project_path`, so one session can audit several repositories.
+With a raw MCP client (e.g. Claude Code), tools accept an optional `project_path` to override the index root. **Through the DSH plugin** that parameter is hidden from the model and bound by the host to the directory selected for the conversation (see Quick start and the plugin README).
 
 ---
 
-## Audit console
+## No standalone Web console
 
-The console is served by the DSH plugin `@local/ctx-audit-web`: a sidebar entry **CTX-Audit** selects the center page, which embeds the built SPA at `/ctx-audit-console/`. The same build also runs standalone (`console/`, `node server/index.mjs`, default 4317), so one implementation has two mounts. Each audit project is one workspace.
-
-### Views
-
-Views are grouped by who opens them, and views that only re-slice the same data are tabs rather than peer entries:
-
-| Group | Views |
-|---|---|
-| **Audit** | relationship graph · coverage and triage · candidate chains (↔ payload tiers) · evidence surfaces · audit sessions |
-| **CI / PR** | drift gate (↔ reports) |
-| **Runtime** | settings · capability actions |
-
-![Workspaces](assets/console/workspaces.png)
-
-![Overview](assets/console/overview.png)
-
-![Coverage and triage](assets/console/coverage.png)
-
-![Chains](assets/console/chains.png)
-
-![Audit sessions](assets/console/sessions.png)
-
-> Screenshots come from a synthetic example project (5 endpoints, 1 candidate chain) and predate the relationship-graph overview rename. They show the interface, not any real audit target.
-
-### Where one-click audit stops
-
-One-click audit runs the deterministic pipeline: five fixed, bounded, interruptible stages.
-
-```
-coverage → triage → chains → dossier → payload
-```
-
-It **produces evidence, not verdicts**:
-
-| It does | It does not |
-|---|---|
-| Coverage, ranked triage list, candidate chains, chain dossier, payload tiers | Decide TP/FP — it reports tiers such as `payload_may_survive` |
-| Give every fact a stable id (`EV-coverage-1`, `EV-payload-1`, …) | Call an LLM; no model is involved |
-| Record each stage's limits and truncation explicitly | Verify dynamically (that needs `verify_payload` plus a runtime) |
-
-A verdict is given by a person or an agent on top of the evidence — which is why the console counts engine evidence and verdicts separately.
-
-### Evidence surfaces
-
-The **evidence surfaces** view reads the engine's `ui` and `authz` surfaces (plus the CLI `pipeline.sh` report when present): template/front-end sinks such as `v-html` or unescaped interpolation, and path-param × fetch-by-id × missing-ownership clues. Both are heuristic evidence, never verdicts. The same capability is exposed in the MCP surface as `template_sinks` and `authz_candidates`; version diff signals are `drift_signals` / `drift-signals`.
-
-### Audit sessions
-
-- **one-click audit** — run the full SOP on the sessions page and store the result as a session;
-- **ledger** — session count, evidence count, finding (verdict) count, done/failed;
-- **evidence table** — every entry carries a stable id that an agent can cite;
-- **multiple sessions** — a workspace keeps its audit history across restarts.
-
-### Working directory semantics
-
-"Where is the project" has these layers, all resolving to the same absolute path:
-
-| Layer | Decided by |
-|---|---|
-| **Engine project root** | the **cwd of the `ctx-audit mcp` / CLI process** — there is no `--project` flag |
-| **Per-tool project root** | the layer above, overridable per call via `project_path` (one MCP process can serve several projects) |
-| **Console workspace** | the absolute path registered for it, normalised with `realpath` so one directory cannot be registered twice |
-| **Plugin target** | the target selected in the plugin panel, constrained to the current root / workspace (out-of-root → 400) |
-
-The chain:
-
-```
-workspace path → engine child process cwd → engine project root
-```
-
-Worth knowing:
-
-- **relative paths resolve against the cwd, not the project root** — `-O report` lands under the cwd. The console therefore writes absolute paths under its own state directory (`-O <state>/analysis/<workspace>`), so **reading a project leaves nothing behind in it**;
-- **large build directories in a workspace slow everything down**: the index has a file cap (default 20000), and crawling `target/` or `node_modules/` means parsing a lot of nothing before truncating;
-- **the daemon matches projects by normalised absolute path**, so `./proj` and `/abs/proj` are the same project.
-
-### Runtime: plugin and standalone
-
-```bash
-# standalone
-cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serve (add -Check for check-only)
-
-# or inside DSH: install the plugin, then open the sidebar entry CTX-Audit
-./harness/bin/install-dsh-plugin.sh
-```
-
-- **16 validated actions**: `audit` / `chains` / `chain-dossier` / `explain-route` / `payload` / `baseline` / `probe-reach` / `probe-slice` / `analyze` / `ui` / `authz` / `drift-signals` / `diff-routes` / `gate` / `scan` / `report`; arguments are shape-checked server-side and rejected with 400;
-- **settings** are per workspace: engine (`maxToolBytes`, `indexMaxFiles`, `verifyDir`, `binary`) and console (`cacheTtlMs`, `runTimeoutMs`), wired to the engine calls and child-process timeout;
-- **safety**: loopback only, no shell (argv spawn), bounded request body / output / duration, read-only analysis.
+The standalone `console/` app, its shared API, Vue sources, dependencies, state and screenshots were removed from the repository. The only CTX-Audit UI inside DSH is the plugin-native **Settings → CTX-Audit** page, the composer **CTX-Audit target** chip and in-session tool cards; there is no DSH center page, sidebar entry, iframe or second Web UI. To inspect evidence or pick a project, use the DSH session and the plugin controls (`/ctx-audit status | tools | target`).
 
 ---
 
@@ -578,14 +496,15 @@ cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serv
 | Autopilot (fixtures, budget 3) | `has_verified_payload`: **1 verified / 2 killed / 3 packaged** |
 | Autopilot determinism | same input, same conclusion on a repeat run |
 
-### Console
+### DSH native plugin (local validation)
 
-| Item | Result |
+| 项目 | 结果 |
 |---|---|
-| Console unit tests (session store / action validation / loop guard) | **7/7 + 8/8 + 4/4** (Windows, 2026-12); the API test is POSIX-only and skipped here |
-| Plugin schema check (`verify-ctx-audit-web.mjs`) | **34 rows checked: 26 ok, 8 skipped, 0 failed** |
-| Plugin component probe (`probe-ctx-audit-web.mjs`) | **32 slots exercised, 2 components, no component threw** |
-| Browser smoke script | shipped (`console/scripts/browser-smoke.mjs`, headless Chrome over CDP); no fresh result is claimed for this release |
+| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **43/43 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
+| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **32 rows checked: 27 ok, 5 skipped, 0 failed** |
+| 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`、`agent-preset-registry`，且无 `ctx-audit-mcp` |
+| 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
+
 
 ---
 
@@ -606,37 +525,23 @@ cd console && ./scripts/start-console.ps1     # build + typecheck + tests + serv
 ## Architecture
 
 ```
-cli/       CLI (ctx-audit): gate / chain / probe / explain-route / workflow / autopilot / poc / mcp ...
-core/      base analysis engine (AST, rules, indexing, diff)
-daemon/    resident daemon and incremental cache
-tools/     high-level code-intelligence tool surface (MCP)
-  code_intel_tools.rs      tool surface and envelope
-  framework.rs/routes.rs   endpoint enumeration, auth coverage, middleware modelling
-  chain.rs/chain_scan.rs   candidates, dossiers, falsification, fix deltas
-  gate.rs                  PR drift verdicts
-  ssa.rs                   mini-SSA (trace_params)
-  ant.rs                   payload viability (payload_viability)
-  verify.rs                opt-in dynamic verification (verify_payload)
-  verify_java.rs           Java dynamic verification (stub injection + javac/java)
-  probe.rs                 can_reach / slice_between
-  harness.rs               verification skeleton
-  workflow.rs              one-command audit workflow (five stages + evidence ids)
-  autopilot.rs             budgeted decision loop
-  poc.rs                   PoC packaging (Mermaid + remediation)
-  ui_sinks.rs / authz.rs / drift.rs  evidence surfaces (template_sinks / authz_candidates / drift_signals)
-  file_cache.rs            file/parse table caches
-console/   audit console (Vue 3 + Element Plus + Vite SPA + zero-dependency Node API)
-  server/api.mjs            shared API (standalone server and DSH plugin)
-  server/sessions.mjs       audit session persistence and ledger
-  server/actions.mjs        16 validated actions
-  server/settings.mjs       per-workspace settings (engine budgets, console cache/timeout)
-  scripts/browser-smoke.mjs headless browser smoke (CDP, no dependencies)
-harness/   public harness: profiles, pipeline/benchmark scripts, skill, DSH plugin
-  bin/install-dsh-plugin.sh installs the console plugin into an existing DSH profile
-  plugins/ctx-audit-web/    @local/ctx-audit-web: browser half (sidebar entry + tool cards),
-                            host half (/ctx-audit/api/* + /ctx-audit-console/*), preset ctx-audit
-  skills/ctx-audit-auditor/ the v3 auditor skill
-  scripts/check-surface-parity.mjs  cross-surface contract check
+cli/      CLI (ctx-audit): gate / chain / probe / explain-route / workflow / autopilot / poc / mcp ...
+core/     base analysis engine (AST, rules, indexing, diff)
+daemon/   resident daemon and incremental cache
+tools/    high-level code-intelligence tool surface (MCP; 31 tools / 29 read-only)
+dsh-ctx-audit/   independent DSH-native adaptation plugin package (@local/dsh-ctx-audit)
+  lib/index.js       host: engine discovery/start, native ctx.tools registration, /ctx-audit command, skill, prompt, write policy, owner-only HTTP API, disposal
+  lib/engine.js      ctx-audit discovery + MCP stdio NDJSON session + cwd-scoped engine pool
+  lib/tool-bridge.js JSON Schema → DSH parameter/output DSL conversion, presentation meta, result cap
+  lib/scope.js       per-conversation target directory store (existing directories only)
+  lib/client.js      browser: Settings page, composer target chip, 31 tool.call.toolview cards
+  skills/ctx-audit-auditor/SKILL.md   bundled runtime-registered auditor skill
+  presets/ctx-audit.patch.yml  audit preset (native tools, no duplicate MCP row)
+  tests/, scripts/   43 tests; real DSH schema + runtime link scripts
+harness/
+  bin/pipeline.sh          one-command audit pipeline
+  bin/install-dsh-plugin.sh  installs dsh-ctx-audit into an existing DSH profile and checks composition
+  bin/cve-replay.sh        7-CVE replay benchmark
 ```
 
 ---
@@ -649,14 +554,12 @@ cargo test --workspace
 cargo fmt
 cargo clippy --workspace -- -D warnings   # advisory, converging
 
-# console
-cd console
-node --test tests/*.test.mjs   # session store, action validation, loop guard, API (POSIX)
-node scripts/e2e.mjs            # end-to-end API checks
-node scripts/browser-smoke.mjs  # headless browser smoke
+# standalone DSH plugin (inside dsh-ctx-audit/)
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 43 tests
+node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 
-Unit and integration tests cover the tool surface, auth coverage, middleware modelling, dossiers, the gate, SSA, payload viability, all three dynamic verifiers, the workflow, autopilot, PoC packaging and the session store. Private evaluation sets (not in the repository) hold seeded PR scenarios, real-repository chains, dead-chain labels and dynamic-verification fixtures.
+Unit and integration tests cover the tool surface, auth coverage, middleware modelling, dossiers, the gate, SSA, payload viability, all three dynamic verifiers, the workflow, autopilot and PoC packaging. The plugin suite covers engine discovery / stdio sessions, target isolation, write guard, HTTP authorization, client components and real spawning. Private evaluation sets (not in the repository) hold seeded PR scenarios, real-repository chains, dead-chain labels and dynamic-verification fixtures.
 
 ---
 

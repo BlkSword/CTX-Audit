@@ -1,111 +1,129 @@
 #!/usr/bin/env bash
-# 把 CTX-Audit 装成一个 DSH 插件（审计控制台 + 审计预设 + 引擎工具面）。
+# Install @local/dsh-ctx-audit into an existing DeepSeek Harness (DSH) profile.
 #
-# 三条纪律（都是踩坑换来的）：
-#   1. 装到 profile 的 node_modules 并注册进该 profile 的 bundles，
-#      不写 home patch —— 它对每个 profile 生效，缺依赖的 profile 会组合失败。
-#   2. 引擎命令写绝对路径。裸名 ctx-audit 在 PATH 里没有时，报错会被
-#      failOnStartupError 吞掉。
-#   3. 改完先 dump-config 验证，失败自动回滚。
+# The package is self-contained JS (no build step, no console SPA, no runtime
+# npm dependencies): it discovers the local ctx-audit binary itself at startup,
+# or uses CTX_AUDIT_MCP_CMD / CTX_AUDIT_BIN / an explicit enginePath in its patch.
 #
-# 用法：
+# Usage:
 #   ./harness/bin/install-dsh-plugin.sh
-#   DSH_PROFILE=tui ./harness/bin/install-dsh-plugin.sh
-#   CTX_AUDIT_MCP_CMD=/usr/local/bin/ctx-audit ./harness/bin/install-dsh-plugin.sh
+#   DSH_HOME=/tmp/dsh-home DSH_PROFILE=web ./harness/bin/install-dsh-plugin.sh
+#   DSH_PROFILE=web CTX_AUDIT_MCP_CMD=/abs/path/ctx-audit ./harness/bin/install-dsh-plugin.sh
+#
+# Notes:
+#   * This edits ONLY the selected profile's package.json / node_modules copy.
+#   * It never writes the home-wide patch and never touches running sessions.
+#   * A backup of package.json is kept beside it; a failed composition check
+#     restores both the manifest and the previous plugin copy when one exists.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PACKAGE_NAME="@local/dsh-ctx-audit"
+PACKAGE_SRC="$REPO_ROOT/dsh-ctx-audit"
+
+if [[ ! -f "$PACKAGE_SRC/package.json" ]]; then
+  echo "error: plugin package not found at $PACKAGE_SRC" >&2; exit 1
+fi
+if [[ ! -f "$PACKAGE_SRC/lib/index.js" || ! -f "$PACKAGE_SRC/cordis.patch.yml" ]]; then
+  echo "error: $PACKAGE_SRC is missing lib/index.js or cordis.patch.yml" >&2; exit 1
+fi
+command -v node >/dev/null 2>&1 || { echo "error: node (>=22) is required" >&2; exit 1; }
+DSH_CLI="${DSH_BIN:-}"
+if [[ -z "$DSH_CLI" ]]; then
+  if command -v dsh >/dev/null 2>&1; then DSH_CLI="$(command -v dsh)"; else echo "error: dsh CLI not found (set DSH_BIN)" >&2; exit 1; fi
+fi
+# On Windows Git Bash a .ps1 shim is not directly executable; prefer the .cmd sibling when present.
+if [[ "$DSH_CLI" == *.ps1 && -f "${DSH_CLI%.ps1}.cmd" ]]; then DSH_CLI="${DSH_CLI%.ps1}.cmd"; fi
+
 export DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 PROFILE="${DSH_PROFILE:-web}"
 PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
-BUNDLE_NAME="@local/ctx-audit-web"
-TARGET="$PROFILE_DIR/node_modules/$BUNDLE_NAME"
+TARGET="$PROFILE_DIR/node_modules/$PACKAGE_NAME"
 MANIFEST="$PROFILE_DIR/package.json"
-
-[ -d "$PROFILE_DIR" ] || { echo "error: profile $PROFILE not found" >&2; exit 1; }
-# The SPA is a build product (ignored by git). Accept either the plugin's own
-# dist or console/dist (what `npm run build` in console/ writes); if only the
-# latter exists, refresh the plugin copy here instead of failing the install.
-if [ ! -f "$REPO_ROOT/harness/plugins/ctx-audit-web/dist/index.html" ] && [ -f "$REPO_ROOT/console/dist/index.html" ]; then
-  rm -rf "$REPO_ROOT/harness/plugins/ctx-audit-web/dist"
-  cp -R "$REPO_ROOT/console/dist" "$REPO_ROOT/harness/plugins/ctx-audit-web/dist"
-  echo "dist    -> copied console/dist into the plugin bundle"
-fi
-[ -f "$REPO_ROOT/harness/plugins/ctx-audit-web/dist/index.html" ] || {
-  echo "error: 控制台未构建。先执行：cd console && npm install && npm run build" >&2
+if [[ ! -f "$MANIFEST" ]]; then
+  echo "error: DSH profile '$PROFILE' not found at $PROFILE_DIR" >&2
+  echo "       create it first (e.g. dsh --profile $PROFILE --dump-config) or pick DSH_PROFILE" >&2
   exit 1
-}
-
-BIN="${CTX_AUDIT_MCP_CMD:-}"
-if [ -z "$BIN" ]; then
-  for c in "$REPO_ROOT/target/release/ctx-audit.exe" "$REPO_ROOT/target/release/ctx-audit"; do
-    [ -x "$c" ] && { BIN="$c"; break; }
-  done
 fi
-[ -n "$BIN" ] || { echo "error: 找不到 ctx-audit" >&2; exit 1; }
-echo "engine  -> $BIN"
 
 STAMP="$(date +%Y%m%d%H%M%S)"
-cp "$MANIFEST" "$MANIFEST.bak.$STAMP"
-echo "backup  -> $MANIFEST.bak.$STAMP"
+BACKUP_MANIFEST="$MANIFEST.bak.$STAMP"
+BACKUP_TARGET="$TARGET.bak.$STAMP"
+COMPOSE_LOG="${TMPDIR:-/tmp}/ctx-audit-compose-$PROFILE-$STAMP.log"
 
-rm -rf "$TARGET"
-mkdir -p "$(dirname "$TARGET")"
-cp -R "$REPO_ROOT/harness/plugins/ctx-audit-web" "$TARGET"
-rm -rf "$TARGET/.state"
-
-python3 - "$TARGET/presets/ctx-audit.patch.yml" "$BIN" <<'PY'
-import re, sys
-path, binary = sys.argv[1], sys.argv[2]
-text = open(path, encoding="utf-8").read()
-text = re.sub(r"command:\s*!!js[^\n]*", "command: '" + binary + "'", text)
-open(path, "w", encoding="utf-8").write(text)
-PY
-echo "bundle  -> $TARGET"
-
-mkdir -p "$DSH_HOME/skills/ctx-audit-auditor"
-cp "$REPO_ROOT/harness/skills/ctx-audit-auditor/SKILL.md" "$DSH_HOME/skills/ctx-audit-auditor/SKILL.md"
-echo "skill   -> $DSH_HOME/skills/ctx-audit-auditor/SKILL.md"
-
-python3 - "$MANIFEST" "$BUNDLE_NAME" <<'PY'
-import json, sys
-path, name = sys.argv[1], sys.argv[2]
-data = json.load(open(path, encoding="utf-8"))
-profile = data.setdefault("dsh", {}).setdefault("profile", {})
-bundles = profile.setdefault("bundles", [])
-if name not in bundles:
-    try:
-        idx = bundles.index("@deepseek-ai/dsh-web-app") + 1
-    except ValueError:
-        idx = len(bundles)
-    bundles.insert(idx, name)
-deps = data.setdefault("dependencies", {})
-deps.setdefault(name, "link:./node_modules/" + name)
-json.dump(data, open(path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
-open(path, "a", encoding="utf-8").write("\n")
-print("registered:", name)
-PY
-
-echo "验证组合…"
-if ! dsh --profile "$PROFILE" --dump-config > /tmp/ctx-audit-compose.log 2>&1; then
-  echo "组合失败，回滚" >&2
-  cp "$MANIFEST.bak.$STAMP" "$MANIFEST"
+cp "$MANIFEST" "$BACKUP_MANIFEST"
+HAD_OLD=0
+if [[ -d "$TARGET" ]]; then
+  HAD_OLD=1
+  cp -pR "$TARGET" "$BACKUP_TARGET"
+fi
+restore() {
+  cp "$BACKUP_MANIFEST" "$MANIFEST"
   rm -rf "$TARGET"
-  tail -20 /tmp/ctx-audit-compose.log >&2
+  if [[ "$HAD_OLD" == "1" ]]; then cp -pR "$BACKUP_TARGET" "$TARGET"; fi
+  rm -rf "$TARGET.bak.$STAMP"
+  echo "rolled back profile '$PROFILE'" >&2
+}
+trap 'status=$?; if [[ $status -ne 0 && -f "$BACKUP_MANIFEST" ]]; then restore; fi' EXIT
+
+# Copy only the publishable package files: no local node_modules links, no tests,
+# no scratch state. This is what `npm pack` would ship for this package.
+rm -rf "$TARGET"
+mkdir -p "$TARGET"
+for item in package.json cordis.patch.yml icon.svg README.md lib locale presets skills; do
+  if [[ -e "$PACKAGE_SRC/$item" ]]; then cp -pR "$PACKAGE_SRC/$item" "$TARGET/"; fi
+done
+# Never ship local developer links or scratch state inside the profile copy.
+rm -rf "$TARGET/node_modules" "$TARGET/.git" "$TARGET/tests" "$TARGET/state"
+
+# Register the bundle after dsh-base/dsh-web-app and point dependencies at the local copy.
+node - "$MANIFEST" "$PACKAGE_NAME" <<'NODE'
+const fs = require('node:fs');
+const [manifestPath, name] = process.argv.slice(2);
+const data = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+data.dsh ??= {}; data.dsh.profile ??= {}; const bundles = data.dsh.profile.bundles ??= [];
+if (!Array.isArray(bundles)) throw new Error('dsh.profile.bundles must be an array');
+if (!bundles.includes(name)) {
+  // After dsh-web-app when present, otherwise append; never reorder existing bundles.
+  const at = bundles.indexOf('@deepseek-ai/dsh-web-app');
+  if (at >= 0) bundles.splice(at + 1, 0, name); else bundles.push(name);
+}
+data.dependencies ??= {}; data.dependencies[name] = 'link:./node_modules/' + name;
+fs.writeFileSync(manifestPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+NODE
+echo "profile -> $PROFILE_DIR"
+echo "bundle  -> $TARGET"
+echo "backup  -> $BACKUP_MANIFEST"
+
+# A composed config check does not boot or touch the running web UI.
+set +e
+"$DSH_CLI" --profile "$PROFILE" --dump-config >"$COMPOSE_LOG" 2>&1
+status=$?
+set -e
+if [[ $status -ne 0 ]]; then
+  echo "error: dsh --dump-config failed for profile '$PROFILE' (see below)" >&2
+  tail -30 "$COMPOSE_LOG" >&2 || true
+  echo "full composition log: $COMPOSE_LOG" >&2
   exit 1
 fi
-for want in preset-ctx-audit ctx-audit-mcp ctx-audit-web; do
-  if ! grep -q "$want" /tmp/ctx-audit-compose.log; then
-    echo "组合里没有 $want，回滚" >&2
-    cp "$MANIFEST.bak.$STAMP" "$MANIFEST"
-    rm -rf "$TARGET"
-    exit 1
+for want in 'id: ctx-audit' 'id: preset-ctx-audit' 'id: agent-preset-registry'; do
+  if ! grep -q "$want" "$COMPOSE_LOG"; then
+    echo "error: composition is missing $want" >&2; exit 1
   fi
 done
-echo "verified: 预设 / MCP 行 / 控制台 bundle 都进入了 $PROFILE 的组合"
+if grep -q 'id: ctx-audit-mcp' "$COMPOSE_LOG"; then
+  echo "error: old ctx-audit-mcp row is still in the composition; remove it from your profile patch/package before using the native plugin" >&2
+  exit 1
+fi
+echo "verified: ctx-audit native tools row, preset and registry entered profile '$PROFILE'"
+echo "composition log: $COMPOSE_LOG"
+rm -rf "$BACKUP_TARGET"
+trap - EXIT
 
 echo ""
-echo "下一步："
-echo "  1) 重开 dsh"
-echo "  2) agent 预设里选 CTX-Audit Auditor；侧边栏出现 CTX-Audit 面板"
+echo "Next steps:"
+echo "  1) Restart DSH (or reload the profile) when convenient; no live profile was restarted by this installer."
+echo "  2) Choose preset CTX-Audit Auditor in a new session."
+echo "  3) Settings -> CTX-Audit shows engine status; the composer target chip picks a directory per conversation."
+echo "  4) No ctx-audit binary? Build with cargo build --release, or set enginePath in the ctx-audit row / CTX_AUDIT_MCP_CMD, then run /ctx-audit reload."

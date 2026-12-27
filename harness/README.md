@@ -1,170 +1,68 @@
 # CTX-Audit Public Harness
 
-`harness/` 是 CTX-Audit 的**公共框架本体**：审计 skill、DSH 插件（控制台 + 审计预设 + MCP 行）、
-launcher、跨面契约检查与通用编排脚本。它不包含任何私有路径、密钥、测试机信息或审计方法论细节。
+`harness/` 是 CTX-Audit 的**公共引擎编排脚本**：审计流水线、扫描 / 复核脚本与 CVE 回放。
+目前的 **DSH 适配层是独立包 [dsh-ctx-audit](../dsh-ctx-audit/README.md)**（`@local/dsh-ctx-audit`），已不再是 `harness/plugins/` 下的旧 `ctx-audit-web` 包；没有独立 `console/` 应用，也没有 DSH 控制台页面 / 侧栏入口 / iframe / 控制台业务 API。
 
-私有用法 = 把个人配置/文件放到本地 overlay（例如 `~/.ctx-audit/private/`），再通过环境变量或 Pipeline 指向它们。
+## 目录
 
-三部分如何分工：
+| 路径 | 职责 |
+|---|---|
+| `dsh-ctx-audit/`（仓库根） | 独立的 DSH 深度适配插件包：发现并启动本机 `ctx-audit`，原生注册工具、/ctx-audit 命令、skill、system prompt、Settings 页会话目标控件与 31 张工具卡 |
+| `harness/bin/pipeline.sh` | 一键流水线（coverage→chains→ui→authz→scan→gate→history→drift→report） |
+| `harness/bin/audit-metric.sh`, `history-digest.mjs`, `build-fast.sh` | 历史指标、摘要、本地快速构建 |
+| `harness/bin/cve-replay.sh` | 7-CVE 回放基准 |
+| `harness/bin/install-dsh-plugin.sh` | 把 `@local/dsh-ctx-audit` 装入指定 DSH profile（不改 home-wide patch） |
+| `harness/benchmarks/`, `harness/prompts/` | 回放清单 / 提示词例子 |
 
-| 部分 | 入口 | 职责 |
-|---|---|---|
-| 引擎 | `ctx-audit` CLI / `ctx-audit mcp`（默认 31 工具，只读 29） | 确定性事实：路由/覆盖、候选链/链档、载荷档位、证据面（模板、越权、漂移） |
-| 判定层 | `ctx-audit-auditor` skill + 审计预设 `ctx-audit` 的 persona | 让 Agent 按证据流程取证、判定、输出结构化 JSON（引擎不判定） |
-| 控制台 | DSH 插件 `@local/ctx-audit-web` | 侧边栏 `CTX-Audit` 中心页（内嵌构建好的 SPA）+ 只读 host 端点；控制台 API 与动作 |
+模板 profiles、旧 launcher `ctx-audit-dsh`、旧 `run-*.sh`、旧三面契约脚本与截图都已随独立控制台一起**删除**；不由 DSH 的纯 CLI 用法直接使用 `ctx-audit`。
 
-## 安装
+## 安装 DSH 原生适配插件
 
-先构建引擎与控制台 SPA，再把插件装进一个已存在的 DSH profile（默认 `web`）：
-
-```bash
-cargo build --release                      # 产物 target/release/ctx-audit
-cd console && npm install && npm run build  # 产物 console/dist（插件 dist 缺失时安装脚本会自动复制）
-cd .. && ./harness/bin/install-dsh-plugin.sh
-```
-
-`install-dsh-plugin.sh` 会：备份并修改 profile 的 `package.json`（把 `@local/ctx-audit-web` 加进 `dsh.profile.bundles`、
-依赖指向 profile 内 `node_modules`）、把插件复制进 profile、同步 skill、把预设里的 MCP 命令写成绝对路径，
-最后用 `dsh --profile <name> --dump-config` 校验 `preset-ctx-audit` / `ctx-audit-mcp` / `ctx-audit-web` 三行都在组合树里，
-失败自动回滚。
-
-> 说明：`harness/install.sh` 只装 `audit` / `audit-scout` / `audit-sniper` 三个模板 profile、skill 与 `settings.yaml`；
-> **不装控制台插件**。控制台插件请看 `harness/bin/install-dsh-plugin.sh`。
-
-只跑引擎（CI / 脚本）不需要任何 agent 环境：把 `ctx-audit` 二进制放进 PATH 或设 `CTX_AUDIT_MCP_CMD` 即可。
-
-## 使用
+先构建引擎，再把**仓库根的独立插件包**装进一个已存在的 DSH profile（默认 `web`）。无需构建任何前端资源或 console：
 
 ```bash
-# 一轮完整审计（引擎流水线；产物在 <REPO>/.ctx-audit/pipeline）
-CTX_AUDIT_BIN=./target/release/ctx-audit bash harness/bin/pipeline.sh ./project
-
-# 侦察兵 + 狙击手
-./bin/run-scout.sh ./project
-./bin/run-sniper.sh ./project scout-output.json
+cargo build --release
+./harness/bin/install-dsh-plugin.sh
+# 可指定：DSH_PROFILE=web DSH_HOME=${DSH_HOME:-$HOME/.dsh} CTX_AUDIT_MCP_CMD=/abs/path/ctx-audit
 ```
 
-审计 Agent 在当前 DSH 里直接用：新建会话 → 预设选择 **CTX-Audit Auditor**（`ctx-audit`，随插件注册，默认预设）→
-侧栏 **CTX-Audit** 打开控制台，会话里 `mcp__ctxaudit__*` 调用渲染专用工具卡。
+脚本只修改目标 profile 的 `package.json`（把 `@local/dsh-ctx-audit` 放入 `dsh.profile.bundles` 并写 `dependencies`）、复制插件到该 profile 的 `node_modules`，并运行 `dsh --profile <name> --dump-config` 确认 `ctx-audit` 行、`preset-ctx-audit` 预设与 `agent-preset-registry` 已进入组合树；失败恢复备份。**不**修改 `%USERPROFILE%\.dsh\profiles\web` 的 live 用户 profile（除非用户自己以默认参数运行安装脚本），也**不**重启 DSH。插件包本身没有运行时 npm 依赖、没有构建步骤；本地 `dsh-ctx-audit/node_modules` 只是开发时通过 `scripts/link-runtime-packages.mjs` 指向已安装 DSH runtime 的 peer 链接，安装脚本不会复制它。
 
-## 控制台（DSH 插件 `ctx-audit-web`）
+## 插件行为（一步了解）
 
-细节与全部用法见 [plugins/ctx-audit-web/README.md](./plugins/ctx-audit-web/README.md)。
+- **自动发现引擎**：`enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit(.exe)` → PATH。默认自动启动 `ctx-audit mcp --read-only`（stdio JSON-RPC MCP），把工具列表转换为 **DSH 原生 `ctx.tools` 定义**（`mcp__ctxaudit__<raw>`）；不再挂任何 `dsh-mcp-client` 行，避免出现重复工具。
+- **按会话选目标**：默认用当前会话的 `cwd`；用户可在输入框左侧的 **CTX-Audit 目标控件**选择任一已存在目录，或 `/ctx-audit target <path>`。选择保存在 `<DSH_HOME>/ctx-audit/scopes.json`；桥接层用该目录作为引擎进程 cwd，并把 `project_path` 固定在宿主侧（不向模型暴露该参数）。会话之间相互隔离。
+- **原生工具卡**：浏览器插件只注册 `tool.call.toolview`（默认面 31 张：28 高阶 + `read_file` / `list_files` / `finish_analysis`）、`settings.section`（**Settings → CTX-Audit** 状态/重连与工具清单）与 `conversation.input.left`（目标控件）。**没有** `main` 页面、**没有** `sidebar.panellist`、**没有** SPA/iframe/静态资源。
+- **默认只读**：`readOnly: true` 时引擎以 `mcp --read-only` 运行且宿主不发布 `report_finding` / `finish_analysis`，共 **29 个只读原生工具**；`tools/pre-execute` 还有只读硬拒绝兜底。`readOnly: false` 时才发布 31 个，`writeApproval` 支持 `off | dangerous | all`（`ask` 走宿主审批）。
+- **`/ctx-audit` 命令**：`status` / `reload` / `tools [query]` / `target [path|auto]` / `call <tool> [jsonArgs]` / `help`。`/ctx-audit reload` 重新发现引擎并重连、重扫工具面。
+- **随包审计 skill**：`ctx-audit-auditor` 在 `dsh-ctx-audit/skills/` 随包分发并由 `ctx.skills` 运行时注册；`/ctx-audit status` 的 `skills` 字段确认。长方法论文档不塞进系统提示。
+- **系统提示**：通过 `ctx.systemPrompt` 注册一个简短 section（工具用法/目标绑定/只读策略），不把整个 skill 塞入提示词。
+- **仅 owner HTTP API**：`/ctx-audit/api/status`（GET）、`/ctx-audit/api/reload`（POST）、`/ctx-audit/api/scope?sessionId=…`（GET）、`/ctx-audit/api/scope/set` 与 `/ctx-audit/api/scope/clear`（POST）。路由 `auth:'required'`，peer 必须 `principal.kind==='owner'`（缺失 401，非 owner 403）。只返回状态/目录元数据，**不读文件内容**，没有 `/api/*`、`/ctx-audit-console/*` 或任何业务控制台接口。
+
+完整配置字段、工具面与卸载说明：[dsh-ctx-audit/README.md](../dsh-ctx-audit/README.md)。
+
+## 验证插件
 
 ```bash
-# 启动（已有 web profile 装好插件后）
-CTX_AUDIT_MCP_CMD=<abs>/ctx-audit dsh web --no-open
-# 独立起控制台服务器（不经 DSH）
-cd console && CTX_AUDIT_BIN=<abs>/ctx-audit node server/index.mjs   # 默认 http://127.0.0.1:4317
+cd dsh-ctx-audit
+npm run link-runtime          # 仅首次/本地测试：把 DSH 安装的 peer 包链接到 dsh-ctx-audit/node_modules（gitignored）
+npm test                      # node --test tests/*.test.js：43 项测试
+node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>  # 用真实 DSH Config schema 验证两份 patch 与根 Config
 ```
 
-**中心面板**（`/ctx-audit-console/`）：内嵌构建好的 Vue SPA（与独立控制台同一构建），
-页头状态胶囊 + 四个 KPI；卡片含 **MCP 配置**、**MCP 引擎**（实时 stdio 握手：服务端/协议版本 + 当前工具面及描述）、
-**日志**（工作区 `.ctx-audit/*.log` 尾部）、**证据产物**（有界清单）、**路线图**、**Agent 预设名册**；
-页头有**目标选择器**（候选由 `/targets` 自动发现；产物 / 日志 / 项目体检跟随所选目标，越界 400）。
+2026-12-27 本机（Windows、Node v24.14.0、DSH 0.3.0-rc.4）验证：**43/43 tests pass，0 fail，0 skipped**；真实 DSH schema 检查 **32 rows checked: 27 ok, 5 skipped, 0 failed**；临时 `DSH_HOME` 隔离执行安装脚本，`dsh --profile web --dump-config` 组合成功并确认 `ctx-audit` / `preset-ctx-audit` / `agent-preset-registry`（且无 `ctx-audit-mcp`）；随后在临时隔离 profile 真正启动一次 `dsh web --host 127.0.0.1 --port 0 --no-open`，DSH 启动成功、浏览器 module 清单包含 `@local/dsh-ctx-audit/client.js`，owner 会话的 `GET /ctx-audit/api/status` 返回如实未连接快照（临时环境无引擎二进制，`skills:['ctx-audit-auditor']`），无凭据 401 / 跨源 403；临时进程与目录已清理。未把插件装进用户当前运行的 web profile，也未重启 live DSH。未把插件装进用户当前运行的 web profile，也未重启 DSH。真实引擎二进制在当前环境不可用，端到端测试用编译的临时 Windows shim 驱动假 `ctx-audit` MCP 服务器，**不是**真实 Rust 引擎测量。
 
-**项目体检**（`/ctx-audit/api/project`）：以所选目标为 cwd 真跑 MCP `coverage_summary`，
-显示 扫描文件数 / 端点 / 未覆盖 / 置信 / 覆盖盲区 / 索引截断（默认工具面不注册遗留 `get_project_index`，所以不能再调它）。
+## 审计 skill
 
-**工具卡**：为当前默认面 **31 个** `mcp__ctxaudit__*` 工具各注册一张 `tool.call.toolview` 卡（按工具名 keyed，注册失败只告警）。
-
-**审计专用 agent 预设 `ctx-audit`**（`plugins/ctx-audit-web/presets/ctx-audit.patch.yml`）：内置 `standard` 能力面的超集，
-差异在 persona（审计身份 + 硬规则 + "用整台机器"的打法）与三处刻意不做（不设 `complete: true`、`ralph` 保持 disabled、
-不含写文件的编辑器）；随 bundle 注册并被设为部署默认（也可在 profile 层覆写 `agent-preset-registry.default`）。
-预设内的 MCP 行挂的是 `ctx-audit mcp --read-only`（29 工具，剔除 `report_finding` / `finish_analysis`）。
-
-**校验**（预设的行在启动时不校验，坏预设只在会话挂载时报）：
-
-```bash
-node harness/scripts/verify-ctx-audit-web.mjs --dsh <path to @deepseek-ai/dsh>
-# 期望：34 rows checked: 26 ok, 8 skipped, 0 failed（含 cordis 两行；把 persona 的 prefix 换成旧字段 text 会立刻 FAIL）
-node harness/scripts/probe-ctx-audit-web.mjs     # 组件树探针：32 slots · 2 components · no component threw
-```
-
-## 跨面契约检查（三面耦合）
-
-引擎 / 控制台 / 插件 / skill / 文档任何一面新增、改名或删除能力而其余没跟上时，用一条命令暴露：
-
-```bash
-# CLI/MCP 契约 + 控制台动作/设置/API + 插件工具卡/体检 + skill/preset/SKILLS/README 口径（242 项）
-CTX_AUDIT_BIN=/abs/ctx-audit bash harness/bin/check-surfaces.sh
-
-# 只跑契约部分（本机无二进制时 engine 段会显式失败）
-node harness/scripts/check-surface-parity.mjs --bin /abs/ctx-audit
-```
-
-它检查：22 个 CLI 子命令、默认 MCP 面 31 / 只读 29（且只读恰好少两个写工具、遗留工具不在默认面）、
-16 个控制台动作的样例参数与 argv 首 token、`audit` 动作写状态目录而非项目、设置默认对齐引擎 `MAX_FILES=20000`、
-`console/server/*` 与插件 `server/*` 逐文件哈希、工具卡列表 = 完整工具面、`/project` 调 `coverage_summary`、
-skill/preset/SKILLS/SKILL-CN/VERSIONING 与 README 的工具名和 29/31 口径。
-
-## 审计 skill（`ctx-audit-auditor`）
-
-`skills/ctx-audit-auditor/SKILL.md` 是 agent 的**执行手册**（v3，2026-12-17），按当前 **31 工具面（只读 29）**重写：
-
-- **引擎能力边界**：两条轴（候选轴弱 / 证据轴强）、三种"引擎失明"判据、语言能力分档；
-- **成本表**：每个工具的实测响应大小（20 文件 Java / 285 文件 Go / 658 文件 Spring 三档），
-  与可操作规则（`coverage_summary` 永远第一步、`get_project_routes` 必须带过滤、
-  `candidate_chains` 成本只跟 `limit` 有关、`detail=code` 是 `full` 的 1/3）；
-- **证据面**：`template_sinks` / `authz_candidates` / `drift_signals` 是默认 MCP 工具（CLI 对应 `ui` / `authz` / `drift-signals`）；
-- **四档主流程**：排面 / 定向取证 / 全链深审 / 一键 SOP；
-- **判读纪律**：verdict 词表（含 `permitted_by_global_config` 是放行不是保护）、
-  `coverage_caveat` 五值、载荷档位六级、三个最容易读错的字段；
-- **反模式表**：六条实测有害的做法。
-
-安装时随 `install-dsh-plugin.sh`（或 `install.sh`）复制到 `$DSH_HOME/skills/ctx-audit-auditor/`；
-`bin/run-*.sh` 会在任务里显式要求加载它。
-
-## 已验证
-
-- 真实引擎冒烟（Spring/Thymeleaf 项目副本）：控制台 `/surfaces` 返回 `ui` 19 条（含 `th:utext` 命中的非转义插值）与 `authz` 0 条；
-  `audit` 动作写入控制台状态目录，被审计项目无 `report/`。
-- `harness/bin/check-surfaces.sh` 全过（契约 242 项 + 控制台单测 20/20 + 插件探针 32 slots / no throw）。
-- 7-CVE 回放（`cve-replay.sh`）：log4j2 localized、fastjson/Nutch near_change、Shiro/SCF/Struts2 config_change、Spring4Shell present_both。
-- LongCat scout 通路：公共 `harness/` + 全新 DSH_HOME + LongCat-2.0，成功调用 MCP 工具并输出 `human_gate` JSON。
+`dsh-ctx-audit/skills/ctx-audit-auditor/SKILL.md` 是 agent 的执行手册（v3，31 工具面 / 只读 29）：
+引擎能力边界、每工具成本与用法、四档主流程、判读纪律、判定标准、输出契约、反模式、协作契约。随插件运行时注册；`/ctx-audit status` 查看 `skills`。旧 `harness/skills/` 副本已移除。
 
 ## 公共 / 私有边界
 
-- **公开**：本目录下所有文件。
-- **私有**：本地 `harness-private/`、`~/.ctx-audit/private/`、`secrets.env`、方法论、台账。
-- 私有内容通过环境变量 / Pipeline 配置 / DSH_HOME overlay 注入，不进入公开仓库。
-- 详细接入方式见 [PRIVATE-USE.md](./PRIVATE-USE.md)。
+- **公开**：本目录下脚本与 benchmark/prompt 文件。
+- **私有**：本地 `harness-private/`、`~/.ctx-audit/private/`、`secrets.env`、方法论台账，不进入公开仓库。
+- 私有内容通过环境变量 / Pipeline 配置 / DSH_HOME overlay 注入；原始私有用法文档已随旧 launcher/template 一并移除，`harness/bin/pipeline.sh` 环境变量说明留在脚本头部。
 
-## 流水线脚本（pipeline.sh）
+---
 
-把引擎能力串成一次可重复的审计流水线：
-
-```bash
-CTX_AUDIT_BIN=/path/to/ctx-audit bash harness/bin/pipeline.sh <REPO> \
-  [--base REF --head REF] [--out DIR] [--min-tier structural] \
-  [--with-history] [--skip-scan] [--skip-ui] [--skip-authz] [--no-fail-on-block]
-```
-
-- 不传 refs：coverage / chains（分层）/ ui / authz / scan；
-- 传 `--base/--head`：额外跑 `gate --git` 与 `drift-signals`；`--with-history` 再跑历史窗口；
-- 产物在 `--out`（默认 `.ctx-audit/pipeline`）：各阶段原始输出 + `report.json` / `report.md`；
-- 退出码：`0` 完成；`2` gate 阻断；`3` 前置条件失败（如 ref 不存在）。
-
-同目录其他脚本：`cve-replay.sh`（7-CVE 回放记分卡）、`audit-history.sh` + `history-digest.mjs`（历史窗口）、
-`audit-metric.sh`（修复回放基线）、`check-surfaces.sh`（三面契约回归）、`build-fast.sh`（本地快速构建，见下）。
-
-## 本地快速构建（build-fast.sh）
-
-`harness/bin/build-fast.sh` 是 `cargo` 的薄包装：从仓库任意目录调用都会先切到仓库根，参数原样透传给 `cargo`；检测到系统 sqlite3 开发库时跳过 bundled SQLite 的 C 编译。
-
-```bash
-# 本地快速验证：无 LTO，产物在 target/fast/（不用于发布）
-harness/bin/build-fast.sh build --profile fast
-
-# 常规 release 构建（thin LTO）
-harness/bin/build-fast.sh build --release
-
-# 运行全部测试
-harness/bin/build-fast.sh test --workspace
-
-# 发布/最终产物（fat LTO）
-harness/bin/build-fast.sh build --profile dist
-```
-
-- **检测逻辑**：`pkg-config --exists sqlite3` 成功（已安装 `pkg-config` 与系统 sqlite3 开发库，如 Debian/Ubuntu 的 `libsqlite3-dev`）时导出 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`，让 `libsqlite3-sys` 链接系统 SQLite、跳过 bundled SQLite 的 C 编译（即使 bundled feature 开启也优先走 pkg-config）；否则不设置该变量，回落 bundled 编译，保持可移植。
-- **profile 分工**：`[profile.fast]` 继承 `release` 但关闭 LTO，仅用于本地验证；`--release`（thin LTO）用于日常构建与分发前的 smoke 验证；`--profile dist`（fat LTO）用于发布/最终产物。Cargo 中 `--release` 与 `--profile` 互斥，`--profile fast` 已继承 `release`，不要叠加 `--release`。
+用法与前版差异以本文件和 [dsh-ctx-audit/README.md](../dsh-ctx-audit/README.md) 为准；根 [README.md](../README.md) / [README_EN.md](../README_EN.md) 给出总览。

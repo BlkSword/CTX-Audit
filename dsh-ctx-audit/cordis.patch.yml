@@ -1,0 +1,37 @@
+# CTX-Audit native DSH bundle.
+#
+# The package row is what dsh-client-modules discovers; the host module itself
+# imports the CTX engine over stdio, publishes native tools on ctx.tools, adds
+# /ctx-audit, the bundled skill, a prompt section and the settings-page API.
+# No separate dsh-mcp-client row is mounted: that would publish a second copy
+# of the same 31 tools.
+- insert:
+    - id: ctx-audit
+      name: "@local/dsh-ctx-audit"
+      config:
+        # Empty = discover CTX_AUDIT_MCP_CMD / CTX_AUDIT_BIN, local Cargo build
+        # outputs under `workspace`, then ctx-audit on PATH.
+        enginePath: ""
+        # Empty = process.cwd() at apply time. Session tools use this
+        # conversation's cwd unless the composer target chip or /ctx-audit use
+        # selects another directory.
+        workspace: ""
+        defaultTarget: ""
+        targets: []
+        serverName: ctxaudit
+        # Audit preset default: the engine runs with `mcp --read-only`.
+        readOnly: true
+        # `off` | `dangerous` | `all`; relevant only when readOnly is false.
+        writeApproval: "off"
+        disabledTools: []
+        maxTools: 64
+        legacyTools: false
+        autoStart: true
+        failOnStartupError: false
+        toolCallTimeoutMs: 600000
+        maxResultChars: 0
+        maxEngineProcesses: 4
+        deferToolLoading: false
+        promptSection: true
+        publishSkills: true
+        stateDir: ""

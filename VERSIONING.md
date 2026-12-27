@@ -15,7 +15,7 @@
 |---|---|
 | 顶层 CLI 命令 | 一次移除 7 个（`agent` / `run` / `sessions` / `round` / `pipeline` / `cron` / `feedback`） |
 | MCP 默认工具面 | 10 → 25 → 28 个高阶工具（2026-12）；完整面 = 28 个高阶 + 3 个基础工具（共 31 个），只读 29 个。2026-12 起 3 个证据工具 `template_sinks` / `authz_candidates` / `drift_signals` 纳入默认面（CLI 保留 `ui` / `authz` / `drift-signals` 子命令与 `harness/bin/pipeline.sh`） |
-| 控制台 | React → Vue 3 重写 |
+| DSH 集成 | 旧版独立 Web 控制台 / `@local/ctx-audit-web` 已移除，改由独立 DSH 原生适配插件 `@local/dsh-ctx-audit` 承担 |
 
 SemVer 对 `0.y.z` 的定义正是这件事：
 
@@ -51,6 +51,6 @@ SemVer 对 `0.y.z` 的定义正是这件事：
 
 ## 当前状态（0.2.1）
 
-- 公开 API **未稳定**：CLI 命令、MCP 工具面、控制台结构均可能在小版本内变动；
+- 公开 API **未稳定**：CLI 命令、MCP 工具面、DSH 插件结构均可能在小版本内变动；
 - 引擎能力本身已有实测数据（见 `README.md` 的「验证」章节），但**能力稳定 ≠ API 稳定**；
 - 依赖本项目的脚本请在调用处固定版本，并预期 minor 升级需要适配。
