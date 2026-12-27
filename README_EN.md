@@ -500,9 +500,9 @@ The standalone `console/` app, its shared API, Vue sources, dependencies, state 
 
 | 项目 | 结果 |
 |---|---|
-| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **43/43 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
-| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **32 rows checked: 27 ok, 5 skipped, 0 failed** |
-| 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`、`agent-preset-registry`，且无 `ctx-audit-mcp` |
+| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **44/44 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、预设回归校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
+| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **30 rows checked: 26 ok, 4 skipped, 0 failed** |
+| Isolated install check (temporary `DSH_HOME`, live profile untouched) | Installer succeeds; `dsh --profile web --dump-config` confirms `ctx-audit` and `preset-ctx-audit`, with no `ctx-audit-mcp` row and no registry override |
 | 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
 
 

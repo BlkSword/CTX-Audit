@@ -16,17 +16,13 @@
 #
 # Layer order (lowest first): bundle patches in `dsh.profile.bundles` order, then
 # the profile's cordis.patch.yml, then the home patch, then `--patch` overlays.
-# The registry row is inserted by dsh-web-app with `default: standard`; a patch
-# REPLACES the targeted row's whole `config`, so `default` is restated here.
+# Only INSERT this plugin's own preset definition. Do not override
+# `agent-preset-registry` here: the shipped registry already owns the default
+# preset. Re-declaring that host row from a third-party bundle is unnecessary
+# and, in isolated testing on DSH 0.3.0-rc.4, a live install with this override
+# left already-running PTC agents with TOOL_REGISTRY_UNAVAILABLE. Keep the
+# audit preset in the roster for explicit selection instead.
 - insert:
-    # Deployment default preset. `default` is the fallback; a user's Settings
-    # choice is stored as `selectedDefault` in the `agent-preset-registry`
-    # settings namespace and wins over this value.
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: ctx-audit
-
     - id: preset-ctx-audit
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -239,8 +235,6 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent-list-agents
-                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:

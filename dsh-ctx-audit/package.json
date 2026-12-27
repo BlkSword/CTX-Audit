@@ -13,7 +13,8 @@
       "default": "./lib/client.js"
     },
     "./locale/*.json": "./locale/*.json",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
   },
   "dsh": {
     "bundle": {

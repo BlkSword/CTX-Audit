@@ -50,7 +50,7 @@ npm test                      # node --test tests/*.test.js：43 项测试
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>  # 用真实 DSH Config schema 验证两份 patch 与根 Config
 ```
 
-2026-12-27 本机（Windows、Node v24.14.0、DSH 0.3.0-rc.4）验证：**43/43 tests pass，0 fail，0 skipped**；真实 DSH schema 检查 **32 rows checked: 27 ok, 5 skipped, 0 failed**；临时 `DSH_HOME` 隔离执行安装脚本，`dsh --profile web --dump-config` 组合成功并确认 `ctx-audit` / `preset-ctx-audit` / `agent-preset-registry`（且无 `ctx-audit-mcp`）；随后在临时隔离 profile 真正启动一次 `dsh web --host 127.0.0.1 --port 0 --no-open`，DSH 启动成功、浏览器 module 清单包含 `@local/dsh-ctx-audit/client.js`，owner 会话的 `GET /ctx-audit/api/status` 返回如实未连接快照（临时环境无引擎二进制，`skills:['ctx-audit-auditor']`），无凭据 401 / 跨源 403；临时进程与目录已清理。未把插件装进用户当前运行的 web profile，也未重启 live DSH。未把插件装进用户当前运行的 web profile，也未重启 DSH。真实引擎二进制在当前环境不可用，端到端测试用编译的临时 Windows shim 驱动假 `ctx-audit` MCP 服务器，**不是**真实 Rust 引擎测量。
+2026-12-27 本机（Windows、Node v24.14.0、DSH 0.3.0-rc.4）验证：**44/44 tests pass，0 fail，0 skipped**；真实 DSH schema 检查 **30 rows checked: 26 ok, 4 skipped, 0 failed**；临时 `DSH_HOME` 隔离执行安装脚本，`dsh --profile web --dump-config` 组合成功并确认 `ctx-audit` / `preset-ctx-audit`（且无 `ctx-audit-mcp`、无注册表覆盖）；随后在临时隔离 profile 真正启动一次 `dsh web --host 127.0.0.1 --port 0 --no-open`，DSH 启动成功、浏览器 module 清单包含 `@local/dsh-ctx-audit/client.js`，owner 会话的 `GET /ctx-audit/api/status` 返回如实未连接快照（临时环境无引擎二进制，`skills:['ctx-audit-auditor']`），无凭据 401 / 跨源 403；临时进程与目录已清理。未把插件装进用户当前运行的 web profile，也未重启 live DSH。未把插件装进用户当前运行的 web profile，也未重启 DSH。真实引擎二进制在当前环境不可用，端到端测试用编译的临时 Windows shim 驱动假 `ctx-audit` MCP 服务器，**不是**真实 Rust 引擎测量。
 
 ## 审计 skill
 

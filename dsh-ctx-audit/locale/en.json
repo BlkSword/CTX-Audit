@@ -1,4 +1,6 @@
 {
-  "title": "CTX-Audit",
-  "description": "Native DSH adapter for the local CTX-Audit evidence engine: 29 read-only tools, /ctx-audit, auditor skill and per-conversation target selection."
+  "meta": {
+    "title": "CTX-Audit",
+    "description": "CTX-Audit audit evidence in DeepSeek Harness: discovers the local engine, publishes its read-only evidence tools as native tools, and adds the bundled auditor skill, /ctx-audit command and per-conversation target picker."
+  }
 }

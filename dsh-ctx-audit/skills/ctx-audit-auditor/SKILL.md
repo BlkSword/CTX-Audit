@@ -508,7 +508,7 @@ autopilot(budget=3)                                             # 3.3KB
 | 安装 | `harness/bin/install-dsh-plugin.sh` 把独立包 `dsh-ctx-audit`（`@local/dsh-ctx-audit`）装进目标 profile 的 `node_modules` 并注册 bundle；随包 skill 由插件 `ctx.skills` 在运行时注册（也复制到 `<DSH_HOME>/skills/ctx-audit-auditor/` 兼容旧宿主） |
 | 界面 | **没有 Web console**：只有 DSH 原生 `Settings → CTX-Audit` 状态/重连页、**输入框的 CTX-Audit 目标选择控件**和会话内 31 张 `tool.call.toolview` 工具卡。没有 `main` 页面、没有侧边栏入口、没有 SPA |
 | 插件 API | 仅 owner 可访问的 `/ctx-audit/api/*`：`status`、`reload`、`scope`（GET）/ `scope/set` / `scope/clear`（POST）。这些只服务于 Settings 页和目标控件，不是 console，也没有任何文件尾读/任意路径/控制台业务 API |
-| 审计预设 | **CTX-Audit Auditor**（`ctx-audit`）；该 profile 里 `agent-preset-registry.default: ctx-audit`，新建会话默认用它 |
+| 审计预设 | **CTX-Audit Auditor**（`ctx-audit`）；插件只新增该预设、不改宿主默认值；需要时在会话预设菜单选择，或把宿主的 `agent-preset-registry.default` 配置为 `ctx-audit` |
 | 人格 | 预设的 `persona.prefix` 由运行时作为系统提示注入（与用户任务不同层） |
 | 引擎工具面 | 由 `@local/dsh-ctx-audit` 的原生 `ctx.tools` 发布：默认 `readOnly: true`，即 **29 个只读工具**（完整 31 个剔除写工具 `report_finding` / `finish_analysis`）。模型看到的名称仍是 `mcp__ctxaudit__*`，但没有第二个 `dsh-mcp-client` 行 |
 | 引擎二进制 | 插件自己发现：`CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit` → PATH；也可在 profile patch 的 `ctx-audit.config.enginePath` 指定。`/ctx-audit reload` 或 Settings 的 Reconnect 可重连 |

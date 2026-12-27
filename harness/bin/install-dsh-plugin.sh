@@ -123,7 +123,7 @@ trap - EXIT
 
 echo ""
 echo "Next steps:"
-echo "  1) Restart DSH (or reload the profile) when convenient; no live profile was restarted by this installer."
-echo "  2) Choose preset CTX-Audit Auditor in a new session."
+echo "  1) Restart DSH before using the plugin; no live profile was restarted or hot-reloaded by this installer. Avoid hot-installing while PTC sessions are running."
+echo "  2) In a new session, choose preset CTX-Audit Auditor; the installer does not override the host's default preset."
 echo "  3) Settings -> CTX-Audit shows engine status; the composer target chip picks a directory per conversation."
 echo "  4) No ctx-audit binary? Build with cargo build --release, or set enginePath in the ctx-audit row / CTX_AUDIT_MCP_CMD, then run /ctx-audit reload."
