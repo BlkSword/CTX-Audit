@@ -122,6 +122,11 @@ Every tool returns the same shape: `{ "data": {...}, "provenance": [...], "uncer
 | `routes[].global_coverage` / `global_match` / `global_scope` | framework evidence | Whether the route is covered by an authorization chain, which rule won (with source), and what scope was declared when nothing matched — **the verdicts and how to read them are in §3.4** |
 | `routes[].coverage_caveat` | framework evidence | The engine's own statement that the verdict is incomplete; **non-null means do not treat that verdict as final** (values in §3.4) |
 | `routes[].csrf` / `auth_effect` / `container_filters` / `interceptors` | framework evidence | The other three protection surfaces (CSRF declaration, authorization placement, container filters, interceptors — §3.4) |
+| `by_rule` / `by_type` / `by_severity` | `scan_code` report | Counts over the severity-filtered finding set: `by_rule` is by **detector** (regex/AST/taint/cross-file), `by_type` by vulnerability type. `by_rule` answers "which detector reported it" — not a confidence verdict |
+| `taint_confirmed` / `taint_confirmation` | `scan_code` findings and report | Present **only** on findings promoted by a reviewed `taint-confirmation/v1` record (`.ctx-audit/taint-confirmations.json`): the anchored captured-parameter source is restored one severity level (low→medium) after anchor text/scope checks. Report-level `taint_confirmed` counts them. A review confirmation is attribution of a source, **not** automatic confirmation, dynamic proof, or a final vulnerability verdict; unconfirmed findings omit both keys |
+| `confirmed_by_engine` / `reviewed_confirmed` / `dynamic_verified` | chain records (JSON / `chain_dossier`, CLI `chain`, `triage`) | Three **independent booleans**: `confirmed_by_engine` is the strict engine gate (intra-function request-parameter proof reaching the sink argument; never set by heuristics or interprocedural summaries); `reviewed_confirmed` is a human review claim verified against `.ctx-audit/chain-confirmations.json` anchors (line SHA-256 + excerpt + step binding; `likely`/`rejected` are not confirmations); `dynamic_verified` is set only when a whitelisted local fixture payload run passes with a matching evidence hash. None of them changes `evidence.tier`; `reviewed_confirmed`/`dynamic_verified` are not engine proofs. Read them separately |
+| `sink_dead` / `sink_callers` | native chain records | `sink_callers` counts name-level call sites of the sink's enclosing function in production code (Java: methods; Python/Rust/Go: module-qualified names). `sink_dead=true` is emitted only when the enclosing **private** Java method (or the old Python/Rust/Go path) has zero callers and is not a framework callback/entry — omit `sink_dead` when unmodelled and never read its absence as alive/proven. Dead-code hint only lowers a score; it is not a reachability proof |
+| `controllability_proof` / `controllability_rejection` | chain records | `controllability_proof` carries the control evidence and its `kind`/`confirmation_eligible`: `intraproc_request_param_def_use` (same-function strict gate, eligible) vs `interproc_request_param_summary` (conservative function summaries along the chain, **not** eligible to confirm). `controllability_rejection` states why control evidence was not established (`stage`/`kind`/`reason`/`detail`). A summary or a rejection is evidence material, not a verdict |
 
 ### 3.2 `provenance` and `uncertainty`
 
@@ -244,6 +249,20 @@ Findings are **candidates**: `candidate: true`, `decision_required: true`. Read 
 from §3.1. A candidate outside the production role, or one whose severity was downgraded, is still worth
 a look — the engine never removes a candidate silently, and neither should you.
 
+### 5.1 Human / dynamic review helpers (read-only)
+
+`ctx-audit triage <PATH> [--limit N] [--scan rules|taint|deep] [--truth-file FILE] [-o json|md]` prints the
+unified triage board (facts, ranked leads with `missing_for_confirmed`, truth calibration), and
+`ctx-audit chain-review <PATH> --id <CHAIN_ID> [-o json|md]` prints a fillable `chain-confirmation/v1`
+template for that chain (anchors pre-filled with line excerpts and SHA-256; reviewer/verdict left empty).
+`chain-review <PATH> --status` reports only the `.ctx-audit/chain-confirmations.json` file state.
+Both are read-only: they never write the project, never run dynamic payloads, and never mark a chain
+confirmed by themselves. A filled record is verified by the engine on the next `chain` / `triage` run:
+`reviewed_confirmed=true` means the human claim passed anchor and step-binding checks; `dynamic_verified=true`
+requires a whitelisted `CTX_AUDIT_VERIFY_DIR` fixture run that actually reaches `payload_verified` with a
+matching `evidence_sha256`. Neither changes `evidence.tier` or `confirmed_by_engine`. For taint findings,
+`.ctx-audit/taint-confirmations.json` (`taint-confirmation/v1`) is the analogous review record.
+
 ---
 
 ## 6. Output contract (JSON unless the task says otherwise)
@@ -333,7 +352,7 @@ tools in the base/write table); the 2 write tools are listed there too for a com
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, cap 500) | 1–23KB |
 
-`scan_code` also reports `preview_limit` / `previewed` next to `total` / `after_severity_filter` / `returned` / `truncated`, so a findings preview is distinguishable from total output. `pr_drift_gate` keeps `strict_sinks`; `strict_annotations` upgrades annotation regressions and `annotation_consumer_missing` from warn to block, `strict_ui` upgrades UI XSS / URL-binding evidence additions or tier raises from warn to block (all default to warn).
+`scan_code` also reports `preview_limit` / `previewed` next to `total` / `after_severity_filter` / `returned` / `truncated`, so a findings preview is distinguishable from total output. `pr_drift_gate` keeps `strict_sinks`; `strict_annotations` upgrades annotation regressions and `annotation_consumer_missing` from warn to block, `strict_ui` upgrades UI XSS / URL-binding evidence additions or tier raises from warn to block (all default to warn). Chain evidence in this report is candidate material only: `candidate_chains` / chain records carry `evidence.tier` (`confirmed` / `structural` / `heuristic`), the three independent confirmation booleans (`confirmed_by_engine`, `reviewed_confirmed`, `dynamic_verified` — §3.1), `controllability_proof` (strict same-function proof vs non-eligible `interproc_request_param_summary`) and `controllability_rejection`. Only `confirmed_by_engine=true` means the engine strict gate fired; a human/dynamic confirmation, an interprocedural summary, or a template-bridged candidate never becomes an engine-confirmed chain.
 
 **G. Evidence and drift surfaces**
 

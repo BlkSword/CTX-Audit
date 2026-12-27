@@ -30,16 +30,31 @@ struct Extracted {
     calls: Vec<(String, u32, bool, bool, bool)>, // (name, line, member, install, ctor)
 }
 
-/// 测试/构建产物目录不作为链证据来源（避免 __tests__ 噪声与 dist 干扰）。
-/// 汇所在函数在**生产代码**里有没有调用者。
+/// 汇所在函数在**生产代码**里有没有调用者（`sink_dead` 提示）。
 ///
 /// 真实事故：引擎给一条死代码链打了最高分——sink 所在模块的注释写着
 /// 「isn't used at the moment」，全仓只有测试引用它。链在语法上成立，在可达性
 /// 上不成立。判据是最小可复核的那种：把汇所在函数的定义名在全仓数一遍，
 /// 排除定义行本身与测试路径；一个都没有就标记 `sink_dead` 并降分。
-fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -> (bool, usize) {
+///
+/// 返回 `(dead, callers, known, def_line)`：
+/// - `known=false` 表示没能确定汇所在方法/函数名（如匿名回调/对象字面量里的方法）——
+///   未建模不能写成已证实，调用方只在 known 时输出 `sink_dead` / `sink_callers`。
+/// - `def_line` 是汇所在方法/函数的声明行，用于识别“汇所在方法本身就是入口 handler”。
+///
+/// 2026-12-27 修复：旧实现只认 Python/Rust/Go 的前缀（`def `/`fn `/`pub fn `/`func `），
+/// Java 的 `private void genCode(...)`、`public static void writeBytes(...)` 取不到方法名，
+/// 返回 `(false, 0)` 后被调用方当成 callers==0 → 全部 Java 链被误标
+/// `sink_dead=true / sink_callers=0`（例如一个明明被同类其它方法调用的 private helper）。
+/// 现在 Java 分支走 `probe::definitions_multi`
+/// （与名字级调用图同源，覆盖 Allman 花括号与多行签名）定位汇所在方法，按 Java 调用形态
+/// 数调用者并排除声明行；Python/Rust/Go 分支保持原逻辑不变。
+fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -> (bool, usize, bool, u32) {
+    if sink_file.to_ascii_lowercase().ends_with(".java") {
+        return java_sink_dead_hint(files, sink_file, sink_line);
+    }
     let Some((_, content)) = files.iter().find(|(p, _)| p == sink_file) else {
-        return (false, 0);
+        return (false, 0, false, 0);
     };
     let lines: Vec<&str> = content.lines().collect();
     let mut name = String::new();
@@ -74,7 +89,7 @@ fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -
         idx -= 1;
     }
     if name.is_empty() || name.len() < 3 {
-        return (false, 0);
+        return (false, 0, false, 0);
     }
     // 只数**指向这个模块**的调用。同名函数很常见（这个项目里 monolith 和
     // singlefile 都叫 create_snapshot），只按裸名数会把另一条生产路径的调用
@@ -108,6 +123,10 @@ fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -
                 || t.starts_with("pub fn ")
                 || t.starts_with("func ")
                 || t.starts_with('#')
+                || t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.starts_with('@')
             {
                 continue;
             }
@@ -116,8 +135,124 @@ fn sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -
             }
         }
     }
-    (callers == 0, callers)
+    (callers == 0, callers, true, 0)
 }
+
+/// Java 专用：用与建图同源的 `probe::definitions_multi` 定位汇所在方法（覆盖 Allman 花括号、
+/// 多行签名、注解剥离），再按名字级口径数生产代码里的调用行。
+/// - 声明行（本方法定义、接口/抽象方法声明 `void f(...);`）不算调用；
+/// - 只数 Java 文件里去掉字符串字面量后仍含 `name(` 的非注解/非注释行；
+/// - 同名重载/跨类同名只能按名字级合并计数，这是名字级口径的既有边界；
+/// - **只有 `private` 方法零调用才返回 dead=true**。public/protected/包级可见方法
+///   可能被框架回调（如 Shiro 过滤器 `@Override`）、接口多态分发、反射或仓库外调用；
+///   名字级计数为 0 不能证明它们死，因此只给 `sink_callers=0` 事实，不写 `sink_dead`。
+fn java_sink_dead_hint(files: &[(String, String)], sink_file: &str, sink_line: u32) -> (bool, usize, bool, u32) {
+    let Some((_, content)) = files.iter().find(|(p, _)| p == sink_file) else {
+        return (false, 0, false, 0);
+    };
+    let Some((name, def_line)) = super::probe::definitions_multi(content, "java")
+        .into_iter()
+        .filter(|(_, l)| *l <= sink_line)
+        .max_by_key(|(_, l)| *l)
+    else {
+        return (false, 0, false, 0);
+    };
+    if name.is_empty() || name.len() < 3 {
+        return (false, 0, false, 0);
+    }
+    // 声明可见性：只有 private 方法才适合用“全仓零调用”下 dead 结论。
+    // public/protected/包级方法可能是框架回调（@Override）、接口多态或跨包 API。
+    let decl_line = content.lines().nth(def_line.saturating_sub(1) as usize).unwrap_or("");
+    let decl_head = decl_line.split('(').next().unwrap_or("");
+    let is_private = decl_head.split_whitespace().any(|w| w == "private");
+    let bare = format!("{name}(");
+    let mut callers = 0usize;
+    for (p, c) in files {
+        if !p.to_ascii_lowercase().ends_with(".java") {
+            continue;
+        }
+        let pl = p.replace('\\', "/").to_ascii_lowercase();
+        if pl.contains("/test") || pl.contains("_test.") || pl.contains("conftest") {
+            continue;
+        }
+        let defs: BTreeSet<u32> = super::probe::definitions_multi(c, "java")
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect();
+        for (li, line) in c.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty()
+                || t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.starts_with('@')
+            {
+                continue;
+            }
+            let code = strip_string_literals(t);
+            if defs.contains(&((li + 1) as u32)) || java_decl_line(&code, &bare) {
+                continue;
+            }
+            if contains_java_call(&code, &bare) {
+                callers += 1;
+            }
+        }
+    }
+    (callers == 0 && is_private, callers, true, def_line)
+}
+
+/// `code`（已去字符串字面量）中是否出现独立的 Java 调用 `name(`：出现位置前一个字符
+/// 不能是标识符字符（避免 `regenCode(` 命中 `genCode(`）。Java 的方法调用多为裸名
+/// `name(` / `obj.name(` / `this.name(`；带空格 `name (` 不在名字级口径内。
+fn contains_java_call(code: &str, bare: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = code[from..].find(bare) {
+        let at = from + pos;
+        let ok = at == 0 || {
+            let prev = bytes[at - 1] as char;
+            !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '$')
+        };
+        if ok {
+            return true;
+        }
+        from = at + 1;
+        if from >= code.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// `t` 是否是把 `bare`（`name(`）作为**声明**的行：`void f(...);`、`public Foo bar(...)` 等。
+/// 调用行（`obj.f(...)`、`return f(...)`、`= f(...)`、裸 `f(...)` 语句）返回 false。
+fn java_decl_line(t: &str, bare: &str) -> bool {
+    let Some(pos) = t.find(bare) else { return false };
+    let prefix = t[..pos].trim_end();
+    // 裸 `name(` 或 `obj.name(`：调用。
+    if prefix.is_empty() || prefix.ends_with('.') {
+        return false;
+    }
+    // 表达式上下文里的 `name(`：调用。
+    if prefix.contains('=') || prefix.contains('(') || prefix.contains(',') || prefix.contains('+') {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    if matches!(
+        words[0],
+        "return" | "throw" | "new" | "else" | "case" | "if" | "for" | "while" | "switch"
+            | "catch" | "do" | "try" | "package" | "import"
+    ) {
+        return false;
+    }
+    // 声明形状：有返回类型/修饰符（≥2 token）或以 `;`/`{` 收尾/带 throws。
+    let decl_tail = t.ends_with(';') || t.ends_with('{') || t.contains("throws") || t.ends_with(')');
+    decl_tail && (words.len() >= 2 || t.ends_with(';'))
+}
+
 fn skipped_path(path: &str) -> bool {
     const BAD: [&str; 8] = [
         "/__tests__/", "/__mocks__/", "/node_modules/", "/dist/", "/build/", "/.next/", "/test/", "/tests/",
@@ -3468,8 +3603,9 @@ pub(crate) fn candidates(
         // 模板桥接链的 "汇" 是模板指令，不是可被调用者引用的函数：不参与 native sink_dead_hint，
         // 也不输出 sink_dead/sink_callers（缺省即未建模，不能写成 true 或 0 误导）。
         let template_bridge = c["evidence"]["template_chain"].as_bool() == Some(true);
-        // 死代码惩罚：汇所在函数在生产代码里没有调用者时，链的可达性不成立。
-        let dead = if template_bridge { (false, 0) } else { c
+        // 死代码提示：只在确实定位到汇所在方法/函数名（known）时才给出 sink_dead/sink_callers；
+        // 定位不到（匿名回调/对象字面量/未识别声明形态）属于未建模：省略字段，不写成 true/0。
+        let dead = if template_bridge { (false, 0usize, false, 0u32) } else { c
             .get("sink")
             .and_then(|s| s.get("file"))
             .and_then(|v| v.as_str())
@@ -3477,16 +3613,23 @@ pub(crate) fn candidates(
                 let line = c["sink"]["line"].as_u64().unwrap_or(0) as u32;
                 sink_dead_hint(files, f, line)
             })
-            .unwrap_or((false, 0))
+            .unwrap_or((false, 0, false, 0))
         };
-        if dead.0 {
+        // 汇所在方法本身就是入口 handler（HTTP 路由/框架回调直接调用它）时，
+        // 生产代码里没有显式 `name(` 调用是正常的（路由/框架调用不入名字级计数），
+        // 不能据此把入口方法判死；只有确定名字且不在入口方法上、callers==0 才判 dead 并扣分。
+        let entry_file = c["entry"]["file"].as_str().unwrap_or("");
+        let entry_handler_line = c["entry"]["handler_line"].as_u64().unwrap_or(0) as u32;
+        let sink_file = c["sink"]["file"].as_str().unwrap_or("");
+        let is_entry_method = dead.2 && sink_file == entry_file && entry_handler_line > 0 && dead.3 == entry_handler_line;
+        if dead.2 && dead.0 && !is_entry_method {
             score = score.saturating_sub(40);
         }
         if let Some(o) = c.as_object_mut() {
             o.insert("tier".to_string(), json!(if shown { "shown" } else { "candidate" }));
             o.insert("score".to_string(), json!(score));
-            if !template_bridge {
-                if dead.1 == 0 {
+            if dead.2 {
+                if dead.0 && !is_entry_method {
                     o.insert("sink_dead".to_string(), json!(true));
                     o.insert(
                         "sink_dead_basis".to_string(),
@@ -3497,6 +3640,7 @@ pub(crate) fn candidates(
             }
         }
     }
+
     chains.sort_by(|a, b| {
         let sa = (a["tier"].as_str() == Some("shown")) as u8;
         let sb = (b["tier"].as_str() == Some("shown")) as u8;
@@ -3728,5 +3872,206 @@ public class Helper {
         assert!(!expr_carries_taint("data.length", &tainted));
         assert!(expr_carries_taint("name.trim()", &tainted));
         assert!(!expr_carries_taint("name.trim()", &BTreeSet::new()));
+    }
+}
+
+#[cfg(test)]
+mod sink_dead_tests {
+    use super::*;
+
+    fn line_of(src: &str, needle: &str) -> u32 {
+        (src.lines().position(|l| l.contains(needle)).expect(needle) + 1) as u32
+    }
+
+    fn files_of(src: &str) -> Vec<(String, String)> {
+        vec![("src/DemoController.java".to_string(), src.to_string())]
+    }
+
+    fn chains_of(files: &[(String, String)]) -> Vec<Value> {
+        let entries = crate::code_intel_tools::chain::collect_entries(files, "demo-id");
+        let auth = BTreeMap::new();
+        let (chains, _stats) = candidates(files, &entries, &auth, None, None, None, true, 0, None);
+        chains
+    }
+
+    const JAVA_CONTROLLER: &str = r#"public class DemoController {
+    public void render(String name, HttpServletResponse response) {
+        writeHeader(name, response);
+    }
+
+    public void writeHeader(String name, HttpServletResponse response) {
+        byte[] data = encode(name);
+        response.setHeader("Content-Length", "" + data.length);
+    }
+
+    private void orphanExec(String command) throws Exception {
+        Runtime.getRuntime().exec(command);
+    }
+}
+"#;
+
+    const JAVA_INTERFACE: &str = r#"package demo;
+
+public interface Worker {
+    void helper(String value);
+}
+"#;
+
+    const JAVA_IMPL: &str = r#"package demo;
+
+public class WorkerImpl implements Worker {
+    @Override
+    public void helper(String value) {
+        Runtime.getRuntime().exec(value);
+    }
+}
+"#;
+
+    const JAVA_CALLER: &str = r#"package demo;
+
+public class Caller {
+    public void run() {
+        new WorkerImpl().helper("x");
+    }
+}
+"#;
+
+    #[test]
+    fn java_sink_in_called_method_is_not_dead() {
+        // Regression: Java methods were not recognized by the old prefix-only scanner,
+        // so every Java sink was tagged sink_dead=true / sink_callers=0.
+        let files = files_of(JAVA_CONTROLLER);
+        let sink = line_of(JAVA_CONTROLLER, "response.setHeader(\"Content-Length\"");
+        let (dead, callers, known, def_line) = sink_dead_hint(&files, "src/DemoController.java", sink);
+        assert!(known, "Java enclosing method should be identified");
+        assert!(!dead, "writeHeader is called by render; must not be flagged dead");
+        assert!(callers >= 1, "caller count should include same-file bare calls, got {callers}");
+        assert_eq!(def_line, line_of(JAVA_CONTROLLER, "public void writeHeader("));
+    }
+
+    #[test]
+    fn java_uncalled_method_is_dead() {
+        let files = files_of(JAVA_CONTROLLER);
+        let sink = line_of(JAVA_CONTROLLER, "Runtime.getRuntime().exec(command)");
+        let (dead, callers, known, def_line) = sink_dead_hint(&files, "src/DemoController.java", sink);
+        assert!(known);
+        assert!(dead, "orphanExec has no production caller and is not an entry handler");
+        assert_eq!(callers, 0);
+        assert_eq!(def_line, line_of(JAVA_CONTROLLER, "private void orphanExec("));
+    }
+
+    #[test]
+    fn java_interface_declaration_is_not_a_caller_and_public_method_is_not_declared_dead() {
+        // `void helper(String value);` in the interface is a declaration, not a call.
+        let alone = vec![("Worker.java".to_string(), JAVA_INTERFACE.to_string()), ("WorkerImpl.java".to_string(), JAVA_IMPL.to_string())];
+        let sink = line_of(JAVA_IMPL, "Runtime.getRuntime().exec(value)");
+        let (dead, callers, known, _) = sink_dead_hint(&alone, "WorkerImpl.java", sink);
+        assert!(known);
+        assert_eq!(callers, 0, "the interface declaration is not a call site");
+        // `public void helper(...)` implements an interface: zero internal callers does not prove dead.
+        assert!(!dead, "public/overridable method must not be declared dead on zero name-level callers");
+
+        let mut with_caller = alone.clone();
+        with_caller.push(("Caller.java".to_string(), JAVA_CALLER.to_string()));
+        let (dead, callers, known, _) = sink_dead_hint(&with_caller, "WorkerImpl.java", sink);
+        assert!(known);
+        assert!(!dead, "Caller.run invokes helper on a WorkerImpl instance");
+        assert!(callers >= 1);
+    }
+
+    #[test]
+    fn java_public_or_protected_method_without_callers_is_reported_as_zero_callers_not_dead() {
+        // Framework callbacks (`@Override protected ...`) and public API methods may be invoked
+        // outside the name-level call sites the scanner sees. Report `callers=0` but do not assert dead.
+        let files = vec![("src/DemoFilter.java".to_string(), r#"public class DemoFilter {
+    @Override
+    protected boolean onRequest(ServletRequest request, ServletResponse response) throws Exception {
+        return true;
+    }
+}
+"#.to_string())];
+        let sink = line_of(&files[0].1, "return true;");
+        let (dead, callers, known, def_line) = sink_dead_hint(&files, "src/DemoFilter.java", sink);
+        assert!(known);
+        assert_eq!(callers, 0);
+        assert!(!dead, "protected framework callback must not be declared dead");
+        assert_eq!(def_line, line_of(&files[0].1, "protected boolean onRequest("));
+    }
+
+    #[test]
+    fn rust_old_behavior_is_preserved() {
+        let sink_mod = "pub fn run() {\n    helper::helper();\n}\nfn helper() {\n    std::process::Command::new(\"sh\");\n}\n";
+        let caller = "use crate::helper;\npub fn main() {\n    let _ = helper::helper();\n}\n";
+        let files = vec![("src/helper.rs".to_string(), sink_mod.to_string()), ("src/main.rs".to_string(), caller.to_string())];
+        let (dead, callers, known, _) = sink_dead_hint(&files, "src/helper.rs", 5);
+        assert!(known);
+        assert!(!dead, "the imported module call site should count as a caller");
+        assert!(callers >= 1);
+        let orphan = vec![("src/orphan.rs".to_string(), "fn lonely() {\n    std::process::Command::new(\"sh\");\n}\n".to_string())];
+        let (dead, callers, known, _) = sink_dead_hint(&orphan, "src/orphan.rs", 2);
+        assert!(known);
+        assert!(dead);
+        assert_eq!(callers, 0);
+    }
+
+    #[test]
+    fn unknown_language_is_unmodelled_not_declared_dead() {
+        // JS is not modelled by the caller scanner today: omit sink_dead/sink_callers instead
+        // of inventing `sink_dead=true, sink_callers=0`.
+        let files = vec![("web/index.js".to_string(), "function run() {\n  document.write(x);\n}\n".to_string())];
+        let (dead, callers, known, _) = sink_dead_hint(&files, "web/index.js", 2);
+        assert!(!known);
+        assert!(!dead);
+        assert_eq!(callers, 0);
+    }
+
+    const JAVA_CHAIN_DEMO: &str = r#"public class SinkController {
+    @GetMapping("/chain")
+    public void route(String name, HttpServletResponse response) {
+        helper(name, response);
+    }
+
+    private void helper(String name, HttpServletResponse response) {
+        response.setHeader("X-Name", name);
+    }
+
+    private void orphan(String name, HttpServletResponse response) {
+        response.setHeader("X-Orphan", name);
+    }
+}
+"#;
+
+    #[test]
+    fn chains_distinguish_called_helper_from_uncalled_method_and_route_entry() {
+        let files = files_of(JAVA_CHAIN_DEMO);
+        let chains = chains_of(&files);
+        let helper_line = line_of(JAVA_CHAIN_DEMO, "response.setHeader(\"X-Name\"") as u64;
+        let orphan_line = line_of(JAVA_CHAIN_DEMO, "response.setHeader(\"X-Orphan\"") as u64;
+        let helper = chains.iter().find(|c| c["sink"]["kind"] == "header_injection" && c["sink"]["line"] == helper_line).expect("helper chain");
+        assert!(helper.get("sink_dead").is_none(), "called helper must not carry sink_dead: {helper}");
+        assert!(helper["sink_callers"].as_u64().unwrap_or(0) >= 1, "{helper}");
+        let orphan = chains.iter().find(|c| c["sink"]["kind"] == "header_injection" && c["sink"]["line"] == orphan_line).expect("orphan chain");
+        assert_eq!(orphan["sink_dead"], true, "{orphan}");
+        assert_eq!(orphan["sink_callers"], 0, "{orphan}");
+    }
+
+    const JAVA_ROUTE: &str = r#"public class SinkController {
+    @GetMapping("/direct")
+    public void direct(String name, HttpServletResponse response) {
+        response.setHeader("X-Direct", name);
+    }
+}
+"#;
+
+    #[test]
+    fn route_handler_with_no_explicit_caller_is_not_declared_dead() {
+        // The framework dispatches the route handler; zero bare-name call sites is expected and
+        // must not be reported as dead code (nor lose score for it).
+        let files = files_of(JAVA_ROUTE);
+        let sink = line_of(JAVA_ROUTE, "response.setHeader(\"X-Direct\"") as u64;
+        let chains = chains_of(&files);
+        let c = chains.iter().find(|c| c["sink"]["kind"] == "header_injection" && c["sink"]["line"] == sink).expect("direct header chain");
+        assert!(c.get("sink_dead").is_none(), "entry method must not be flagged dead: {c}");
+        assert_eq!(c["sink_callers"], 0, "{c}");
     }
 }
