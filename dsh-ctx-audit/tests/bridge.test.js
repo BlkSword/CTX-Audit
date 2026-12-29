@@ -40,7 +40,7 @@ test('buildToolDefinitions builds 31 native definitions and hides project_path; 
     assert.deepEqual(value, { text: 'slice_backward out', blocks: [{ type: 'text', text: 'slice_backward out' }], isError: false }); assert.deepEqual(seen, [{ name: 'slice_backward', args: { file: 'a.java' } }]);
     const rendered = read.definition.output.render({}, value); assert.deepEqual(rendered, [{ type: 'text', text: 'slice_backward out' }]);
     const meta = read.definition.output.presentationMeta({}, { ...value, blocks: [{ type: 'text', text: 'headline' }, { type: 'text', text: JSON.stringify({ data: { tier: 'structural', files_indexed: 7, total: 3, items: [1,2,3] }, uncertainty: { level: 'low' }, provenance: [{}] }) }] });
-    assert.equal(meta.v, 1); assert.equal(meta.tool, 'slice_backward'); assert.equal(meta.headline, 'headline'); assert.equal(meta.level, 'low'); assert.equal(meta.tier, 'structural'); assert.equal(meta.files, 7); assert.equal(meta.total, 3); assert.equal(meta.count, 3); assert.equal(meta.sources, 1);
+    assert.equal(meta.v, 2); assert.equal(meta.tool, 'slice_backward'); assert.equal(meta.kind, 'slice'); assert.equal(meta.headline, 'headline'); assert.equal(meta.level, 'low'); assert.equal(meta.tier, 'structural'); assert.equal(meta.files, 7); assert.equal(meta.total, 3); assert.equal(meta.sources, 1);
   });
 });
 test('buildToolDefinitions filters only what execute is asked to; invalid/duplicate engine entries fail clearly', () => {
@@ -58,12 +58,12 @@ test('buildToolDefinitions validates required args via real DSH defineTool and s
 test('client JS keeps exactly the 31 default tool keys with no console page/sidebar registration', () => {
   const keys = new Function('return ' + clientSource.match(/const MCP_TOOL_NAMES = (\[[\s\S]*?\]);/)[1])(); assert.equal(keys.length, 31); assert.deepEqual(keys, ENGINE_TOOLS);
   assert.doesNotMatch(clientSource, /name:\s*['\"]main['\"]/); assert.doesNotMatch(clientSource, /sidebar\.panellist/); assert.doesNotMatch(clientSource, /<iframe|serveStatic|ctx-audit-console/);
-  assert.match(clientSource, /MCP_TOOL_KEYS = MCP_TOOL_NAMES\.map\(\(name\) => `mcp__ctxaudit__\$\{name\}`\)/);
+  assert.match(clientSource, /MCP_TOOL_KEYS\s*=\s*MCP_TOOL_NAMES\.map/);
 });
 test('presentation metadata is bounded and tolerates arbitrary or malformed results', () => {
   const huge = buildPresentationMeta('coverage_summary', { isError: false, blocks: [{ type: 'text', text: 'h'.repeat(5000) }, { type: 'text', text: JSON.stringify({ data: { tier: 't'.repeat(100), files_indexed: -3, total: 1e99, items: [1] }, uncertainty: { level: 'l'.repeat(100) }, provenance: new Array(2000).fill({}) }) }] });
-  assert.ok(JSON.stringify(huge).length <= 1500); assert.equal(huge.tool, 'coverage_summary'); assert.ok(!huge.level || huge.level.length <= 16); assert.equal(huge.title, undefined);
-  assert.equal(buildPresentationMeta('x', { isError: true, text: 'bad' }).ok, false); assert.doesNotThrow(() => buildPresentationMeta('x', null)); assert.equal(buildPresentationMeta('x', undefined).v, 1);
+  assert.ok(JSON.stringify(huge).length <= 2200); assert.equal(huge.tool, 'coverage_summary'); assert.ok(!huge.level || huge.level.length <= 16); assert.equal(huge.title, undefined);
+  assert.equal(buildPresentationMeta('x', { isError: true, text: 'bad' }).ok, false); assert.doesNotThrow(() => buildPresentationMeta('x', null)); assert.equal(buildPresentationMeta('x', undefined).v, 2);
   assert.equal(describeTool({ name: 'x', description: '' }), 'CTX-Audit engine tool "x"'); assert.match(describeTool({ name: 'x', description: 'read' }), /engine tool: x/); assert.equal(humanToolLabel('slice_backward'), 'slice backward'); assert.match(presentCallTitle('read_file', { file_path: 'a' }), /read file: a/);
   const cap = buildToolDefinitions({ tools: [fakeTools()[0]], serverName: 'ctxaudit', callTool: async () => ({ text: 'A'.repeat(500), blocks: [{ type: 'text', text: 'A'.repeat(500) }], isError: false }), maxResultChars: 100 });
   return cap[0].definition.execute({}, { signal: undefined }).then(v => { const text = cap[0].definition.output.render({}, v)[0].text; assert.ok(text.length <= 100); assert.match(text, /…/); });

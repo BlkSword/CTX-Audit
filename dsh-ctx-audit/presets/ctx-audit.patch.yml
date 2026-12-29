@@ -303,12 +303,16 @@
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
 
-          # ── Engine tools ────────────────────────────────────────────────────
-          # The root @local/dsh-ctx-audit bundle owns the local engine process
-          # and publishes its tools through ctx.tools. Do NOT add a second
-          # dsh-mcp-client row here: the native plugin already registers
-          # mcp__ctxaudit__* (readOnly=true => 29 read-only tools on the audit
-          # preset default). Store/CLI remains available for evidence fallback.
+          # ── Engine tools (scoped to this preset) ──────────────────────────────
+          # The root @local/dsh-ctx-audit host owns the engine and offers the
+          # ctxAuditHost service. This companion runs inside the ctx-audit
+          # preset's own scope and registers its native tools, prompt section,
+          # /ctx-audit command and bundled skill there only. Other presets and
+          # ordinary sessions never see mcp__ctxaudit__* tools. Do NOT add a
+          # second dsh-mcp-client row.
+          - id: ctx-audit-tools
+            name: '@local/dsh-ctx-audit/audit-tools'
+            config: {}
 
           # Deliberately disabled. Preset rows are read-only to plugin management
           # anyway, and an auditor must not rewrite its own composition mid-run.

@@ -131,15 +131,15 @@ A fixed decision loop inside a budget: workflow → rank → dynamic verificatio
 
 ### 10. DSH-native adaptation plugin
 
-`dsh-ctx-audit/` is a standalone DSH package (`@local/dsh-ctx-audit`); there is no standalone `console/` app and no console page. The plugin discovers and spawns the local `ctx-audit mcp` engine over stdio, converts the tools list into **native DSH `ctx.tools` definitions** (`mcp__ctxaudit__*`, default 29 read-only), and adds:
+`dsh-ctx-audit/` is a standalone DSH package (`@local/dsh-ctx-audit`); there is no standalone `console/` app and no console page. The host plugin discovers and spawns the local `ctx-audit mcp` engine over stdio. **Only the scoped companion inside the optional audit preset registers the tool definitions** (`mcp__ctxaudit__*`, default 29 read-only) into its own DSH preset scope; ordinary sessions and other presets cannot see them. It adds:
 
-- the `ctx-audit` audit preset and the bundled `ctx-audit-auditor` skill;
-- `/ctx-audit` (`status | reload | tools | target | call | help`);
-- **Settings → CTX-Audit** (engine status, reconnect, published tool list);
-- a composer target chip that chooses the audited directory **per conversation** (or `/ctx-audit target <path>`);
-- 31 keyed session tool cards and a short system-prompt section.
+- the opt-in `ctx-audit` audit preset (**CTX-Audit Auditor**) and its scoped companion (`@local/dsh-ctx-audit/audit-tools`): CTX tools, `/ctx-audit` (`status | reload | tools | target | call | help`), the bundled `ctx-audit-auditor` skill and a short prompt section — all registered in the preset's own scope only;
+- **Settings → CTX-Audit** (engine status, reconnect, published tool list, preset-only and allowedRoots notices);
+- a **preset-only composer target chip** showing explicit vs. inherited selection: per-conversation audit directory, quick picks, favorites, recent targets, directory browsing (metadata only), live path validation and follow-cwd / clear override (or `/ctx-audit target <path>`);
+- **31 keyed specialized tool cards**: coverage/triage, routes, candidate chains/dossiers, PR drift gate, scan candidates, slices, file evidence, etc. receive bounded `presentationMeta` v2 summaries and expandable raw output; full English and Chinese dictionaries;
+- **target resolution**: own explicit override → nearest explicit override on the `parentSession` lineage (subagents inherit) → own cwd → defaultTarget/workspace/allowedRoot fallbacks. Optional `allowedRoots` restricts every override and fallback; out-of-scope targets are rejected, never silently escaped.
 
-It registers no `main` page, no `sidebar.panellist` entry, no iframe/SPA/static assets. The only HTTP routes are owner-only `/ctx-audit/api/*` status/reload/scope endpoints.
+It registers no `main` page, no `sidebar.panellist` entry, no iframe/SPA/static assets. The only HTTP routes are owner-only `/ctx-audit/api/*`: status, reload, scope read/set/clear, directory-metadata listing, favorites/recents preferences, and target validation.
 ---
 
 ## Quick start
@@ -159,22 +159,22 @@ The binaries above are the complete deterministic analysis capability and need n
 
 ### Audit agent (DSH native plugin + skill + MCP)
 
-When you want an agent that reads evidence and decides, install CTX-Audit as a **DSH native plugin** into an existing DSH profile (default `web`). It brings the auditor preset `CTX-Audit Auditor` (`ctx-audit`), the bundled `ctx-audit-auditor` skill, the native `mcp__ctxaudit__*` tools (29 read-only by default) and 31 tool cards:
+When you want an agent that reads evidence and decides, install CTX-Audit as a **DSH native plugin** into an existing DSH profile (default `web`). It brings the opt-in auditor preset **CTX-Audit Auditor** (`ctx-audit`), with the `ctx-audit-auditor` skill and native `mcp__ctxaudit__*` tools (**29 read-only by default**) scoped inside that preset, plus 31 specialized tool cards:
 
 ```bash
 cargo build --release                        # engine
 ./harness/bin/install-dsh-plugin.sh          # install @local/dsh-ctx-audit into the selected profile; never builds a console
 
 # reopen DSH (web profile): new session -> preset CTX-Audit Auditor
-# Settings -> CTX-Audit shows engine status; composer target chip selects the audited directory per conversation
+# Settings -> CTX-Audit shows engine status; the composer target chip appears only in audit-preset sessions
 ```
 
-- The plugin **discovers** `ctx-audit` itself: explicit `enginePath` in its config → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → Cargo `target/{release,fast,debug}/ctx-audit(.exe)` under its workspace → PATH. It starts `ctx-audit mcp --read-only` (stdio JSON-RPC) and publishes the engine's tools natively on `ctx.tools`. No second `dsh-mcp-client` row is mounted, so the two copies of the surface cannot exist.
-- **Targets are bound per conversation**: the default is the session cwd. The composer target chip or `/ctx-audit target <path>` stores an existing-directory override; the bridge starts/reuses an engine session in that cwd and sets `project_path` itself. The model does not see or control `project_path`. Clear with `/ctx-audit target auto`.
-- **Default read-only**: the engine runs with `mcp --read-only` and `report_finding` / `finish_analysis` are not published: **29 read-only tools**. Setting `readOnly: false` publishes all 31; `writeApproval` can be `off | dangerous | all`.
-- The bundled **skill `ctx-audit-auditor`** is registered by the host plugin itself on `ctx.skills` (no separate global skill copy is needed). The preset persona's first action is to load it.
-- `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help` are available in an agent session. `/ctx-audit reload` rediscovers and reconnects the engine and republishes tools.
-- There is no standalone Web console, no second host framework, no console SPA build. See [harness/README.md](harness/README.md) and the [plugin README](dsh-ctx-audit/README.md) for details.
+- The host plugin **discovers** `ctx-audit` itself: `enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → Cargo `target/{release,fast,debug}/ctx-audit(.exe)` under its workspace → PATH. It starts `ctx-audit mcp --read-only` (stdio JSON-RPC) and publishes immutable tool generations through the `ctxAuditHost` service. The audit-preset companion subscribes on its scoped `ctx.tools`; no second `dsh-mcp-client` row is mounted.
+- **Targets are bound per conversation and inherited by descendants**: own explicit override → nearest parent override on the `parentSession` chain → conversation cwd → default/workspace/allowed-root fallback. The bridge starts/reuses an engine session in the effective directory and sets `project_path` itself (the model cannot see or control it). Optional `allowedRoots` limits override and fallback targets to the configured roots. Clear an override with `/ctx-audit target auto`. The picker supports quick picks, favorites/recents, directory metadata browsing, live validation and follow-cwd.
+- **Default read-only**: the engine runs with `mcp --read-only` and `report_finding` / `finish_analysis` are not published: **29 read-only tools**. With `readOnly: false`, all 31 are published; `writeApproval` can be `off | dangerous | all`.
+- The bundled **`ctx-audit-auditor` skill**, `/ctx-audit` command and prompt section are registered by the scoped companion inside the audit preset — no global skill or command exists. The preset persona's first action is to load the skill.
+- Inside an audit-preset session: `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help`. `/ctx-audit reload` rediscovers/reconnects the engine and replaces the scoped tool generation.
+- No standalone Web console, no second host framework, no SPA build. See [harness/README.md](harness/README.md) and the [plugin README](dsh-ctx-audit/README.md) for details.
 
 ### Common commands
 
@@ -500,8 +500,9 @@ The standalone `console/` app, its shared API, Vue sources, dependencies, state 
 
 | 项目 | 结果 |
 |---|---|
-| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **44/44 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、预设回归校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
-| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **30 rows checked: 26 ok, 4 skipped, 0 failed** |
+| New plugin unit/integration tests (`dsh-ctx-audit`, Windows Node v24 / 2026-12-29) | **54/54 pass, 0 fail, 0 skipped** — real DSH defineTool/preset checks, scoped companion unit, parent-session inheritance/allowedRoots, tool generations, favorites/recents, meta v2 specialized cards, full bilingual UI, fake-engine stdio e2e, host commands/write guard/HTTP auth/disposal, client probe. |
+| Real DSH Config schema check (`dsh-ctx-audit/scripts/verify-schema.mjs`) | **31 rows checked: 26 ok, 5 skipped, 0 failed** |
+| Real DSH 0.3.0-rc.4 isolated scope verification (temporary `DSH_HOME` + fake engine) | Live standard-preset Agent: 33 tools, no CTX; audit-preset Agent: 56 tools with 29 `mcp__ctxaudit__*`; root `ctx.tools`: only 4 built-in `team_task_*`; scope API `available:true` only for audit preset. |
 | Isolated install check (temporary `DSH_HOME`, live profile untouched) | Installer succeeds; `dsh --profile web --dump-config` confirms `ctx-audit` and `preset-ctx-audit`, with no `ctx-audit-mcp` row and no registry override |
 | 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
 
@@ -530,14 +531,18 @@ core/     base analysis engine (AST, rules, indexing, diff)
 daemon/   resident daemon and incremental cache
 tools/    high-level code-intelligence tool surface (MCP; 31 tools / 29 read-only)
 dsh-ctx-audit/   independent DSH-native adaptation plugin package (@local/dsh-ctx-audit)
-  lib/index.js       host: engine discovery/start, native ctx.tools registration, /ctx-audit command, skill, prompt, write policy, owner-only HTTP API, disposal
+  lib/index.js       host: engine discovery/start, ctxAuditHost service, tool generations, write policy, owner-only HTTP API, disposal
+  lib/audit-tools.js preset-scoped companion: tools, /ctx-audit, skill and prompt only in the preset scope
+  lib/hub.js         immutable tool-generation publish/subscribe
+  lib/target.js      session override → parentSession inheritance → cwd → allowedRoots fallback
+  lib/picker.js      favorites/recents persistence (bounded, serial, corruption-tolerant)
   lib/engine.js      ctx-audit discovery + MCP stdio NDJSON session + cwd-scoped engine pool
   lib/tool-bridge.js JSON Schema → DSH parameter/output DSL conversion, presentation meta, result cap
   lib/scope.js       per-conversation target directory store (existing directories only)
   lib/client.js      browser: Settings page, composer target chip, 31 tool.call.toolview cards
   skills/ctx-audit-auditor/SKILL.md   bundled runtime-registered auditor skill
   presets/ctx-audit.patch.yml  audit preset (native tools, no duplicate MCP row)
-  tests/, scripts/   43 tests; real DSH schema + runtime link scripts
+  tests/, scripts/   54 tests; real DSH schema + runtime link scripts
 harness/
   bin/pipeline.sh          one-command audit pipeline
   bin/install-dsh-plugin.sh  installs dsh-ctx-audit into an existing DSH profile and checks composition
@@ -555,7 +560,7 @@ cargo fmt
 cargo clippy --workspace -- -D warnings   # advisory, converging
 
 # standalone DSH plugin (inside dsh-ctx-audit/)
-cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 43 tests
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 54 tests
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 

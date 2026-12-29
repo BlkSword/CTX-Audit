@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-ctx-audit",
   "version": "0.2.1",
-  "description": "CTX-Audit for DeepSeek Harness: discovers the local engine, publishes its read-only evidence tools as native DSH tools, and adds a /ctx-audit command, bundled auditor skill, system-prompt section, settings page and per-conversation target picker.",
+  "description": "CTX-Audit for DeepSeek Harness: discovers the local engine, publishes read-only evidence tools, a /ctx-audit command, bundled auditor skill and prompt section inside the CTX-Audit Auditor preset scope only, with an owner-only settings API and a bilingual per-conversation target picker.",
   "icon": "./icon.svg",
   "type": "module",
   "main": "./lib/index.js",
@@ -14,7 +14,10 @@
     },
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./audit-tools": {
+      "default": "./lib/audit-tools.js"
+    }
   },
   "dsh": {
     "bundle": {

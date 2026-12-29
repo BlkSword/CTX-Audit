@@ -18,6 +18,8 @@
         workspace: ""
         defaultTarget: ""
         targets: []
+        # Empty = any existing directory; when set, targets must be inside one of these roots.
+        allowedRoots: []
         serverName: ctxaudit
         # Audit preset default: the engine runs with `mcp --read-only`.
         readOnly: true

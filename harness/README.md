@@ -7,7 +7,7 @@
 
 | 路径 | 职责 |
 |---|---|
-| `dsh-ctx-audit/`（仓库根） | 独立的 DSH 深度适配插件包：发现并启动本机 `ctx-audit`，原生注册工具、/ctx-audit 命令、skill、system prompt、Settings 页会话目标控件与 31 张工具卡 |
+| `dsh-ctx-audit/`（仓库根） | 独立的 DSH 深度适配插件包：宿主发现并启动本机 `ctx-audit`；只有可选审计预设内的 scoped companion 才在预设作用域注册工具、/ctx-audit 命令、skill、system prompt；双语 Settings 页、仅审计预设会话显示的目录控件（继承/浏览/收藏/最近/校验）与 31 张专用工具卡 |
 | `harness/bin/pipeline.sh` | 一键流水线（coverage→chains→ui→authz→scan→gate→history→drift→report） |
 | `harness/bin/audit-metric.sh`, `history-digest.mjs`, `build-fast.sh` | 历史指标、摘要、本地快速构建 |
 | `harness/bin/cve-replay.sh` | 7-CVE 回放基准 |
@@ -30,14 +30,14 @@ cargo build --release
 
 ## 插件行为（一步了解）
 
-- **自动发现引擎**：`enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit(.exe)` → PATH。默认自动启动 `ctx-audit mcp --read-only`（stdio JSON-RPC MCP），把工具列表转换为 **DSH 原生 `ctx.tools` 定义**（`mcp__ctxaudit__<raw>`）；不再挂任何 `dsh-mcp-client` 行，避免出现重复工具。
-- **按会话选目标**：默认用当前会话的 `cwd`；用户可在输入框左侧的 **CTX-Audit 目标控件**选择任一已存在目录，或 `/ctx-audit target <path>`。选择保存在 `<DSH_HOME>/ctx-audit/scopes.json`；桥接层用该目录作为引擎进程 cwd，并把 `project_path` 固定在宿主侧（不向模型暴露该参数）。会话之间相互隔离。
-- **原生工具卡**：浏览器插件只注册 `tool.call.toolview`（默认面 31 张：28 高阶 + `read_file` / `list_files` / `finish_analysis`）、`settings.section`（**Settings → CTX-Audit** 状态/重连与工具清单）与 `conversation.input.left`（目标控件）。**没有** `main` 页面、**没有** `sidebar.panellist`、**没有** SPA/iframe/静态资源。
+- **自动发现引擎**：`enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit(.exe)` → PATH。默认自动启动 `ctx-audit mcp --read-only`（stdio JSON-RPC MCP），通过 `ctxAuditHost` 服务发布不可变工具代际；由 `presets/ctx-audit.patch.yml` 里的 **scoped companion `ctx-audit-tools` (`@local/dsh-ctx-audit/audit-tools`)** 在审计预设自己的 `ctx.tools` 作用域注册（`mcp__ctxaudit__<raw>`，普通/其他预设会话无 CTX 工具，子代理继承预设）；不再挂任何 `dsh-mcp-client` 行，避免重复工具。
+- **按会话选目标并沿父会话继承**：解析顺序是本会话显式覆盖 → `parentSession` 链上最近显式覆盖 → 本会话 `cwd` → `defaultTarget`/`workspace`/allowedRoot；可选 `allowedRoots` 限制所有来源（realpath 前缀边界），越界返回 403/命令拒绝。输入框左侧 **CTX-Audit 目标控件只在审计预设会话显示**（scope API `available:true`）；支持显式/继承状态、快速候选、收藏/最近（`<stateDir>/targets.json`，本机 owner 私有、有界）、目录元数据浏览（只列目录名/路径，不含文件内容）、实时路径校验（防抖）、跟随 cwd。选择保存在 `<DSH_HOME>/ctx-audit/scopes.json`；桥接层用有效目录作为引擎进程 cwd，并把 `project_path` 固定在宿主侧（不向模型暴露该参数）；子代理/PTC 沿用 `exec.agent` 解析；单会话覆盖不影响其他会话。
+- **原生专用工具卡与双语**：浏览器插件只注册 `tool.call.toolview`（31 张 keyed：coverage/triage、routes、candidate chains/dossier、PR gate、scan、slice、file/files、write、payload/generic 专用摘要，从 ≤2200 字符的 meta v2 画计数/表格/判决徽标，可展开原始输出）、`settings.section`（**Settings → CTX-Audit** 状态/重连、工具清单、预设内可见与 allowedRoots 提示）与 `conversation.input.left`（仅审计预设显示的目标控件）。全部英文+中文词典。**没有** `main` 页面、**没有** `sidebar.panellist`、**没有** SPA/iframe/静态资源。
 - **默认只读**：`readOnly: true` 时引擎以 `mcp --read-only` 运行且宿主不发布 `report_finding` / `finish_analysis`，共 **29 个只读原生工具**；`tools/pre-execute` 还有只读硬拒绝兜底。`readOnly: false` 时才发布 31 个，`writeApproval` 支持 `off | dangerous | all`（`ask` 走宿主审批）。
 - **`/ctx-audit` 命令**：`status` / `reload` / `tools [query]` / `target [path|auto]` / `call <tool> [jsonArgs]` / `help`。`/ctx-audit reload` 重新发现引擎并重连、重扫工具面。
-- **随包审计 skill**：`ctx-audit-auditor` 在 `dsh-ctx-audit/skills/` 随包分发并由 `ctx.skills` 运行时注册；`/ctx-audit status` 的 `skills` 字段确认。长方法论文档不塞进系统提示。
-- **系统提示**：通过 `ctx.systemPrompt` 注册一个简短 section（工具用法/目标绑定/只读策略），不把整个 skill 塞入提示词。
-- **仅 owner HTTP API**：`/ctx-audit/api/status`（GET）、`/ctx-audit/api/reload`（POST）、`/ctx-audit/api/scope?sessionId=…`（GET）、`/ctx-audit/api/scope/set` 与 `/ctx-audit/api/scope/clear`（POST）。路由 `auth:'required'`，peer 必须 `principal.kind==='owner'`（缺失 401，非 owner 403）。只返回状态/目录元数据，**不读文件内容**，没有 `/api/*`、`/ctx-audit-console/*` 或任何业务控制台接口。
+- **随包审计 skill**：`ctx-audit-auditor` 在 `dsh-ctx-audit/skills/` 随包分发，由 scoped companion 在审计预设作用域注册（不在全局注册）；`/ctx-audit status` 的 `skills` 字段确认。长方法论文档不塞进系统提示。
+- **系统提示**：companion 在审计预设作用域通过 `ctx.systemPrompt.section` 注册一个简短 section（工具用法/目标绑定/只读策略），不把整个 skill 塞入提示词。
+- **仅 owner HTTP API**：`/ctx-audit/api/status`（GET）、`/ctx-audit/api/reload`（POST）、`/ctx-audit/api/scope?sessionId=…`（GET）、`/ctx-audit/api/scope/set` 与 `/ctx-audit/api/scope/clear`（POST）、`/ctx-audit/api/fs/list?path=…`（GET，目录元数据，受 allowedRoots 约束）、`/ctx-audit/api/picker/prefs`（GET）、`/ctx-audit/api/picker/toggle`（POST，收藏/最近）、`/ctx-audit/api/target/validate`（POST，实时校验）。路由 `auth:'required'`，peer 必须 `principal.kind==='owner'`（缺失 401，非 owner 403）。只返回状态/目录元数据与路径校验，**不读文件内容**，没有 `/api/*`、`/ctx-audit-console/*` 或任何业务控制台接口。
 
 完整配置字段、工具面与卸载说明：[dsh-ctx-audit/README.md](../dsh-ctx-audit/README.md)。
 
@@ -46,11 +46,11 @@ cargo build --release
 ```bash
 cd dsh-ctx-audit
 npm run link-runtime          # 仅首次/本地测试：把 DSH 安装的 peer 包链接到 dsh-ctx-audit/node_modules（gitignored）
-npm test                      # node --test tests/*.test.js：43 项测试
+npm test                      # node --test tests/*.test.js：54 项测试
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>  # 用真实 DSH Config schema 验证两份 patch 与根 Config
 ```
 
-2026-12-27 本机（Windows、Node v24.14.0、DSH 0.3.0-rc.4）验证：**44/44 tests pass，0 fail，0 skipped**；真实 DSH schema 检查 **30 rows checked: 26 ok, 4 skipped, 0 failed**；临时 `DSH_HOME` 隔离执行安装脚本，`dsh --profile web --dump-config` 组合成功并确认 `ctx-audit` / `preset-ctx-audit`（且无 `ctx-audit-mcp`、无注册表覆盖）；随后在临时隔离 profile 真正启动一次 `dsh web --host 127.0.0.1 --port 0 --no-open`，DSH 启动成功、浏览器 module 清单包含 `@local/dsh-ctx-audit/client.js`，owner 会话的 `GET /ctx-audit/api/status` 返回如实未连接快照（临时环境无引擎二进制，`skills:['ctx-audit-auditor']`），无凭据 401 / 跨源 403；临时进程与目录已清理。未把插件装进用户当前运行的 web profile，也未重启 live DSH。未把插件装进用户当前运行的 web profile，也未重启 DSH。真实引擎二进制在当前环境不可用，端到端测试用编译的临时 Windows shim 驱动假 `ctx-audit` MCP 服务器，**不是**真实 Rust 引擎测量。
+2026-12-29 本机（Windows、Node v24.14.0、DSH 0.3.0-rc.4）验证：**54/54 tests pass，0 fail，0 skipped**；真实 DSH schema 检查 **31 rows checked: 26 ok, 5 skipped, 0 failed**（子路径 scoped companion 跳过）；在临时隔离 `DSH_HOME` 复制插件并真实启动 `dsh web --host 127.0.0.1 --port 0 --no-open` + 临时编译假 MCP shim：`--dump-config` 含 `ctx-audit`、`preset-ctx-audit` 及其插件子行 `ctx-audit-tools`（`@local/dsh-ctx-audit/audit-tools`）；owner `GET /ctx-audit/api/status` 返回 connected:true / toolCount:29 / skills:['ctx-audit-auditor']；boot HTML 包含 `@local/dsh-ctx-audit/client.js`；`/api/reload` 后仍 29；无凭据 401、跨源 403、错误方法 405、无效目录 400；`/api/fs/list`、`/api/picker/prefs`、`/api/picker/toggle`、`/api/target/validate` 均已在隔离环境走通。**真实 AgentPresetRegistry 隔离作用域实测**（临时 probe 不入仓）：用真实 `agents.create` + `agentPresets.mount` 创建 standard 与 ctx-audit 两个实时 Agent，读取各自真实工具层：standard 33 个工具无任何 CTX；ctx-audit 56 个工具含 29 个只读 `mcp__ctxaudit__*`；根 `ctx.tools` 仅 4 个内置 `team_task_*`；scope API 对 standard 返回 `available:false,presetId:'standard'`，对 ctx-audit 返回 `available:true,presetId:'ctx-audit'`；修改 scope/set 与收藏/最近在真实 DSH 成功。临时隔离进程已停止，未安装进用户当前运行的 live `web` profile（其插件仍 disabled），未启用/重装/重启 live DSH。真实 Rust 引擎二进制在本机仍不可用；端到端是编译的临时 Windows shim 驱动假 `ctx-audit` MCP 服务器，不是真实 Rust 引擎测量。
 
 ## 审计 skill
 

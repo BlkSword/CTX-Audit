@@ -3,10 +3,11 @@
  *
  * Unlike a plain MCP row, this host plugin owns the engine process: it discovers
  * a local ctx-audit binary, runs `ctx-audit mcp` over stdio, converts the
- * engine's tools into native DSH definitions on ctx.tools, and enforces the
- * conversation's target at the bridge. It also provides /ctx-audit, bundled
- * auditor skill, prompt section, Settings -> CTX-Audit page and a composer
- * target chip. No independent Web console exists.
+ * engine and publishes immutable tool generations to the scoped companion
+ * mounted by the CTX-Audit Auditor preset. It enforces conversation targets at
+ * the bridge and serves the owner-only Settings API. No independent Web console
+ * exists; tools, commands, skill and prompt are registered only by that
+ * preset-scoped companion (`audit-tools.js`).
  */
 import z from '@deepseek-ai/schemastery';
 import { homedir } from 'node:os';
@@ -16,14 +17,16 @@ import { SERVER_NAME_PATTERN, isWriteTool } from './tool-names.js';
 import { createToolFilter } from './tool-filter.js';
 import { createWritePolicy } from './tool-policy.js';
 import { ScopeStore, normalizeTarget } from './scope.js';
+import { createToolGeneration } from './hub.js';
+import { normalizeAllowedRoots, isTargetAllowed, resolveAuditTarget } from './target.js';
+import { TargetPickerPrefs } from './picker.js';
 import { buildToolDefinitions } from './tool-bridge.js';
 import { parseCtxAuditCommand, USAGE } from './command.js';
 import { buildPromptText } from './prompt.js';
-import { registerCtxSkills } from './skill.js';
 import { PACKAGE_NAME, VERSION, DEFAULT_SERVER_NAME } from './version.js';
 
 export const name = 'ctx-audit';
-export const inject = ['tools'];
+export const inject = [];
 export { VERSION, PACKAGE_NAME };
 
 /** Validated profile configuration (profile patch also carries the defaults). */
@@ -34,6 +37,8 @@ export const Config = z.object({
   workspace: z.string().default(''),
   /** Fallback target when a session has no cwd; relative to workspace. */
   defaultTarget: z.string().default(''),
+  /** Only directories inside these roots may be audited; empty = any existing directory (default). */
+  allowedRoots: z.array(z.string()).default([]),
   /** Extra quick-pick directories shown by the target picker (relative to workspace). */
   targets: z.array(z.string()).default([]),
   /** Tool namespace segment: mcp__<serverName>__<raw>. */
@@ -117,10 +122,16 @@ export async function apply(ctx, config, runtime = {}) {
   const writePolicy = createWritePolicy({ readOnly: config.readOnly, writeApproval: config.writeApproval });
   const disabledMatcher = createToolFilter(config.disabledTools);
   const normalizeCandidate = (value) => normalizeTarget(value, workspace);
+  const allowedRoots = normalizeAllowedRoots(config.allowedRoots, workspace);
   const configuredTargets = Array.from(new Set(
     [workspace, config.defaultTarget, ...(Array.isArray(config.targets) ? config.targets : [])]
-      .map((entry) => normalizeCandidate(entry)).filter(Boolean),
+      .map((entry) => normalizeCandidate(entry)).filter((target) => target && isTargetAllowed(target, allowedRoots)),
   ));
+  const generation = createToolGeneration();
+  const targetPicker = new TargetPickerPrefs(join(stateDir, 'targets.json'), configuredTargets);
+  const isAllowedTarget = (target) => isTargetAllowed(target, allowedRoots);
+  // Cordis service getters throw for undeclared optional services; read them defensively.
+  const getService = (serviceName) => { try { return typeof ctx.get === 'function' ? ctx.get(serviceName) : undefined; } catch { return undefined; } };
 
   let disposed = false;
   let pool = null;
@@ -133,18 +144,11 @@ export async function apply(ctx, config, runtime = {}) {
   let protocolVersion = null;
   let published = [];
   let syncPromise = null;
-  let commandDispose;
-  let promptDispose;
-  let skillsDispose;
   let skillNames = [];
-  const toolDisposers = new Map();
 
   function clearTools() {
-    for (const release of toolDisposers.values()) {
-      try { if (typeof release === 'function') release(); } catch (error) { warn(`ctx-audit: releasing tool failed: ${errorMessage(error)}`); }
-    }
-    toolDisposers.clear();
     published = [];
+    if (typeof generation !== 'undefined') generation.publish([]);
   }
 
   function statusSnapshot() {
@@ -163,6 +167,8 @@ export async function apply(ctx, config, runtime = {}) {
       },
       workspace,
       configuredTargets,
+      allowedRoots,
+      presetOnly: true,
       policy: { readOnly: config.readOnly, writeApproval: config.writeApproval, legacyTools: config.legacyTools, disabledTools: config.disabledTools, maxTools: config.maxTools },
       toolCount: published.length,
       tools: published.map((tool) => ({
@@ -182,17 +188,11 @@ export async function apply(ctx, config, runtime = {}) {
 
   function resolveTargetFromAgent(agent) {
     return (async () => {
-      const sessionId = typeof agent?.id === 'string' ? agent.id : (typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '');
-      const sessionCwd = typeof agent?.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
-      if (sessionId) {
-        const override = await scopeStore.forSession(sessionId);
-        if (override) return { sessionId, target: override, source: 'session', sessionCwd };
-      }
-      const cwd = normalizeTarget(sessionCwd);
-      if (cwd) return { sessionId, target: cwd, source: 'cwd', sessionCwd };
-      const fallback = normalizeTarget(config.defaultTarget, workspace) || normalizeTarget(workspace);
-      if (fallback) return { sessionId, target: fallback, source: config.defaultTarget ? 'defaultTarget' : 'workspace', sessionCwd };
-      return { sessionId, target: workspace, source: 'workspace', sessionCwd };
+      const id = agent?.id;
+      const sessionId = typeof id === 'string' ? id : (typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '');
+      const header = agent?.session?.header && typeof agent.session.header === 'object' ? agent.session.header : {};
+      const getHeader = (sid) => { try { const agents = getService('agents'); const found = agents?.get?.(sid); return found?.session?.header; } catch { return undefined; } };
+      return resolveAuditTarget({ sessionId, header, getHeader, forSession: (sid) => scopeStore.forSession(sid), isAllowed: isAllowedTarget, workspace, defaultTarget: config.defaultTarget, allowedRoots });
     })();
   }
 
@@ -202,6 +202,7 @@ export async function apply(ctx, config, runtime = {}) {
     if (config.readOnly && entry.isWrite) throw new Error(`CTX-Audit is in read-only mode; "${entry.publicName}" is not available.`);
     if (!pool || !connected) throw new Error('CTX-Audit engine is not connected. Run /ctx-audit reload or use Reconnect in Settings → CTX-Audit.');
     const resolved = await resolveTargetFromAgent(options.agent);
+    if (!resolved.target) throw new Error('CTX-Audit: ' + (resolved.reason || 'no allowed audit target directory'));
     const lease = await pool.acquire(resolved.target, { legacy: config.legacyTools });
     try {
       const input = { ...(args && typeof args === 'object' && !Array.isArray(args) ? args : {}), project_path: resolved.target };
@@ -266,16 +267,10 @@ export async function apply(ctx, config, runtime = {}) {
         if (disposed) { await nextPool.closeAll().catch(() => {}); return statusSnapshot(); }
         const bounded = choosePublished(built);
         clearTools();
-        try {
-          for (const tool of bounded) {
-            const release = ctx.tools.register(tool.definition);
-            toolDisposers.set(tool.publicName, release);
-          }
-        } catch (error) {
-          clearTools();
-          throw error;
-        }
         published = bounded;
+        // Tools are registered by the audit-preset companion, scoped to that
+        // preset revision. Publishing a new generation replaces them there.
+        generation.publish(bounded);
         connected = true;
         serverInfo = lease.session.serverInfo;
         protocolVersion = lease.session.protocolVersion;
@@ -337,6 +332,7 @@ export async function apply(ctx, config, runtime = {}) {
           const base = typeof agent?.session?.header?.cwd === 'string' ? agent.session.header.cwd : workspace;
           const target = normalizeTarget(isAbsolute(intent.target) ? intent.target : resolve(base, intent.target));
           if (!target) return { kind: 'error', text: `目标不是已存在目录: ${intent.target}` };
+          if (!isAllowedTarget(target)) return { kind: 'error', text: `目标不在 allowedRoots 允许范围内: ${target}` };
           await scopeStore.set(sessionId, target);
           return { kind: 'success', text: `本会话 CTX-Audit 目标已设为: ${target}` };
         }
@@ -364,35 +360,27 @@ export async function apply(ctx, config, runtime = {}) {
     }
   };
 
-  // Optional host services: the plugin still publishes tools without them.
-  ctx.inject(['commands'], (inner) => {
-    commandDispose?.();
-    commandDispose = inner.commands.register({
-      name: 'ctx-audit',
-      description: '检查本机 CTX-Audit 引擎、重新连接、列出工具、设置本次会话目标，或人工直接调用一个工具',
-      input: { hint: '[status|reload|tools [query]|target [path|auto]|call <tool> [jsonArgs]|help]' },
-      handler: commandHandler,
-    });
+  // Shared service consumed by the audit-preset scoped companion. Every tool,
+  // command and prompt section contribution is made by that companion on its
+  // own preset-scoped context; ordinary sessions cannot see them. Allocation of
+  // the settings-page raw tool list and command status uses the same snapshot.
+  const promptText = () => buildPromptText(statusSnapshot());
+  const hubService = Object.freeze({
+    subscribeTools: (listener) => generation.subscribe(listener),
+    getPromptText: promptText,
+    getOptions: () => Object.freeze({ promptSection: config.promptSection !== false, publishSkills: config.publishSkills !== false, commands: true }),
+    commandHandler: async (invocation) => {
+      const result = await commandHandler(invocation);
+      if (result.kind === 'success' && Array.isArray(result.attachments)) return result;
+      return result;
+    },
+    snapshot: statusSnapshot,
+    resolveTarget: resolveTargetFromAgent,
+    normalizeAllowed: isAllowedTarget,
+    status: { connected, get toolCount() { return published.length; }, get skillNames() { return skillNames; } },
   });
-  if (config.publishSkills) {
-    ctx.inject(['skills'], (inner) => {
-      skillsDispose?.();
-      const registration = registerCtxSkills(inner.skills, { log: info });
-      skillsDispose = registration.dispose;
-      skillNames = registration.names;
-    });
-  }
-  if (config.promptSection) {
-    ctx.inject(['systemPrompt'], (inner) => {
-      promptDispose?.();
-      promptDispose = inner.systemPrompt.section({
-        name: 'ctx-audit:tools',
-        order: inner.systemPrompt.getSectionOrder('MCP_SERVERS'),
-        interpolate: false,
-        text: () => buildPromptText(statusSnapshot()),
-      });
-    });
-  }
+  ctx.provide('ctxAuditHost', hubService);
+  skillNames = config.publishSkills !== false ? ['ctx-audit-auditor'] : [];
 
   // Settings page, composer target chip and reload status are served over the
   // host's existing authenticated WebServer; every route is owner-only.
@@ -423,16 +411,108 @@ export async function apply(ctx, config, runtime = {}) {
       req.resume?.();
       sendJson(res, 200, await synchronize('settings page'));
     });
+    const preferredTarget = (allow) => {
+      for (const value of [config.defaultTarget, workspace, ...allowedRoots]) {
+        const normalized = normalizeTarget(value, workspace);
+        if (normalized && allow(normalized)) return normalized;
+      }
+      return workspace;
+    };
+    const effectiveFor = (sessionId) => {
+      const agent = getService('agents')?.get?.(sessionId);
+      const header = agent?.session?.header;
+      return resolveTargetFromAgent({ id: sessionId, session: { header } });
+    };
+    // Native DSH preset attribution: only sessions actually composed under the
+    // ctx-audit preset see the target picker (and the scoped tools). Unknown
+    // (no live Agent/registry, e.g. unit tests) stays optimistic and reports null.
+    const auditPresetFor = async (sessionId) => {
+      const registry = getService('agentPresets');
+      const agent = getService('agents')?.get?.(sessionId);
+      if (!registry || !agent) return undefined;
+      try {
+        if (typeof registry.remoteComposedPreset === 'function') { const id = await registry.remoteComposedPreset(agent); if (typeof id === 'string') return id; }
+      } catch { /* fall back below */ }
+      try { if (typeof registry.presetForSession === 'function' && agent.session) { const id = registry.presetForSession(agent.session); if (typeof id === 'string') return id; } } catch { /* unknown */ }
+      return undefined;
+    };
     const scopeSnapshot = async (sessionId) => {
       const selected = sessionId ? await scopeStore.forSession(sessionId) : null;
+      const effective = sessionId ? await effectiveFor(sessionId) : null;
+      const presetId = sessionId ? await auditPresetFor(sessionId) : undefined;
       return {
         sessionId,
-        selected,
-        candidates: candidates(),
-        effectiveHint: selected || normalizeCandidate(config.defaultTarget) || normalizeTarget(workspace),
-        defaultCwd: normalizeTarget(workspace),
+        available: presetId === undefined ? null : presetId === 'ctx-audit' || presetId === 'preset-ctx-audit',
+        presetId: presetId ?? null,
+        selected: selected && isAllowedTarget(selected) ? selected : null,
+        effective: effective?.target ?? null,
+        effectiveSource: effective?.source ?? null,
+        inheritedFrom: effective && effective.source === 'inherited' ? effective.viaSessionId : null,
+        inherited: effective?.source === 'inherited',
+        candidates: candidates().filter((candidate) => isAllowedTarget(candidate.path)),
+        defaultCwd: effective?.sessionCwd && isAllowedTarget(effective.sessionCwd) ? effective.sessionCwd : null,
+        defaultCwdRaw: effective?.sessionCwd ?? null,
+        allowedRoots,
+        restriction: allowedRoots.length > 0 ? { kind: 'allowedRoots', roots: allowedRoots } : { kind: 'anyExistingDirectory' },
+        effectiveHint: effective?.target || selected || preferredTarget(isAllowedTarget),
+        effectiveReason: effective?.reason ?? null,
+        viaSessionId: effective?.viaSessionId ?? null,
       };
     };
+    // Target-picker directory browsing. Metadata only: directory names, never
+    // file contents. Any existing directory is browsable for owner; the target
+    // itself must still satisfy allowedRoots when set.
+    const browseDirectory = async (rawPath) => {
+      const normalized = normalizeTarget(rawPath || workspace, workspace);
+      if (!normalized) return { ok: false, status: 400, error: 'not an existing directory: ' + rawPath };
+      if (!isAllowedTarget(normalized)) return { ok: false, status: 403, error: 'directory is outside allowedRoots' };
+      try {
+        const fs = await import('node:fs/promises');
+        const path = await import('node:path');
+        const entries = await fs.readdir(normalized, { withFileTypes: true });
+        const dirs = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          const child = path.join(normalized, entry.name);
+          try { const st = await fs.stat(child); if (!st.isDirectory()) continue; } catch { continue; }
+          dirs.push({ name: entry.name, path: child, allowed: isAllowedTarget(child), anchor: false, favorite: false, recent: false });
+          if (dirs.length >= 120) break;
+        }
+        dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+        for (const entry of dirs) {
+          const real = normalizeTarget(entry.path);
+          if (real) { entry.anchor = targetPicker.isAnchor(real); entry.favorite = targetPicker.isFavorite(real); entry.recent = targetPicker.isRecent(real); }
+        }
+        return { ok: true, status: 200, directory: normalized, parent: (() => { const parent = path.dirname(normalized); return parent !== normalized && isAllowedTarget(parent) ? parent : null; })(), dirs };
+      } catch (error) { return { ok: false, status: 500, error: errorMessage(error) }; }
+    };
+    route('/ctx-audit/api/fs/list', 'GET', async (req, res) => {
+      req.resume?.();
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      const result = await browseDirectory(url.searchParams.get('path') ?? workspace);
+      sendJson(res, result.status, result.ok ? result : { ok: false, error: result.error });
+    });
+    route('/ctx-audit/api/picker/prefs', 'GET', async (req, res) => {
+      req.resume?.();
+      sendJson(res, 200, { ok: true, snapshot: await targetPicker.snapshot() });
+    });
+    route('/ctx-audit/api/picker/toggle', 'POST', async (req, res) => {
+      let body; try { body = await readJsonBody(req); } catch (error) { sendJson(res, 400, { ok: false, error: errorMessage(error) }); return; }
+      const target = typeof body.target === 'string' ? normalizeTarget(body.target, workspace) : null;
+      if (!target) { sendJson(res, 400, { ok: false, error: 'target is not an existing directory' }); return; }
+      if (body.kind !== 'favorite' && body.kind !== 'recent') { sendJson(res, 400, { ok: false, error: 'kind must be favorite or recent' }); return; }
+      const snapshot = await targetPicker.toggle(body.kind, target);
+      sendJson(res, 200, { ok: true, snapshot });
+    });
+    route('/ctx-audit/api/target/validate', 'POST', async (req, res) => {
+      let body; try { body = await readJsonBody(req); } catch (error) { sendJson(res, 400, { ok: false, error: errorMessage(error) }); return; }
+      const base = typeof body.base === 'string' && body.base.length > 0 ? body.base : workspace;
+      const raw = typeof body.target === 'string' ? body.target.trim() : '';
+      const normalized = raw.length > 0 ? normalizeTarget(isAbsolute(raw) ? raw : resolve(base, raw)) : null;
+      if (!normalized) { sendJson(res, 200, { ok: true, valid: false, normalized: null, error: 'not an existing directory' }); return; }
+      const allowed = isAllowedTarget(normalized);
+      sendJson(res, 200, { ok: true, valid: allowed, normalized, allowed, ...(allowed ? {} : { error: 'outside allowedRoots' }) });
+    });
     route('/ctx-audit/api/scope', 'GET', async (req, res) => {
       req.resume?.();
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -448,7 +528,9 @@ export async function apply(ctx, config, runtime = {}) {
       if (!sessionId || !target) { sendJson(res, 400, { ok: false, error: 'sessionId and target are required' }); return; }
       const normalized = normalizeTarget(isAbsolute(target) ? target : resolve(workspace, target));
       if (!normalized) { sendJson(res, 400, { ok: false, error: `target is not an existing directory: ${target}` }); return; }
+      if (!isAllowedTarget(normalized)) { sendJson(res, 403, { ok: false, error: `target is outside the configured allowedRoots: ${normalized}` }); return; }
       await scopeStore.set(sessionId, normalized);
+      await targetPicker.recordRecent(normalized);
       sendJson(res, 200, { ok: true, snapshot: await scopeSnapshot(sessionId) });
     });
     route('/ctx-audit/api/scope/clear', 'POST', async (req, res) => {
@@ -488,10 +570,7 @@ export async function apply(ctx, config, runtime = {}) {
   ctx.effect(() => () => {
     disposed = true;
     clearTools();
-    for (const release of [commandDispose, promptDispose, skillsDispose]) {
-      try { release?.(); } catch (error) { warn(`ctx-audit: release failed: ${errorMessage(error)}`); }
-    }
-    commandDispose = undefined; promptDispose = undefined; skillsDispose = undefined; skillNames = [];
+    skillNames = [];
     const current = pool; pool = null; connected = false;
     return current ? current.closeAll() : undefined;
   }, 'dsh-ctx-audit: lifecycle');

@@ -39,15 +39,26 @@ test('real spawned engine: autoStart publishes 29 readOnly tools, target switch 
   const record = join(tmp, 'calls.jsonl'); process.env.FAKE_ENGINE_RECORD = record; process.env.CTX_TEST_NODE = process.execPath; process.env.CTX_TEST_FIXTURE = fixture;
   t.after(() => { delete process.env.FAKE_ENGINE_RECORD; delete process.env.CTX_TEST_NODE; delete process.env.CTX_TEST_FIXTURE; });
   const host = await import(pathToFileURL(join(root, 'lib', 'index.js')).href);
-  const tools = new Map(); const routes = []; const logs = []; let lifecycle;
+  const tools = new Map(); const routes = []; const logs = []; let lifecycle; let publishedHub = null; let companionLifecycle;
+  const scopedTools = { register(def) { assert.equal(tools.has(def.name), false, 'duplicate ' + def.name); tools.set(def.name, def); return () => tools.delete(def.name); } };
   const ctx = {
     logger: { info: (m) => logs.push(m), warn: (m) => logs.push('W:' + m), error() {} },
-    tools: { register(def) { assert.equal(tools.has(def.name), false, 'duplicate ' + def.name); tools.set(def.name, def); return () => tools.delete(def.name); } },
+    // Host no longer registers tools: the preset companion does, from ctxAuditHost.
+    tools: { register() { throw new Error('host must not register native tools globally'); } },
+    provide(name, value) { if (name !== 'ctxAuditHost') throw new Error('unexpected provide ' + name); publishedHub = value; return () => { publishedHub = null; }; },
     effect(fn) { const d = fn(); if (typeof d === 'function') lifecycle = d; return d; }, on() { return () => {}; }, inject(deps, fn) { fn(ctx); },
-    commands: { register() { return () => {}; } }, systemPrompt: { getSectionOrder: () => 1, section() { return () => {}; } }, skills: { register() { return () => {}; } }, webServer: { register(route) { routes.push(route); return () => {}; } },
+    commands: { register() { throw new Error('host must not register /ctx-audit globally'); } }, systemPrompt: { getSectionOrder: () => 1, section() { throw new Error('host must not register prompt globally'); } }, skills: { register() { throw new Error('host must not register skill globally'); } }, webServer: { register(route) { routes.push(route); return () => {}; } },
+  };
+  const companion = await import(pathToFileURL(join(root, 'lib', 'audit-tools.js')).href);
+  const mountScopedCompanion = () => {
+    const releases = [];
+    const scopedCtx = { ctxAuditHost: publishedHub, logger: ctx.logger, tools: scopedTools, effect(fn) { const d = fn(); if (typeof d === 'function') releases.push(d); return d; }, inject(deps, fn) { fn(scopedCtx); }, commands: { register() { return () => {}; } }, systemPrompt: { getSectionOrder: () => 1, section() { return () => {}; } }, skills: { register() { return () => {}; } } };
+    companion.apply(scopedCtx); return () => { while (releases.length > 0) { const release = releases.pop(); try { release?.(); } catch {} } };
   };
   const config = host.Config({ enginePath: exe, workspace: ws, stateDir: join(tmp, 'state'), readOnly: true });
   await host.apply(ctx, config);
+  assert.ok(publishedHub, 'host provides ctxAuditHost');
+  companionLifecycle = mountScopedCompanion();
   try {
     assert.equal(tools.size, 29, 'real spawn readOnly tools: ' + logs.join(' | ')); assert.equal(tools.has('mcp__ctxaudit__report_finding'), false);
     const tool = tools.get('mcp__ctxaudit__coverage_summary'); const agent = { id: 'real-session', session: { header: { cwd: ws } } };
@@ -71,6 +82,7 @@ test('real spawned engine: autoStart publishes 29 readOnly tools, target switch 
     assert.equal(status, 200); assert.equal(JSON.parse(out).toolCount, 29); assert.equal(tools.size, 29);
     const value2 = await tools.get('mcp__ctxaudit__slice_backward').execute({ file: 'src/X.java', line: 5 }, { agent, signal: undefined }); assert.match(value2.text, /slice_backward fake result/);
     // Calls dispatched through remaining routes. Cleanup closes tool registrations and child processes.
+    companionLifecycle(); companionLifecycle = undefined; assert.equal(tools.size, 0, 'scoped companion disposal withdraws tools');
     lifecycle(); await new Promise(r => setTimeout(r, 200)); lifecycle(); assert.equal(tools.size, 0);
-  } finally { lifecycle?.(); }
+  } finally { companionLifecycle?.(); lifecycle?.(); }
 });

@@ -129,13 +129,43 @@ function firstTextBlock(value) {
   return typeof value?.text === 'string' ? value.text : '';
 }
 
+const META_KINDS = Object.freeze({
+  coverage_summary: 'coverage', coverage_triage: 'triage', audit_brief: 'coverage', audit_workflow: 'coverage', autopilot: 'coverage',
+  get_project_routes: 'routes', explain_route: 'route', assert_verdict: 'assert', get_framework_context: 'routes',
+  candidate_chains: 'chains', chain_dossier: 'dossier', assert_chain_step: 'assert', trace_vulnerability_chain: 'chains',
+  pr_drift_gate: 'gate', drift_signals: 'drift', scan_code: 'scan', template_sinks: 'scan', authz_candidates: 'scan',
+  slice_backward: 'slice', slice_between: 'slice', can_reach: 'slice', trace_params: 'slice',
+  payload_viability: 'payload', verify_payload: 'payload', poc_package: 'payload', harness_skeleton: 'payload',
+  read_file: 'file', list_files: 'files', report_finding: 'write', finish_analysis: 'write',
+  get_project_index: 'index', get_symbol_definition: 'symbol', get_symbol_references: 'symbol', get_call_hierarchy: 'slice', get_dataflow_path: 'slice', get_incremental_status: 'index', get_security_baseline: 'coverage',
+});
+export function presentationKind(rawName) { return META_KINDS[String(rawName ?? '')] ?? 'generic'; }
+const textArg = (args, key, max = 160) => boundedString(args && typeof args === 'object' ? args[key] : undefined, max);
+const num = (value, max = 1e12) => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(max, Math.floor(value))) : undefined;
+const capString = (v, max) => boundedString(v, max);
+function compactMetrics(entries, max = 8) {
+  const out = [];
+  for (const [label, raw] of entries) {
+    if (out.length >= max) break;
+    const value = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1e12, Math.round(raw))) : (typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 80) : undefined);
+    if (value !== undefined) out.push([String(label).slice(0, 40), value]);
+  }
+  return out;
+}
+function verdictCounts(obj, max = 8) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return [];
+  return Object.entries(obj).filter(([, v]) => typeof v === 'number' && Number.isFinite(v)).slice(0, max).map(([k, v]) => [k.slice(0, 42), Math.max(0, Math.floor(v))]);
+}
+
 /**
- * Project a CTX engine result into a small, replay-stable tool/result.meta for
- * the browser card. Never copies code bodies or evidence text, only bounded UI
- * facts: headline, uncertainty level, a few counts and tier name.
+ * Project one CTX engine result into a bounded, replay-stable tool/result.meta
+ * for the browser's specialized cards. Copy only counts, short identifiers and
+ * bounded preview rows — never code bodies, evidence prose, secrets or raw
+ * args. The raw result stays in the persisted content; this is presentation.
  */
-export function buildPresentationMeta(rawName, value) {
-  const meta = { v: 1, tool: typeof rawName === 'string' ? rawName : String(rawName ?? ''), ok: value?.isError !== true };
+export function buildPresentationMeta(rawName, value, args) {
+  const name = typeof rawName === 'string' ? rawName : String(rawName ?? '');
+  const meta = { v: 2, tool: name, kind: presentationKind(name), ok: value?.isError !== true };
   try {
     const first = firstTextBlock(value);
     const firstLine = first.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0);
@@ -145,33 +175,100 @@ export function buildPresentationMeta(rawName, value) {
       for (let i = value.blocks.length - 1; i >= 0; i -= 1) {
         const block = value.blocks[i];
         const parsed = block && block.type === 'text' ? parseJsonText(block.text) : undefined;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          if (parsed.data !== undefined || parsed.provenance !== undefined || parsed.uncertainty !== undefined) { payload = parsed; break; }
-        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.data !== undefined || parsed.provenance !== undefined || parsed.uncertainty !== undefined)) { payload = parsed; break; }
       }
     }
-    if (!payload) {
-      const inline = parseJsonText(typeof value?.text === 'string' ? value.text : '');
-      if (inline && typeof inline === 'object' && !Array.isArray(inline)) payload = inline;
+    if (!payload) { const inline = parseJsonText(typeof value?.text === 'string' ? value.text : ''); if (inline && typeof inline === 'object' && !Array.isArray(inline)) payload = inline; }
+    const fileArg = textArg(args, 'file_path') ?? textArg(args, 'file');
+    const pathArg = textArg(args, 'path');
+    if (fileArg) meta.path = fileArg;
+    if (pathArg) meta.dir = pathArg;
+    if (meta.kind === 'file') {
+      const content = first;
+      const slices = content.match(/内容:\n([\s\S]*)$/);
+      meta.lines = Math.min(100000, (slices ? slices[1] : content).split(/\r?\n/).length);
+      meta.lineStart = num(args?.start_line, 1e8); meta.lineEnd = num(args?.end_line, 1e8);
+      return meta;
     }
-    if (payload && typeof payload === 'object') {
-      const uncertainty = payload.uncertainty;
-      if (uncertainty && typeof uncertainty.level === 'string') meta.level = boundedString(uncertainty.level, 16);
-      const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : payload;
+    if (meta.kind === 'files') {
+      if (pathArg) meta.path = pathArg;
+      meta.entries = Math.min(5000, first.split(/\r?\n/).filter((line) => /^\[(FILE|DIR|OTHER)\]|^\s*\S/.test(line) && line.trim().length > 0).length);
+      return meta;
+    }
+    if (meta.kind === 'write') return meta;
+    if (!payload || typeof payload !== 'object') return meta;
+    const uncertainty = payload.uncertainty;
+    if (uncertainty && typeof uncertainty.level === 'string') meta.level = boundedString(uncertainty.level, 16);
+    if (Array.isArray(payload.provenance)) meta.sources = Math.min(payload.provenance.length, 999);
+    const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : payload;
+    if (typeof data.total === 'number' && Number.isFinite(data.total)) meta.total = Math.max(0, Math.min(1e12, Math.floor(data.total)));
+    if (meta.count === undefined) for (const list of [data.items, data.routes, data.chains, data.findings, data.endpoints]) if (Array.isArray(list)) { meta.count = Math.min(list.length, 1e9); break; }
+    if (typeof payload.data?.files_indexed === 'number' && Number.isFinite(payload.data.files_indexed)) meta.files = Math.max(0, Math.min(1e12, Math.floor(payload.data.files_indexed)));
+    const cov = data.coverage && typeof data.coverage === 'object' && !Array.isArray(data.coverage) ? data.coverage : undefined;
+    let metrics = [];
+    const rows = [];
+    if (meta.kind === 'coverage' || meta.kind === 'triage' || meta.kind === 'routes') {
+      if (cov) metrics = compactMetrics([
+        ['method routes', num(cov.method_routes)], ['uncovered', num(cov.uncovered)], ['covered', num(cov.covered_method_routes ?? cov.covered)], ['annotated', num(cov.annotation_covered)],
+        ['unmodelled files', num(cov.unmodelled_route_files)], ['dynamic', num(cov.dynamic_endpoint_registrations)],
+      ]);
+      if (num(data.files_indexed) !== undefined) meta.files = num(data.files_indexed);
+      if (num(data.worklist_size) !== undefined) metrics.push(['worklist', num(data.worklist_size)]);
+      if (Array.isArray(data.blindness)) meta.blind = data.blindness.slice(0, 6).map((v) => String(v).slice(0, 48));
+      if (data.total_hits && typeof data.total_hits === 'object' && !Array.isArray(data.total_hits)) metrics.push(['total routes', num(data.total_hits.routes)], ['method routes', num(data.total_hits.method_routes)], ['class declarations', num(data.total_hits.class_declarations)]);
+
+      if (data.route_extraction) metrics.push(['extraction', String(data.route_extraction).slice(0, 40)]);
+      const list = Array.isArray(data.items) ? data.items : Array.isArray(data.routes) ? data.routes : undefined;
+      if (list) { meta.count = list.length; for (const item of list.slice(0, 5)) if (item && typeof item === 'object') rows.push({ route: boundedString(item.route ?? item.file, 90), method: boundedString(item.http_method ?? item.method, 10), verdict: boundedString(item.verdict ?? item.global_coverage, 30), score: num(item.score, 1e6), file: boundedString(item.file, 80), line: num(item.line, 1e8) }); }
+      if (num(data.total) !== undefined) { meta.total = num(data.total); metrics.push(['total', num(data.total)]); }
+      if (num(data.returned) !== undefined) metrics.push(['returned', num(data.returned)]);
+      if (data.tier && typeof data.tier === 'string') meta.tier = boundedString(data.tier, 24);
+      if (data.by_verdict || (cov && cov.by_verdict)) meta.verdicts = verdictCounts(data.by_verdict ?? cov.by_verdict, 8);
+    } else if (meta.kind === 'route' || meta.kind === 'assert') {
+      if (data.route) metrics.push(['route', String(data.route).slice(0, 80)]); if (data.method) metrics.push(['method', String(data.method).slice(0, 12)]); if (data.verdict) metrics.push(['verdict', String(data.verdict).slice(0, 30)]); if (data.asserted_verdict) metrics.push(['asserted', String(data.asserted_verdict).slice(0, 30)]); if (data.pass !== undefined) metrics.push(['pass', data.pass ? 'yes' : 'no']); if (data.file) metrics.push(['file', String(data.file).slice(0, 100)]);
+      if (Array.isArray(data.protected_by)) rows.push({ reason: boundedString(data.protected_by.join(' · '), 120) });
+    } else if (meta.kind === 'chains' || meta.kind === 'dossier') {
+      const chains = Array.isArray(data.chains) ? data.chains : (data.chain && typeof data.chain === 'object' ? [data.chain] : (typeof data.chain_id === 'string' ? [data] : []));
+      if (data.funnel && typeof data.funnel === 'object' && data.funnel.by_tier) meta.tiers = verdictCounts(data.funnel.by_tier, 4);
+      if (num(data.files_indexed) !== undefined) meta.files = num(data.files_indexed);
+      if (Array.isArray(chains)) { meta.count = chains.length; for (const chain of chains.slice(0, 5)) { const c = chain && typeof chain === 'object' ? chain : {}; const sink = c.sink && typeof c.sink === 'object' ? c.sink : {}; rows.push({ id: boundedString(c.chain_id ?? c.id, 60), sink: boundedString(sink.kind ?? sink.file ?? c.sink, 70), tier: boundedString(c.evidence?.tier ?? c.tier, 24), steps: num(c.steps_total ?? c.steps?.length, 1e5), confirms: c.confirmed_by_engine === true ? 1 : 0 }); } }
+      if (rows.length === 1) { const one = chains[0]; const ev = one?.evidence || {}; meta.tier = boundedString(ev.tier ?? one?.tier, 24); if (ev.confirmed_by_engine !== undefined) meta.confirmed = ev.confirmed_by_engine === true; if (Array.isArray(ev.blocking_guards)) metrics.push(['blocking guards', num(ev.blocking_guards.length)]); if (Array.isArray(ev.direct_guards)) metrics.push(['direct guards', num(ev.direct_guards.length)]); if (Array.isArray(one?.steps)) metrics.push(['steps', num(one.steps.length)]); if (ev.entry_auth) metrics.push(['entry auth', String(ev.entry_auth).slice(0, 30)]); }
+      if (meta.kind === 'chains') { if (num(data.funnel?.returned) !== undefined) meta.total = num(data.funnel.returned); if (Array.isArray(data.confirmation_summary?.chains)) metrics.push(['reviewed', num(data.confirmation_summary.chains.length)]); }
+    } else if (meta.kind === 'gate') {
+      const gate = data.summary && typeof data.summary === 'object' ? data.summary : data;
+      if (num(gate.blocks) !== undefined) meta.blocks = num(gate.blocks); if (num(gate.warns) !== undefined) meta.warns = num(gate.warns); if (num(gate.infos) !== undefined) meta.infos = num(gate.infos); if (num(gate.waived) !== undefined) meta.waived = num(gate.waived);
+      if (num(gate.exit_code) !== undefined) meta.exitCode = num(gate.exit_code);
+      meta.decision = (num(gate.blocks) ?? 0) > 0 ? 'block' : 'pass';
+      if (Array.isArray(data.verdicts)) { meta.count = data.verdicts.length; for (const v of data.verdicts.slice(0, 6)) rows.push({ severity: boundedString(v.severity, 16), kind: boundedString(v.kind, 40), route: boundedString(v.route ?? v.file, 90) }); }
+      if (data.required_checks) {}
+    } else if (meta.kind === 'scan' || meta.kind === 'drift') {
+      for (const key of ['total', 'after_severity_filter', 'returned', 'preview_limit', 'previewed', 'taint_confirmed']) { const n = num(data[key]); if (n !== undefined) metrics.push([key.replace(/_/g, ' '), n]); }
+      if (meta.kind === 'scan') { if (num(data.total) !== undefined) meta.total = num(data.total); if (num(data.returned) !== undefined) meta.count = num(data.returned); meta.severities = verdictCounts(data.by_severity, 6); meta.types = verdictCounts(data.by_type, 6); const list = Array.isArray(data.findings) ? data.findings : []; for (const f of list.slice(0, 5)) rows.push({ severity: boundedString(f.severity, 16), vuln_type: boundedString(f.vuln_type ?? f.type, 38), rule: boundedString(f.rule, 32), file: boundedString(f.file ?? f.file_path, 80), line: num(f.line ?? f.line_start, 1e8), confirmed: f.taint_confirmed === true ? 1 : 0 }); }
+      else if (data.counts && typeof data.counts === 'object') { meta.tiers = null; meta.counts = verdictCounts(data.counts, 6); }
+      if (data.by_verdict) meta.verdicts = verdictCounts(data.by_verdict, 8);
+      if (Array.isArray(data.items)) meta.count = Math.min(data.items.length, 9999);
+    } else if (meta.kind === 'slice') {
       if (typeof data.tier === 'string') meta.tier = boundedString(data.tier, 24);
-      if (typeof data.files_indexed === 'number' && Number.isFinite(data.files_indexed)) meta.files = Math.max(0, Math.floor(data.files_indexed));
-      if (typeof data.total === 'number' && Number.isFinite(data.total)) meta.total = Math.max(0, Math.floor(data.total));
-      const arrays = [data.items, data.routes, data.chains, data.endpoints, data.leads];
-      for (const value of arrays) if (Array.isArray(value) && meta.count === undefined) meta.count = value.length;
-      if (Array.isArray(payload.provenance)) meta.sources = Math.min(payload.provenance.length, 999);
+      if (data.file) meta.path = boundedString(data.file, 160); if (data.symbol || data.function) meta.symbol = boundedString(data.symbol ?? data.function, 80);
+      if (data.window && typeof data.window === 'object') { meta.lineStart = num(data.window.start_line, 1e8); meta.lineEnd = num(data.window.end_line, 1e8); } if (data.line) meta.line = num(data.line, 1e8);
+      if (Array.isArray(data.snippets)) metrics.push(['snippets', num(data.snippets.length)]); if (Array.isArray(data.reachability?.path ?? data.path)) metrics.push(['path nodes', num((data.reachability?.path ?? data.path).length)]);
+      if (num(data.steps) !== undefined) metrics.push(['steps', num(data.steps)]); if (num(data.lines) !== undefined) meta.lines = num(data.lines);
+      if (data.decision_facts) metrics.push(['decision facts', 'included']);
+    } else {
+      for (const key of ['files_indexed', 'symbols', 'total', 'returned', 'count', 'candidates', 'blocking', 'confirmed', 'truncated_at_limit']) { const n = num(data[key]); if (n !== undefined) metrics.push([key.replace(/_/g, ' '), n]); }
+      if (num(data.files_indexed) !== undefined) meta.files = num(data.files_indexed);
+      if (Array.isArray(data.items)) meta.count = Math.min(data.items.length, 9999);
+      if (data.tier && typeof data.tier === 'string') meta.tier = boundedString(data.tier, 24);
+      if (data.verdict && typeof data.verdict === 'object') metrics.push(...compactMetrics(Object.entries(data.verdict).filter(([, v]) => typeof v === 'number' || typeof v === 'string').slice(0, 4), 4));
     }
-    if (JSON.stringify(meta).length > 1500) {
-      delete meta.headline;
-      delete meta.tier;
-      delete meta.level;
+    if (metrics.length > 0) meta.metrics = metrics.slice(0, 8);
+    if (rows.length > 0) meta.rows = rows.slice(0, 6);
+    if (JSON.stringify(meta).length > 2200) {
+      delete meta.headline; delete meta.rows; delete meta.types; delete meta.sources; delete meta.metrics;
+      if (JSON.stringify(meta).length > 2200) { delete meta.tiers; delete meta.verdicts; delete meta.severities; delete meta.blind; }
     }
   } catch {
-    return { v: 1, tool: typeof rawName === 'string' ? rawName : '', ok: value?.isError !== true };
+    return { v: 2, tool: name, kind: presentationKind(name), ok: value?.isError !== true };
   }
   return meta;
 }
@@ -236,7 +333,7 @@ export function buildToolDefinitions(options) {
       output: {
         schema: CALL_RESULT_OUTPUT_SCHEMA,
         render: (_args, value) => renderCallResult(value, maxResultChars),
-        presentationMeta: (_args, value) => buildPresentationMeta(tool.name, value),
+        presentationMeta: (args, value) => buildPresentationMeta(tool.name, value, args),
       },
       timeoutMs: toolCallTimeoutMs,
       isConcurrencySafe: () => readOnly,

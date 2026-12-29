@@ -121,7 +121,7 @@ CTX-Audit 是**事实引擎**，不是漏洞扫描器：
 
 ### 10. DSH 原生适配插件
 
-`dsh-ctx-audit/` 是独立的 DSH 插件包 `@local/dsh-ctx-audit`；独立 `console/` 应用不再存在，DSH 中也没有控制台页面。插件自己发现并启动本机 `ctx-audit mcp` 引擎，把工具列表转换为 **DSH 原生 `ctx.tools` 定义**（`mcp__ctxaudit__*`，默认 29 个只读工具），并提供：
+`dsh-ctx-audit/` 是独立的 DSH 插件包 `@local/dsh-ctx-audit`；独立 `console/` 应用不再存在，DSH 中也没有控制台页面。宿主插件自己发现并启动本机 `ctx-audit mcp` 引擎；**只有审计预设内的 scoped companion 才把工具列表注册为 DSH 原生 `ctx.tools` 定义**（`mcp__ctxaudit__*`，默认 29 个只读工具，普通/其他预设会话看不到），并提供：
 
 - 审计预设 `ctx-audit` 与随包 `ctx-audit-auditor` skill；
 - `/ctx-audit` 命令（`status | reload | tools | target | call | help`）；
@@ -149,7 +149,7 @@ cargo build --release
 
 ### 审计 Agent（DSH 原生插件 + skill + MCP）
 
-需要会读证据、做判定的 Agent 时，把 CTX-Audit 作为 **DSH 原生插件**装进一个已有的 DSH profile（默认 `web`）——它带来审计预设 `CTX-Audit Auditor`、随包 `ctx-audit-auditor` skill、会话内原生 `mcp__ctxaudit__*` 工具（默认 29 个只读）与 31 张工具卡：
+需要会读证据、做判定的 Agent 时，把 CTX-Audit 作为 **DSH 原生插件**装进一个已有的 DSH profile（默认 `web`）——它带来可选审计预设 `CTX-Audit Auditor`、其中才可见的随包 `ctx-audit-auditor` skill 与原生 `mcp__ctxaudit__*` 工具（默认 29 个只读）及 31 张专用工具卡：
 
 ```bash
 cargo build --release                        # 引擎
@@ -159,12 +159,12 @@ cargo build --release                        # 引擎
 # Settings → CTX-Audit 查看引擎状态；输入框的目标控件按会话选择审计目录
 ```
 
-- 插件**自己发现**引擎：配置 `enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 其工作区下 Cargo `target/{release,fast,debug}/ctx-audit(.exe)` → PATH；在选中的目录里启动 `ctx-audit mcp --read-only`（stdio JSON-RPC），将引擎工具原生注册到 `ctx.tools`。**不再**另挂 `dsh-mcp-client` 行，避免重复工具面。
-- **目标按会话绑定**：默认是本次会话的 cwd；输入框左侧的 CTX-Audit 控件或 `/ctx-audit target <path>` 可为该会话存储一个已存在目录覆盖。桥接层用该目录作为引擎 cwd，`project_path` 由宿主侧自动设置、不暴露给模型；`/ctx-audit target auto` 清除覆盖。
+- 插件**自己发现**引擎：配置 `enginePath` → `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 其工作区下 Cargo `target/{release,fast,debug}/ctx-audit(.exe)` → PATH；在选中的目录里启动 `ctx-audit mcp --read-only`（stdio JSON-RPC）；工具由审计预设内的 scoped companion 注册到该预设自己的 `ctx.tools` 作用域，普通会话看不到。**不再**另挂 `dsh-mcp-client` 行，避免重复工具面。
+- **目标按会话绑定并沿父会话继承**：默认是本次会话的 cwd；输入框左侧的 CTX-Audit 控件（仅审计预设会话）或 `/ctx-audit target <path>` 可为该会话存储一个已存在目录覆盖。子代理与后代优先继承 `parentSession` 链上最近的显式覆盖；桥接层用有效目录作为引擎 cwd，`project_path` 由宿主侧自动设置、不暴露给模型；`/ctx-audit target auto` 清除覆盖。`allowedRoots` 可限制允许的目录根，越界选择被拒绝。目标控件支持快速候选、收藏/最近、目录浏览、实时校验与恢复 cwd；只列目录元数据，不读文件内容。
 - **默认只读**：引擎以 `mcp --read-only` 启动且宿主不发布 `report_finding` / `finish_analysis`，即 **29 个只读原生工具**；配置 `readOnly: false` 才发布 31 个，`writeApproval` 支持 `off | dangerous | all`。
-- 随包 **skill `ctx-audit-auditor`** 由插件自己在 `ctx.skills` 注册（不再安装第二份全局 skill）；预设 persona 第一条动作就是加载它。
-- 会话中可用 `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help`；`/ctx-audit reload` 重新发现并重连引擎、重扫工具面。
-- 没有独立 Web 控制台、没有第二套宿主框架、不需要构建 SPA。细节见 [harness/README.md](harness/README.md) 与 [插件 README](dsh-ctx-audit/README.md)。
+- 随包 **skill `ctx-audit-auditor`** 与 `/ctx-audit` 命令、系统提示 section 由 scoped companion 在审计预设作用域注册（不再注册第二份全局 skill）；预设 persona 第一条动作就是加载它。
+- 审计预设会话中可用 `/ctx-audit status` / `reload` / `tools` / `call <tool> [json]` / `help`；`/ctx-audit reload` 重新发现并重连引擎、重扫工具面并替换 scoped 工具代际。
+- 没有独立 Web 控制台、没有第二套宿主框架、不需要构建 SPA。细节见 [harness/README.md](harness/README.md) 与 [插件 README](dsh-ctx-audit/README.md)。2026-12-29 当前机器 live `web` profile 的插件保持停用，本轮只在临时隔离 `DSH_HOME` 与假 MCP 引擎验证；未重新启用/安装/重启 live DSH。
 
 ### 常用命令
 
@@ -492,8 +492,9 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 
 | 项目 | 结果 |
 |---|---|
-| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-27） | **44/44 pass，0 fail，0 skipped**（含真实 DSH `defineTool` 校验、预设回归校验、MCP stdio 假引擎端到端、宿主 apply/命令/写保护/HTTP auth/卸载清理、客户端 bundle 探针） |
-| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **30 rows checked: 26 ok, 4 skipped, 0 failed** |
+| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-29） | **54/54 pass，0 fail，0 skipped**（真实 DSH `defineTool`/preset 校验、scoped companion 单元、父会话目标继承/allowedRoots、工具代际、收藏/最近、meta v2 专用卡片、完整双语、假引擎 stdio 端到端、宿主命令/写保护/HTTP auth/卸载清理、客户端探针） |
+| 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **31 rows checked: 26 ok, 5 skipped, 0 failed**（多出的是 scoped companion 子路径跳过） |
+| 真实 DSH 0.3.0-rc.4 隔离作用域验证（临时 `DSH_HOME` + 假引擎） | 实时标准预设 Agent 33 工具无 CTX；审计预设 Agent 56 工具含 29 个 `mcp__ctxaudit__*`；根 `ctx.tools` 仅 4 个内置 `team_task_*`；scope API 仅审计预设 `available:true` |
 | 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`，且无 `ctx-audit-mcp`、无注册表覆盖 |
 | 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
 
@@ -522,14 +523,18 @@ core/     基础分析引擎（AST/规则/索引/差异）
 daemon/   常驻进程与增量缓存
 tools/    高阶代码智能工具面（MCP，31 工具 / 只读 29）
 dsh-ctx-audit/   独立的 DSH 深度适配插件包（@local/dsh-ctx-audit）
-  lib/index.js       宿主：发现并启动引擎、原生注册 ctx.tools、/ctx-audit 命令、skill、系统提示、写策略、owner-only HTTP API、清理
+  lib/index.js       宿主：发现/启动引擎、ctxAuditHost 服务、工具代际、写策略、owner-only HTTP API、清理
+  lib/audit-tools.js 审计预设 scoped companion：工具、/ctx-audit、skill、提示仅在预设作用域注册
+  lib/hub.js         不可变工具代际发布与订阅
+  lib/target.js      会话显式覆盖→parentSession 继承→cwd→allowedRoots 回退
+  lib/picker.js      收藏/最近持久化（有界、串行、损坏容错）
   lib/engine.js      ctx-audit 发现 + MCP stdio NDJSON 会话 + 按目标目录复用的引擎池
-  lib/tool-bridge.js JSON Schema → DSH 工具参数/输出 DSL 转换、展示摘要、结果裁剪
+  lib/tool-bridge.js JSON Schema → DSH 工具参数/输出 DSL 转换、meta v2 专用摘要、结果裁剪
   lib/scope.js       按会话的目标目录存储（绑定/清除；仅已存在目录）
-  lib/client.js      浏览器：Settings 页面、输入框目标控件、31 张 tool.call.toolview 卡
+  lib/client.js      浏览器：Settings 页面、审计会话可见的双语目标控件（浏览/收藏/最近/校验）、31 张专用 tool.call.toolview 卡
   skills/ctx-audit-auditor/SKILL.md   随包运行时注册的审计 skill
   presets/ctx-audit.patch.yml  审计预设（native 工具，无重复 MCP 行）
-  tests/, scripts/   43 项测试；真实 DSH schema 与运行时链接脚本
+  tests/, scripts/   54 项测试；真实 DSH schema 与运行时链接脚本
 harness/
   bin/pipeline.sh          一键审计流水线
   bin/install-dsh-plugin.sh  把 dsh-ctx-audit 原生插件装进已存在的 DSH profile 并校验组合
@@ -547,7 +552,7 @@ cargo fmt
 cargo clippy --workspace -- -D warnings   # 咨询性质，逐步收敛
 
 # 独立 DSH 插件（在 dsh-ctx-audit/ 内）
-cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 43 tests
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 54 tests
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 
