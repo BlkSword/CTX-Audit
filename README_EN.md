@@ -500,7 +500,7 @@ The standalone `console/` app, its shared API, Vue sources, dependencies, state 
 
 | 项目 | 结果 |
 |---|---|
-| New plugin unit/integration tests (`dsh-ctx-audit`, Windows Node v24 / 2026-12-29) | **54/54 pass, 0 fail, 0 skipped** — real DSH defineTool/preset checks, scoped companion unit, parent-session inheritance/allowedRoots, tool generations, favorites/recents, meta v2 specialized cards, full bilingual UI, fake-engine stdio e2e, host commands/write guard/HTTP auth/disposal, client probe. |
+| New plugin unit/integration tests (`dsh-ctx-audit`, Windows Node v24 / 2026-12-29) | **57/57 pass, 0 fail, 0 skipped** — real DSH defineTool/preset checks, scoped companion unit, parent-session inheritance/allowedRoots, tool generations, favorites/recents, meta v2 specialized cards, full bilingual UI, fake-engine stdio e2e, host commands/write guard/HTTP auth/disposal, client probe. |
 | Real DSH Config schema check (`dsh-ctx-audit/scripts/verify-schema.mjs`) | **31 rows checked: 26 ok, 5 skipped, 0 failed** |
 | Real DSH 0.3.0-rc.4 isolated scope verification (temporary `DSH_HOME` + fake engine) | Live standard-preset Agent: 33 tools, no CTX; audit-preset Agent: 56 tools with 29 `mcp__ctxaudit__*`; root `ctx.tools`: only 4 built-in `team_task_*`; scope API `available:true` only for audit preset. |
 | Isolated install check (temporary `DSH_HOME`, live profile untouched) | Installer succeeds; `dsh --profile web --dump-config` confirms `ctx-audit` and `preset-ctx-audit`, with no `ctx-audit-mcp` row and no registry override |
@@ -542,7 +542,7 @@ dsh-ctx-audit/   independent DSH-native adaptation plugin package (@local/dsh-ct
   lib/client.js      browser: Settings page, composer target chip, 31 tool.call.toolview cards
   skills/ctx-audit-auditor/SKILL.md   bundled runtime-registered auditor skill
   presets/ctx-audit.patch.yml  audit preset (native tools, no duplicate MCP row)
-  tests/, scripts/   54 tests; real DSH schema + runtime link scripts
+  tests/, scripts/   57 tests; real DSH schema + runtime link scripts
 harness/
   bin/pipeline.sh          one-command audit pipeline
   bin/install-dsh-plugin.sh  installs dsh-ctx-audit into an existing DSH profile and checks composition
@@ -560,7 +560,7 @@ cargo fmt
 cargo clippy --workspace -- -D warnings   # advisory, converging
 
 # standalone DSH plugin (inside dsh-ctx-audit/)
-cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 54 tests
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 57 tests
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 

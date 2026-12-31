@@ -492,11 +492,11 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 
 | 项目 | 结果 |
 |---|---|
-| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-29） | **54/54 pass，0 fail，0 skipped**（真实 DSH `defineTool`/preset 校验、scoped companion 单元、父会话目标继承/allowedRoots、工具代际、收藏/最近、meta v2 专用卡片、完整双语、假引擎 stdio 端到端、宿主命令/写保护/HTTP auth/卸载清理、客户端探针） |
+| 新插件单元/集成测试（`dsh-ctx-audit`，Windows Node v24 / 2026-12-31） | **57/57 pass，0 fail，0 skipped**（真实 DSH `defineTool`/preset 校验、scoped companion 单元、父会话目标继承/allowedRoots、工具代际、收藏/最近、meta v2 专用卡片、完整双语、假引擎 stdio 端到端、宿主命令/写保护/HTTP auth/卸载清理、客户端探针） |
 | 新插件真实 DSH schema 检查（`dsh-ctx-audit/scripts/verify-schema.mjs`） | **31 rows checked: 26 ok, 5 skipped, 0 failed**（多出的是 scoped companion 子路径跳过） |
 | 真实 DSH 0.3.0-rc.4 隔离作用域验证（临时 `DSH_HOME` + 假引擎） | 实时标准预设 Agent 33 工具无 CTX；审计预设 Agent 56 工具含 29 个 `mcp__ctxaudit__*`；根 `ctx.tools` 仅 4 个内置 `team_task_*`；scope API 仅审计预设 `available:true` |
 | 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`，且无 `ctx-audit-mcp`、无注册表覆盖 |
-| 真实 Rust 引擎 | 当前环境无可用的已编译 `ctx-audit` 二进制；新插件的真实 spawn 端到端用编译的假引擎 MCP 服务器验证，**不是**真实 Rust 引擎测试 |
+| 真实 Rust 引擎（2026-12-31，Linux 测试机临时 DSH 0.3.0-rc.4） | **已实测通过**：真实 `ctx-audit 0.2.1` MCP `initialize/tools/list/tools/call` 返回 29 个只读工具与 17 种结果 envelope；真实 DSH `ToolsService.execute` 经插件执行 `read_file`/`coverage_summary`/`slice_backward`/`scan_code --mode deep`/`pr_drift_gate` 等成功；父→子目标继承/覆盖/清除通过真实文件标记验证。测试机 `d647500` 后本地修改 3 文件：修复 DSH lossless presentationMeta `undefined` 校验收敛 + surface 分类回归（57 tests pass）。仍无 Windows 本机 Cargo 引擎二进制，Windows e2e 继续用假引擎。 |
 
 
 ---
@@ -534,7 +534,7 @@ dsh-ctx-audit/   独立的 DSH 深度适配插件包（@local/dsh-ctx-audit）
   lib/client.js      浏览器：Settings 页面、审计会话可见的双语目标控件（浏览/收藏/最近/校验）、31 张专用 tool.call.toolview 卡
   skills/ctx-audit-auditor/SKILL.md   随包运行时注册的审计 skill
   presets/ctx-audit.patch.yml  审计预设（native 工具，无重复 MCP 行）
-  tests/, scripts/   54 项测试；真实 DSH schema 与运行时链接脚本
+  tests/, scripts/   57 项测试；真实 DSH schema 与运行时链接脚本
 harness/
   bin/pipeline.sh          一键审计流水线
   bin/install-dsh-plugin.sh  把 dsh-ctx-audit 原生插件装进已存在的 DSH profile 并校验组合
@@ -552,7 +552,7 @@ cargo fmt
 cargo clippy --workspace -- -D warnings   # 咨询性质，逐步收敛
 
 # 独立 DSH 插件（在 dsh-ctx-audit/ 内）
-cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 54 tests
+cd dsh-ctx-audit && npm test                 # node --test tests/*.test.js: 57 tests
 node scripts/verify-schema.mjs --dsh <path to @deepseek-ai/dsh>
 ```
 

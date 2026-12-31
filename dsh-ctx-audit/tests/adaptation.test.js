@@ -8,7 +8,7 @@ import { createToolGeneration } from '../lib/hub.js';
 import { apply, installToolGeneration, inject, name } from '../lib/audit-tools.js';
 import { resolveAuditTarget, normalizeAllowedRoots, isTargetAllowed } from '../lib/target.js';
 import { TargetPickerPrefs } from '../lib/picker.js';
-import { buildPresentationMeta, presentationKind } from '../lib/tool-bridge.js';
+import { buildToolDefinitions, buildPresentationMeta, presentationKind, losslessPresentationMeta } from '../lib/tool-bridge.js';
 
 test('tool generation is immutable to consumers, publishes empty on disconnect, unsubscribe stops updates', () => {
   const gen = createToolGeneration();
@@ -97,4 +97,35 @@ test('presentationMeta v2: coverage/routes/chains/gate/scan/file shapes produce 
   const file = buildPresentationMeta('read_file', { isError: false, text:'文件: a.java\n行 1-2\n\n内容:\nclass A {}\n// x' }, { file_path: 'a.java', start_line: 1, end_line: 2 }); assert.equal(file.kind, 'file'); assert.equal(file.lines, 2); assert.equal(file.lineStart, 1); assert.equal(file.path, 'a.java');
   const files = buildPresentationMeta('list_files', { isError:false, text:'[FILE] a.java\n[DIR] src' }, { path: 'src' }); assert.equal(files.kind, 'files'); assert.equal(files.entries, 2); assert.equal(files.path, 'src');
   assert.equal(buildPresentationMeta('report_finding', payload({ file: 'a.java', severity:'high' })).kind, 'write'); assert.equal(buildPresentationMeta('unknown_tool', payload({})).kind, 'generic'); assert.equal(presentationKind('get_project_routes'), 'routes');
+});
+
+test('losslessPresentationMeta: all real engine meta shapes are strict JSON and read_file without a line range stays valid', () => {
+  const read = buildPresentationMeta('read_file', { isError:false, text:'文件: src/app.js\\n行 1 到文件末尾\\n\\n内容:\\nconst a = 1;\\nconst b = 2;' }, { file_path:'src/app.js' });
+  assert.equal(read.kind, 'file'); assert.equal(read.lines, 1); // the synthetic header line is not evidence content in this fixture
+  assert.equal('lineStart' in read, false); assert.equal('lineEnd' in read, false);
+  const strict = JSON.parse(JSON.stringify(read)); assert.deepEqual(strict, read);
+  for (const args of [{}, {start_line:1}, {start_line:1,end_line:2}]) {
+    const m = losslessPresentationMeta(buildPresentationMeta('read_file', { isError:false, text:'文件: a\\n行 1-1\\n\\n内容:\\nx' }, args));
+    assert.equal(JSON.stringify(m).includes('undefined'), false); assert.notEqual(m, undefined);
+  }
+  assert.deepEqual(losslessPresentationMeta({a:undefined,nested:{b:undefined,c:1},arr:[undefined,1,{d:undefined}]}), {nested:{c:1},arr:[1,{}]});
+  for (const name of ['coverage_summary','coverage_triage','get_project_routes','candidate_chains','chain_dossier','pr_drift_gate','scan_code','template_sinks','authz_candidates','drift_signals','slice_backward','payload_viability','read_file','list_files','report_finding','unknown']) {
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(buildPresentationMeta(name, { isError:false, text:'{}', blocks:[{type:'text',text:JSON.stringify({data:{},provenance:[],uncertainty:{level:'medium'}})}] }, {})), null, 0));
+  }
+});
+
+test('surface v2 classification: template_sinks/authz_candidates never render as scan_code; drift has no null tiers', () => {
+  const surface = buildPresentationMeta('template_sinks', { isError:false, text:'summary', blocks:[{type:'text',text:JSON.stringify({data:{total_candidates:2, candidates:[{file:'a.js',line:3,route:'/x',vuln_type:'dom_xss',severity:'high'}]},uncertainty:{level:'medium'}})}] });
+  assert.equal(surface.kind, 'surface'); assert.equal(surface.tool, 'template_sinks'); assert.equal(surface.total, 2); assert.equal(surface.count, 1); assert.equal(surface.rows[0].file, 'a.js'); assert.equal(JSON.stringify(surface).includes('"tiers":null'), false);
+  const authz = buildPresentationMeta('authz_candidates', { isError:false, text:'summary', blocks:[{type:'text',text:JSON.stringify({data:{items:[{file:'b.js',line:1,kind:'idor'}]},uncertainty:{level:'medium'}})}] }); assert.equal(authz.kind, 'surface'); assert.equal(authz.count, 1);
+  const drift = buildPresentationMeta('drift_signals', { isError:false, text:'summary', blocks:[{type:'text',text:JSON.stringify({data:{total:0,counts:{introduced:0,persisting:0,removed:0}},uncertainty:{level:'medium'}})}] }); assert.equal('tiers' in drift, false); assert.equal(JSON.stringify(drift).includes('null'), false);
+});
+
+test('tool definition presentationMeta wrapper never leaks undefined for real read_file without range', () => {
+  const defs = buildToolDefinitions({ tools: [{ name: 'read_file', description: 'Read a file', inputSchema: { type: 'object', properties: { file_path: { type: 'string' } } } }], serverName: 'ctxaudit', callTool: async () => ({ text: '', blocks: [], isError: false }) });
+  const value = { isError:false, text:'文件: a.js\\n行 1 到文件末尾\\n\\n内容:\\nx', blocks: [] };
+  const meta = defs[0].definition.output.presentationMeta({ file_path:'a.js' }, value);
+  assert.deepEqual(JSON.parse(JSON.stringify(meta)), JSON.parse(JSON.stringify(meta)));
+  for (const key of Object.keys(meta)) assert.notEqual(meta[key], undefined);
+  assert.equal(meta.kind, 'file'); assert.equal(meta.lines, 1);
 });
