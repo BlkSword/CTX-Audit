@@ -35,17 +35,18 @@ test('write policy: writeApproval controls ask only when readOnly is false', () 
   }
   assert.equal(normalizeWriteApproval('bad'), 'off'); assert.equal(normalizeWriteApproval('dangerous'), 'dangerous'); assert.equal(normalizeWriteApproval('all'), 'all');
 });
-test('command parser handles status, help, reload, tools, target with quotes/auto, call JSON and errors', () => {
+test('command parser handles status, help, manual connect/disconnect, workspace with quotes, tools, call JSON and errors', () => {
   assert.deepEqual(parseCtxAuditCommand(''), { kind: 'status' }); assert.deepEqual(parseCtxAuditCommand('  status '), { kind: 'status' }); assert.deepEqual(parseCtxAuditCommand('help'), { kind: 'help' });
-  assert.deepEqual(parseCtxAuditCommand('reload'), { kind: 'reload' }); assert.deepEqual(parseCtxAuditCommand('tools slice'), { kind: 'tools', query: 'slice' });
-  assert.deepEqual(parseCtxAuditCommand('target'), { kind: 'target', target: undefined }); assert.deepEqual(parseCtxAuditCommand('use auto'), { kind: 'target', target: null });
-  assert.deepEqual(parseCtxAuditCommand('target "/tmp/my project"'), { kind: 'target', target: '/tmp/my project' }); assert.deepEqual(parseCtxAuditCommand('target /tmp/a b'), { kind: 'target', target: '/tmp/a b' });
+  assert.deepEqual(parseCtxAuditCommand('connect'), { kind: 'connect' }); assert.deepEqual(parseCtxAuditCommand('reload'), { kind: 'connect' }); assert.deepEqual(parseCtxAuditCommand('refresh'), { kind: 'connect' }); assert.deepEqual(parseCtxAuditCommand('disconnect'), { kind: 'disconnect' }); assert.deepEqual(parseCtxAuditCommand('tools slice'), { kind: 'tools', query: 'slice' });
+  assert.deepEqual(parseCtxAuditCommand('workspace'), { kind: 'workspace' }); assert.equal(parseCtxAuditCommand('workspace').workspace, undefined);
+  assert.deepEqual(parseCtxAuditCommand('workspace "/tmp/my project"'), { kind: 'workspace', workspace: '/tmp/my project' }); assert.deepEqual(parseCtxAuditCommand('workspace /tmp/a b'), { kind: 'workspace', workspace: '/tmp/a b' }); assert.deepEqual(parseCtxAuditCommand('project /x'), { kind: 'workspace', workspace: '/x' });
+  assert.equal(parseCtxAuditCommand('target /tmp/x').kind, 'error'); assert.equal(parseCtxAuditCommand('use auto').kind, 'error');
   assert.deepEqual(parseCtxAuditCommand('call slice_backward {"file":"a.java","line":3}'), { kind: 'call', tool: 'slice_backward', args: { file: 'a.java', line: 3 } });
   assert.deepEqual(parseCtxAuditCommand('call coverage_summary'), { kind: 'call', tool: 'coverage_summary', args: {} });
-  assert.equal(parseCtxAuditCommand('call slice_backward [1]').kind, 'error'); assert.equal(parseCtxAuditCommand('call slice_backward nope').kind, 'error'); assert.equal(parseCtxAuditCommand('nonsense').kind, 'error'); assert.match(USAGE, /reload/);
+  assert.equal(parseCtxAuditCommand('call slice_backward [1]').kind, 'error'); assert.equal(parseCtxAuditCommand('call slice_backward nope').kind, 'error'); assert.equal(parseCtxAuditCommand('nonsense').kind, 'error'); assert.match(USAGE, /connect/); assert.match(USAGE, /workspace/); assert.doesNotMatch(USAGE, /target <path>|target auto/);
 });
 test('prompt text reports disconnected state honestly and connected state with policy', () => {
-  const down = buildPromptText({ connected: false, toolCount: 0, readOnly: true }); assert.match(down, /not available/); assert.match(down, /Do not invent audit evidence/);
-  const up = buildPromptText({ connected: true, toolCount: 29, readOnly: true, legacyTools: false }); assert.match(up, /29 native tool/); assert.match(up, /not published/); assert.match(up, /project_path/); assert.doesNotMatch(up, /Legacy fine-grained/);
+  const down = buildPromptText({ connected: false, toolCount: 0, readOnly: true }); assert.match(down, /not available/); assert.match(down, /Do not invent audit evidence/); assert.match(down, /Connect/); assert.match(down, /manual/i);
+  const up = buildPromptText({ connected: true, toolCount: 29, readOnly: true, legacyTools: false }); assert.match(up, /29 native tool/); assert.match(up, /not published/); assert.match(up, /project_path/); assert.match(up, /one owner-managed workspace/i); assert.match(up, /workspace <path>/); assert.doesNotMatch(up, /composer target chip/); assert.doesNotMatch(up, /Legacy fine-grained/);
   const writable = buildPromptText({ connected: true, toolCount: 31, readOnly: false, legacyTools: true }); assert.match(writable, /available/); assert.match(writable, /Legacy fine-grained/); assert.match(writable, /approval/);
 });

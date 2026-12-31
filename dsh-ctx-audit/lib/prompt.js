@@ -9,13 +9,13 @@ export function buildPromptText(state) {
   if (!state?.connected || n === 0) {
     lines.push(
       'CTX-Audit tools are not available right now (no local ctx-audit engine connected, or the engine returned no tools).',
-      'Do not invent audit evidence. Ask the user to build/install the local ctx-audit binary, then run `/ctx-audit reload` (or the Reconnect button in Settings → CTX-Audit).',
+      'The connection is manual. Do not invent audit evidence. Ask the user to open Settings → CTX-Audit and click Connect (or run `/ctx-audit connect`).',
     );
     return lines.join('\n');
   }
   lines.push(
-    `CTX-Audit is connected to a local ctx-audit engine and publishes ${n} native tool(s) named mcp__ctxaudit__<tool>.`,
-    'The audit target is selected per conversation by the plugin and enforced at the bridge: tools always run against that directory. The user can change it with the composer target chip or `/ctx-audit target <path>`. Do not try to pass project_path; it is not a parameter.',
+    `CTX-Audit is manually connected to a local ctx-audit engine and publishes ${n} native tool(s) named mcp__ctxaudit__<tool>.`,
+    'The audit target is the one owner-managed workspace set in Settings → CTX-Audit or with `/ctx-audit workspace <path>`; it is global (not per conversation) and enforced at the bridge. Tools always run against that directory. Do not try to pass project_path; it is not a parameter.',
     'Start with coverage_summary, then coverage_triage and get_project_routes before drilling into a point with slice_backward, trace_params and payload_viability. Candidate chains, template_sinks, authz_candidates and drift_signals are evidence leads, never verdicts; read uncertainty and truncation fields and cite file:line evidence.',
   );
   if (state.readOnly) lines.push('The surface is read-only: report_finding and finish_analysis are not published. Deliver verdicts as final human-facing JSON.');

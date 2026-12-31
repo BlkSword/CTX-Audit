@@ -1,15 +1,14 @@
 /** Parser for the human /ctx-audit command. */
-
 export const USAGE = [
-  '用法: /ctx-audit [status|reload|tools [query]|target [path|auto]|call <tool> [jsonArgs]|help]',
-  '  status            引擎发现、连接、目标与已发布工具状态',
-  '  reload            重新发现本机 ctx-audit 并重连、重扫工具面',
-  '  tools [query]     列出当前已发布工具（可按名称/描述过滤）',
-  '  target            显示本次会话的有效审计目标',
-  '  target <path>     仅为本次会话选择另一个已存在目录（绝对或相对会话目录）',
-  '  target auto      清除会话覆盖，恢复跟随会话工作目录',
-  '  call <tool> [json] 人工直接调用一个已发布工具（readOnly 仍为硬开关）',
-  '  help              显示本帮助',
+  '用法: /ctx-audit [status|connect|disconnect|workspace [path]|tools [query]|call <tool> [jsonArgs]|help]',
+  '  status              发现、连接、工作区与已发布工具状态',
+  '  connect（reload/refresh）  手动发现本机 ctx-audit 并连接、重扫工具面；启动时不会自动连接',
+  '  disconnect          断开引擎并撤回 CTX 工具（保留已保存的工作区）',
+  '  workspace           显示当前审计工作区（全局、Settings → CTX-Audit 可更换）',
+  '  workspace <path>    更换审计工作区；必须是已存在目录，保存后断开，需再 /ctx-audit connect',
+  '  tools [query]       列出当前已连接工具（可按名称/描述过滤）',
+  '  call <tool> [json]  人工直接调用一个已连接工具（readOnly 仍为硬开关）',
+  '  help                显示本帮助',
 ].join('\n');
 
 function stripQuotes(text) {
@@ -17,10 +16,9 @@ function stripQuotes(text) {
   if (value.length >= 2 && ((value[0] === '"' && value[value.length - 1] === '"') || (value[0] === "'" && value[value.length - 1] === "'"))) return value.slice(1, -1);
   return value;
 }
-
 /**
  * @param {string} rawInput text after the /ctx-audit command name
- * @returns {{kind:'status'|'reload'|'tools'|'target'|'call'|'help'|'error', tool?:string, args?:object, query?:string, target?:string|null, text?:string}}
+ * @returns {{kind:'status'|'connect'|'disconnect'|'workspace'|'tools'|'call'|'help'|'error', tool?:string, args?:object, query?:string, workspace?:string, text?:string}}
  */
 export function parseCtxAuditCommand(rawInput) {
   const input = typeof rawInput === 'string' ? rawInput.trim() : '';
@@ -31,13 +29,10 @@ export function parseCtxAuditCommand(rawInput) {
   switch (verb) {
     case 'help': case '?': return { kind: 'help' };
     case 'status': return { kind: 'status' };
-    case 'reload': case 'refresh': return { kind: 'reload' };
+    case 'connect': case 'reload': case 'refresh': return { kind: 'connect' };
+    case 'disconnect': return { kind: 'disconnect' };
+    case 'workspace': case 'project': return rest.length === 0 ? { kind: 'workspace' } : { kind: 'workspace', workspace: stripQuotes(rest) };
     case 'tools': return { kind: 'tools', query: rest };
-    case 'target': case 'use': {
-      if (rest.length === 0) return { kind: 'target', target: undefined };
-      if (/^(auto|clear|reset|自动)$/i.test(rest)) return { kind: 'target', target: null };
-      return { kind: 'target', target: stripQuotes(rest) };
-    }
     case 'call': {
       if (rest.length === 0) return { kind: 'error', text: '用法: /ctx-audit call <tool> [jsonArgs]' };
       const split = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
@@ -49,13 +44,10 @@ export function parseCtxAuditCommand(rawInput) {
           const parsed = JSON.parse(json);
           if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'error', text: 'call 的 jsonArgs 必须是 JSON 对象' };
           args = parsed;
-        } catch (error) {
-          return { kind: 'error', text: `jsonArgs 不是合法 JSON: ${error instanceof Error ? error.message : String(error)}` };
-        }
+        } catch (error) { return { kind: 'error', text: `jsonArgs 不是合法 JSON: ${error instanceof Error ? error.message : String(error)}` }; }
       }
       return { kind: 'call', tool, args };
     }
-    default:
-      return { kind: 'error', text: `未知子命令 "${verb}"。\n\n${USAGE}` };
+    default: return { kind: 'error', text: `未知子命令 "${verb}"。\n\n${USAGE}` };
   }
 }

@@ -30,7 +30,7 @@ function compileShim(dir) {
   return r.status === 0 && existsSync(exe) ? exe : null;
 }
 import { writeFileSync } from 'node:fs';
-test('real spawned engine: autoStart publishes 29 readOnly tools, target switch changes cwd, reload works, dispose closes', { skip: process.platform !== 'win32' ? 'Windows shim compile is test-only; POSIX script cover in engine.test.js' : false, timeout: 90000 }, async (t) => {
+test('real spawned engine: manual connect publishes 29, connect reload works, workspace setting changes cwd, disconnect and dispose close', { skip: process.platform !== 'win32' ? 'Windows shim compile is test-only; POSIX script cover in engine.test.js' : false, timeout: 90000 }, async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), 'ctx-audit-e2e-'));
   t.after(async () => { for (let i = 0; i < 20; i++) { try { await rm(tmp, { recursive: true, force: true }); return; } catch (e) { if (i === 19) throw e; await new Promise(r => setTimeout(r, 150)); } } });
   const exeScriptDir = join(tmp, 'bin'); await mkdir(exeScriptDir);
@@ -60,27 +60,35 @@ test('real spawned engine: autoStart publishes 29 readOnly tools, target switch 
   assert.ok(publishedHub, 'host provides ctxAuditHost');
   companionLifecycle = mountScopedCompanion();
   try {
-    assert.equal(tools.size, 29, 'real spawn readOnly tools: ' + logs.join(' | ')); assert.equal(tools.has('mcp__ctxaudit__report_finding'), false);
-    const tool = tools.get('mcp__ctxaudit__coverage_summary'); const agent = { id: 'real-session', session: { header: { cwd: ws } } };
+    // Default host apply is manual-only: no subprocess/tool exists until POST connect.
+    assert.equal(tools.size, 0); assert.equal(publishedHub.snapshot().connected, false);
+    const connectRoute = routes.find(r => r.path === '/ctx-audit/api/connect'); let out; let status = 200;
+    const respond = (v) => ({ set statusCode(n) { status = n; }, setHeader() {}, end(value) { out = value; } });
+    await connectRoute.handler({ method: 'POST', url: connectRoute.path, resume() {} }, respond(), { principal: { kind: 'owner' } }); assert.equal(status, 200); assert.equal(JSON.parse(out).toolCount, 29); assert.equal(tools.size, 29, 'real spawn readOnly tools: ' + logs.join(' | ')); assert.equal(tools.has('mcp__ctxaudit__report_finding'), false);
+    const tool = tools.get('mcp__ctxaudit__coverage_summary'); const agent = { id: 'real-session', session: { header: { cwd: other } } };
     const value = await tool.execute({ refresh: true }, { agent, signal: undefined });
     assert.match(value.text, /coverage_summary fake result/); assert.equal(value.blocks.length, 2); assert.match(value.blocks[1].text, /"files_indexed":7/);
     let lines = (await readFile(record, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l)); let last = lines.at(-1);
     assert.equal(last.name, 'coverage_summary'); assert.equal(last.args.project_path, await realpath(ws)); assert.equal(await realpath(last.cwd), await realpath(ws)); assert.deepEqual(last.argsList, ['mcp', '--read-only']);
-    // Change target for this conversation via the real owner HTTP route: next call runs in the new cwd.
-    const setRoute = routes.find(r => r.path === '/ctx-audit/api/scope/set'); let out; let status = 200;
-    await setRoute.handler({ method: 'POST', url: setRoute.path, body: { sessionId: 'real-session', target: other }, resume() {} }, { set statusCode(v) { status = v; }, setHeader() {}, end(v) { out = v; } }, { principal: { kind: 'owner' } });
-    assert.equal(status, 200);
-    await tool.execute({ refresh: true }, { agent, signal: undefined });
+    // Change the one global workspace via owner HTTP: old connection is disconnected and must be explicitly reconnected.
+    const settingsRoute = routes.find(r => r.path === '/ctx-audit/api/settings'); out = undefined; status = 200;
+    await settingsRoute.handler({ method: 'POST', url: settingsRoute.path, body: { workspace: other }, resume() {} }, respond(), { principal: { kind: 'owner' } });
+    assert.equal(status, 200); assert.equal(JSON.parse(out).snapshot.connected, false); assert.equal(tools.size, 0);
+    const saved = JSON.parse(await readFile(join(tmp, 'state', 'host-settings.json'), 'utf8')); assert.equal(saved.workspace, await realpath(other));
+    out = undefined; status = 200; await connectRoute.handler({ method: 'POST', url: connectRoute.path, resume() {} }, respond(), { principal: { kind: 'owner' } });
+    assert.equal(status, 200); assert.equal(JSON.parse(out).toolCount, 29); assert.equal(tools.size, 29);
+    const tool2 = tools.get('mcp__ctxaudit__slice_backward');
+    await tool2.execute({ refresh: true }, { agent, signal: undefined });
     lines = (await readFile(record, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l)); last = lines.at(-1);
     assert.equal(last.args.project_path, await realpath(other)); assert.equal(await realpath(last.cwd), await realpath(other));
-    // A different agent id is unaffected by the override.
-    const agent2 = { id: 'other-session', session: { header: { cwd: ws } } }; await tool.execute({ refresh: true }, { agent: agent2, signal: undefined });
-    assert.equal(JSON.parse((await readFile(record, 'utf8')).trim().split(/\r?\n/).at(-1)).args.project_path, await realpath(ws));
-    // Reload through the real route replaces the tool generation and pool; still callable.
-    const reload = routes.find(r => r.path === '/ctx-audit/api/reload'); out = undefined; status = 200;
-    await reload.handler({ method: 'POST', url: reload.path, resume() {} }, { set statusCode(v) { status = v; }, setHeader() {}, end(v) { out = v; } }, { principal: { kind: 'owner' } });
-    assert.equal(status, 200); assert.equal(JSON.parse(out).toolCount, 29); assert.equal(tools.size, 29);
+    // Another session sees the same global workspace, not a per-session override.
+    const agent2 = { id: 'other-session', session: { header: { cwd: ws } } }; await tool2.execute({ refresh: true }, { agent: agent2, signal: undefined });
+    assert.equal(JSON.parse((await readFile(record, 'utf8')).trim().split(/\r?\n/).at(-1)).args.project_path, await realpath(other));
+    // /ctx-audit connect replaces the generation/pool; still callable. Disconnect then withdraws tools.
+    const reconnect = await publishedHub.commandHandler({ rawInput: 'connect', agent, attachments: [] }); assert.equal(reconnect.kind, 'success'); assert.equal(publishedHub.snapshot().toolCount, 29); assert.equal(tools.size, 29);
     const value2 = await tools.get('mcp__ctxaudit__slice_backward').execute({ file: 'src/X.java', line: 5 }, { agent, signal: undefined }); assert.match(value2.text, /slice_backward fake result/);
+    const disconnected = await publishedHub.commandHandler({ rawInput: 'disconnect', agent, attachments: [] }); assert.equal(disconnected.kind, 'success'); assert.equal(tools.size, 0);
+    await connectRoute.handler({ method: 'POST', url: connectRoute.path, resume() {} }, respond(), { principal: { kind: 'owner' } }); assert.equal(tools.size, 29);
     // Calls dispatched through remaining routes. Cleanup closes tool registrations and child processes.
     companionLifecycle(); companionLifecycle = undefined; assert.equal(tools.size, 0, 'scoped companion disposal withdraws tools');
     lifecycle(); await new Promise(r => setTimeout(r, 200)); lifecycle(); assert.equal(tools.size, 0);

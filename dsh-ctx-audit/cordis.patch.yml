@@ -9,16 +9,12 @@
     - id: ctx-audit
       name: "@local/dsh-ctx-audit"
       config:
-        # Empty = discover CTX_AUDIT_MCP_CMD / CTX_AUDIT_BIN, local Cargo build
-        # outputs under `workspace`, then ctx-audit on PATH.
+        # Static starting executable path (also editable in Settings -> CTX-Audit).
+        # Empty = discover CTX_AUDIT_MCP_CMD / CTX_AUDIT_BIN, local Cargo outputs under workspace, then PATH on manual connect.
         enginePath: ""
-        # Empty = process.cwd() at apply time. Session tools use this
-        # conversation's cwd unless the composer target chip or /ctx-audit use
-        # selects another directory.
+        # Initial workspace. Empty = process.cwd() at apply; can be changed dynamically in Settings -> CTX-Audit or /ctx-audit workspace, persisted in host-settings.json.
         workspace: ""
-        defaultTarget: ""
-        targets: []
-        # Empty = any existing directory; when set, targets must be inside one of these roots.
+        # Empty = any existing directory; when set the chosen workspace must be inside one of these roots.
         allowedRoots: []
         serverName: ctxaudit
         # Audit preset default: the engine runs with `mcp --read-only`.
@@ -28,8 +24,6 @@
         disabledTools: []
         maxTools: 64
         legacyTools: false
-        autoStart: true
-        failOnStartupError: false
         toolCallTimeoutMs: 600000
         maxResultChars: 0
         maxEngineProcesses: 4

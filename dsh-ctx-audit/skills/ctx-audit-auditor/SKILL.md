@@ -489,9 +489,9 @@ autopilot(budget=3)                                             # 3.3KB
 
 | 项 | 值 |
 |---|---|
-| 启动 | 宿主插件 `@local/dsh-ctx-audit` **自己发现并启动**本机 `ctx-audit mcp --read-only`（stdio JSON-RPC）；**审计预设内的 scoped companion**（`@local/dsh-ctx-audit/audit-tools`）订阅 `ctxAuditHost` 的不可变工具代际，把工具注册到**该预设自己的 `ctx.tools` 作用域**（`mcp__ctxaudit__*`）。普通/其他预设会话看不到 CTX 工具；不再另挂 `dsh-mcp-client` MCP 行 |
+| 启动 | 宿主插件 `@local/dsh-ctx-audit` **不在启动时自动连接引擎**；只有手动点击 Settings → CTX-Audit 的“连接”或 `/ctx-audit connect` 才启动本机 `ctx-audit mcp --read-only`（stdio JSON-RPC）。**审计预设内的 scoped companion**（`@local/dsh-ctx-audit/audit-tools`）订阅 `ctxAuditHost` 的不可变工具代际，手动连接后把工具注册到该预设自己的 `ctx.tools` 作用域（`mcp__ctxaudit__*`）；断开后工具代际为空。普通/其他预设看不到 CTX 工具；不再另挂 `dsh-mcp-client` MCP 行 |
 | 工具面 | 完整 **31 个**（28 个高阶 + 3 个基础：`read_file` / `list_files` / `finish_analysis`）；`--read-only` **29 个**（剔除 `report_finding` / `finish_analysis`） |
-| 项目根 | 按**对话及其父会话链**解析：本会话显式覆盖 → `parentSession` 祖先最近的显式覆盖（子代理/PTC 继承）→ 本会话 cwd → defaultTarget/workspace/allowedRoot；可选 `allowedRoots` 限制所有来源。审计预设输入框的 CTX-Audit 目标控件（仅该预设会话可见）或 `/ctx-audit target <path>` 可按会话覆盖；`/ctx-audit target auto` 清除覆盖并重新继承。`project_path` 不暴露给模型 |
+| 项目根 | **Settings → CTX-Audit 或 `/ctx-audit workspace <path>` 维护的唯一全局工作区**，所有会话/子代理共用（不是按会话、没有父会话继承、没有输入框目标控件）。保存会断开旧连接，需要手动 `/ctx-audit connect` 或 Settings“连接”才生效；`allowedRoots` 可选限制允许根目录。桥接层始终把当前工作区作为 `project_path` 并用作引擎 cwd，`project_path` 不暴露给模型 |
 | 必须先扫描吗 | **不需要**。首次调用按需建索引（`index.hit_source=miss` + `build_ms`） |
 | 索引缓存 | TTL 内复用；改代码后传 `refresh: true` |
 | 动态验证 | 需 `CTX_AUDIT_VERIFY_DIR` 指向白名单 fixture 目录；Java 额外可给 `CTX_AUDIT_VERIFY_CLASSPATH` |
@@ -506,12 +506,12 @@ autopilot(budget=3)                                             # 3.3KB
 | 项 | 值 |
 |---|---|
 | 安装 | `harness/bin/install-dsh-plugin.sh` 把独立包 `dsh-ctx-audit`（`@local/dsh-ctx-audit`）装进目标 profile 的 `node_modules` 并注册 bundle。宿主仅向审计预设提供 `ctxAuditHost` 服务；随包 skill、/ctx-audit 命令、提示 section 均由预设内 scoped companion 在这一个预设作用域注册（不是全局） |
-| 界面 | **没有 Web console**：只有 DSH 原生 `Settings → CTX-Audit` 状态/重连页、**仅审计预设会话显示的输入框 CTX-Audit 目标控件**和 31 张 `tool.call.toolview` 专用工具卡（覆盖/路由/链/闸门/扫描/切片/文件等摘要，原始输出可展开）。完整英文/中文词典。没有 `main` 页面、没有侧边栏入口、没有 SPA |
-| 插件 API | 仅 owner 可访问的 `/ctx-audit/api/*`：`status`、`reload`、`scope`（GET）/ `scope/set` / `scope/clear`（POST）、`fs/list`（GET，只列目录元数据、受 allowedRoots 约束、不读文件内容）、`picker/prefs`（GET）、`picker/toggle`（POST 本机收藏/最近）、`target/validate`（POST 实时路径校验）。这些只服务于 Settings 页、目标控件和会话工具卡，不是 console，也没有任何控制台业务 API |
+| 界面 | **没有 Web console**，也**没有输入框目标选择器**：只有 DSH 原生 `Settings → CTX-Audit`（状态、手动连接/断开、可更换的唯一全局工作区与引擎路径、工具清单）和 31 张 `tool.call.toolview` 专用工具卡（覆盖/路由/链/闸门/扫描/surface/切片/文件等摘要，原始输出可展开）。完整英文/中文词典。没有 `main` 页面、侧边栏入口、SPA、收藏/最近控件 |
+| 插件 API | 仅 owner 可访问的 `/ctx-audit/api/*`：`status`（GET，不连接）、`connect`（POST，仅手动连接）、`disconnect`（POST，清空工具并关闭引擎）、`settings`（POST，全局 workspace/enginePath，原子保存并断开）、`fs/list`（GET，Settings 工作区目录选择器元数据，allowedRoots 约束、不读文件内容）。已移除 `/reload`、`/scope*`、`/picker/*`、`/target/validate`，无 console 业务 API |
 | 审计预设 | **CTX-Audit Auditor**（`ctx-audit`）是可选预设；插件只新增该预设及其 scoped 子行 `ctx-audit-tools`，不改宿主默认值；需要时在会话预设菜单选择，或把宿主的 `agent-preset-registry.default` 配置为 `ctx-audit` |
 | 人格 | 预设的 `persona.prefix` 由运行时作为系统提示注入（与用户任务不同层） |
 | 引擎工具面 | 由审计预设内的 scoped companion 在本预设的 `ctx.tools` 注册：默认 `readOnly: true`，即 **29 个只读工具**（完整 31 个剔除写工具 `report_finding` / `finish_analysis`）。模型看到的名称仍是 `mcp__ctxaudit__*`，但没有第二个 `dsh-mcp-client` 行；普通/其他预设会话和全局根工具面无 CTX，审计预设在子代理中继承同一工具层 |
-| 引擎二进制 | 插件自己发现：`CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit` → PATH；也可在 profile patch 的 `ctx-audit.config.enginePath` 指定。`/ctx-audit reload` 或 Settings 的 Reconnect 可重连 |
+| 引擎二进制 | 手动连接时发现：Settings 保存的 `enginePath`（现存可执行文件）优先，配置文件 `ctx-audit.config.enginePath` / `CTX_AUDIT_MCP_CMD` / `CTX_AUDIT_BIN` → 工作区 Cargo 输出 `target/{release,fast,debug}/ctx-audit` → PATH。Settings 引擎路径可保存或留空恢复自动发现；变更会断开旧连接，等用户手动点“连接”或 `/ctx-audit connect` |
 
 因此：
 
@@ -520,7 +520,7 @@ autopilot(budget=3)                                             # 3.3KB
 | **人格是系统前缀，不是任务正文** | 预设已把审计人格作为系统层注入；用户任务与之冲突时按 §0 的硬规则处理 |
 | **skill 仍要主动加载** | 人格第一句就是"调用 `skill` 工具加载 `ctx-audit-auditor`"。**别跳过**：本文档才是权威方法，人格只是入口；当前会话没有这段人格（例如切到别的预设）时，自己调 `skill` |
 | **默认只读 29 个** | 只有传了 `--read-only` 管理的只读面才包含此项；`report_finding` / `finish_analysis` 不在 `--read-only` 面上，别调用；结论按 §6 的 JSON 契约写在最终回复里（任务要求落盘时再写文件） |
-| **没有 Web console，目标按会话绑定且可继承** | DSH 里没有侧边栏 CTX-Audit、没有中心页/iframe，也没有独立 `console/`。证据来自原生 `mcp__ctxaudit__*` 调用与引擎 CLI；用户可在仅审计预设会话显示的输入框 CTX-Audit 控件（快速候选/收藏/最近/目录浏览/实时校验）或 `/ctx-audit target <path>` 选目标（保存在 DSH_HOME），`/ctx-audit status` / `tools` 可核对状态与清单与继承来源。子代理默认继承父会话选择，自己的显式选择覆盖继承；清除后重新继承。`allowedRoots` 非空时越界目录不能选 |
+| **没有 Web console；手动连接、工作区为全局且可换** | 没有侧边栏 CTX-Audit、没有中心页/iframe，也没有输入框目标控件和收藏/最近/按会话覆盖。若工具尚未出现，先确认用户已在 Settings → CTX-Audit 点击“连接”（或执行 `/ctx-audit connect`）；连接后由用户在同一 Settings 页或 `/ctx-audit workspace <path>` 决定唯一全局工作区。证据来自原生 `mcp__ctxaudit__*` 调用与引擎 CLI；`/ctx-audit status` / `tools` 可核对连接状态、工作区与清单。`allowedRoots` 非空时越界目录不能保存/选。子代理与父代理在同一预设时共用工具层和这一全局工作区，不是各自独立目标 |
 | **预设可能被切换；工具只在该预设内可见** | 若会话里没有 `mcp__ctxaudit__*` 或 skill 缺失，说明当前会话不在 `ctx-audit` 预设（普通会话不会看到这些全局工具）；先向用户说明，再按 §12 用 CLI 兜底 |
 
 ---
@@ -551,7 +551,7 @@ autopilot(budget=3)                                             # 3.3KB
 > 子代理会纯读码交付——**结论可能对，但不可复核、不满足审计证据标准**。
 > 因此：**派子代理时，引擎调用是交付物的一部分**，没有引擎调用的子代理输出一律按「未完成」退回。
 >
-> 子代理与父代理同在审计预设时继承同一预设 revision 的 scoped 工具层，可直接用只读 `mcp__ctxaudit__*`（29 个，首选 `coverage_summary` / `get_project_routes` / `candidate_chains` / `template_sinks` / `authz_candidates` / `drift_signals` / `scan_code`）；没有该工具面时再用下面的 CLI 二进制与命令白名单。两条路都必须在 `engine` 字段写明用了哪个工具。派发时若要让子代理看不到额外写入面，用只读子代理/权限限制而非依赖工具名过滤（CTX 默认面上本来也没有 report_finding/finish_analysis）。
+> 子代理与父代理同在审计预设时继承同一预设 revision 的 scoped 工具层，可直接用只读 `mcp__ctxaudit__*`（29 个，首选 `coverage_summary` / `get_project_routes` / `candidate_chains` / `template_sinks` / `authz_candidates` / `drift_signals` / `scan_code`）；工具层只有用户手动连接后才出现，没有该工具面时再用下面的 CLI 二进制与命令白名单。子代理与父代理共用宿主的唯一全局工作区，**没有按会话或父会话单独覆盖**；派发时若需要换工作区，应告知用户通过 Settings 或 `/ctx-audit workspace` 更换（保存后需手动重连），不要让子代理用 `/ctx-audit target`。两条路都必须在 `engine` 字段写明用了哪个工具。
 
 ### 12.1 派发时必须给的东西
 
@@ -590,7 +590,7 @@ autopilot(budget=3)                                             # 3.3KB
 ### 12.4 派发模板（复制即用）
 
 ```text
-你在做只读安全审计。项目根：<abs>（默认继承父会话的 CTX 目标；除非任务明确给了另一个允许目录才覆盖）。引擎：MCP `mcp__ctxaudit__*`（若你继承审计预设；仅只读 29 个）或 CLI <abs ctx-audit>（0.2.1）。
+你在做只读安全审计。项目根：<abs>（主会话使用宿主的唯一全局 CTX-Audit 工作区；子代理共用该工作区，没有 per-session 目标控件）。引擎：MCP `mcp__ctxaudit__*`（只有在用户已在 Settings → CTX-Audit 手动连接、且你在审计预设/继承子代理时可见；仅只读 29 个）或 CLI <abs ctx-audit>（0.2.1）。
 硬规则：只读；每条结论给 相对路径:行号 + ≤5 行原文；分类只许 tp/fp/hardening；
 必须实际执行 ≥3 次引擎调用（MCP 如 coverage_summary / candidate_chains / slice_backward / template_sinks，
 或 CLI explain-route / chain --list / scan --taint），

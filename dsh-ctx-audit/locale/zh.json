@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CTX-Audit",
-    "description": "在 DeepSeek Harness 中使用 CTX-Audit 审计证据：自动发现并启动本地引擎，把只读工具发布为原生工具，并提供随包审计 skill、/ctx-audit 命令与会话级目标选择。"
+    "description": "本地 CTX-Audit 的 DSH 原生适配：手动连接，Settings 内可更换唯一的全局审计工作区。"
   }
 }
