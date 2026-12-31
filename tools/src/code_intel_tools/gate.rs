@@ -89,6 +89,10 @@ struct Snapshot {
     url_tiers: BTreeMap<String, String>,
     chain_count: usize,
     shown_count: usize,
+    /// 链的人工/动态复核投影（chain_id → 三层独立判定）：仅在 opt-in 的 reviewed_profile 口径下参与判定；
+    /// 随快照缓存一起保存（版本盐 v8 起）；旧缓存反序列化缺失时由 serde default 补空，不改写 tier 或普通门禁判决。
+    #[serde(default)]
+    reviewed_chains: BTreeMap<String, Value>,
 }
 
 /// 模板/前端证据面（ui_sinks）轻量投影：
@@ -136,8 +140,10 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
     let id = index::build_id(&loaded.files);
     let auth = auth_map(root, &loaded.files, &id);
     let entries = collect_entries(&loaded.files, &id);
-    let (chains, _stats) =
+    let (mut chains, _stats) =
         chain_scan::candidates(&loaded.files, &entries, &auth, None, None, None, true, 0, Some(root));
+    // 人工/动态复核记录只读核验：投影到快照用于可选的 --strict-reviewed；不改写任何 tier。
+    let confirmation_summary = super::chain_confirmation::annotate_chains_with_reviews(root, &mut chains);
 
     let mut routes: BTreeMap<String, Value> = BTreeMap::new();
     let mut route_guards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -268,8 +274,38 @@ fn load_snapshot(root: &Path) -> Result<Snapshot, String> {
             .iter()
             .filter(|c| c.get("tier").and_then(|v| v.as_str()) == Some("shown"))
             .count(),
+        reviewed_chains: chain_review_projection(&chains, &confirmation_summary),
     })
 }
+
+/// 把每条链的独立复核判定收进快照（按 chain_id）；未命中人工/动态复核的链不入表。
+fn chain_review_projection(chains: &[Value], summary: &Value) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    for c in chains.iter() {
+        let reviewed = c.get("reviewed_confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let dynamic = c.get("dynamic_verified").and_then(|v| v.as_bool()).unwrap_or(false);
+        // 只有生效的人工确认 / 动态验证才进入投影；rejected/likely 的记录不是确认，不参与 reviewed 口径。
+        if !reviewed && !dynamic { continue; }
+        let Some(cid) = c.get("chain_id").and_then(|v| v.as_str()) else { continue };
+        let r = c.get("review");
+        out.insert(cid.to_string(), json!({
+            "reviewed_confirmed": reviewed,
+            "dynamic_verified": dynamic,
+            "confirmed_by_engine": c.get("confirmed_by_engine").and_then(|v| v.as_bool()).unwrap_or(false),
+            "review_id": r.and_then(|r| r.get("id")).cloned().unwrap_or(Value::Null),
+            "human_verdict": r.and_then(|r| r.get("human_verdict")).cloned().unwrap_or(Value::Null),
+            "reviewer": r.and_then(|r| r.get("reviewer")).cloned().unwrap_or(Value::Null),
+            "sink_kind": c.get("sink").and_then(|x| x.get("kind")).cloned().unwrap_or(Value::Null),
+            "sink_file": c.get("sink").and_then(|x| x.get("file")).cloned().unwrap_or(Value::Null),
+            "sink_line": c.get("sink").and_then(|x| x.get("line")).cloned().unwrap_or(Value::Null),
+            "entry_route": c.get("entry").and_then(|x| x.get("route")).cloned().unwrap_or(Value::Null),
+            "evidence_tier": c.get("evidence").and_then(|x| x.get("tier")).cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let _ = summary;
+    out
+}
+
 
 fn string_literals(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
@@ -747,6 +783,12 @@ pub struct GateOptions {
     pub strict_annotations: bool,
     /// 模板/前端证据面（XSS 强汇 / URL 绑定）漂移也阻断（默认仅 warn 提示；CI 严格门禁时用）
     pub strict_ui: bool,
+    /// 人工/本地动态复核口径（opt-in）：head 快照中带生效 `reviewed_confirmed=true` 或
+    /// `dynamic_verified=true` 的链在结论成立时输出独立 verdict（默认降为 warn；配 `reviewed_block` 才 block）。
+    /// 这不是引擎严格证明，不改写 evidence.tier / 普通 `--strict-*` 判决；`light` 模式不评估。
+    pub reviewed_profile: bool,
+    /// 与 `reviewed_profile` 合用：把复核确认链的 verdict 升级为 block（默认 false=warn）。
+    pub reviewed_block: bool,
     /// 豁免规则 JSON（也可放在 <head>/.ctx-audit/gate-allow.json 自动加载）
     pub allow_path: Option<std::path::PathBuf>,
     /// 快照缓存目录（CI 里对 base/head 分别缓存可把冷启动降到热启动）
@@ -919,12 +961,14 @@ fn load_snapshot_light(root: &Path) -> Result<Snapshot, String> {
         url_tiers: ui_proj.url_tiers,
         chain_count,
         shown_count,
+        // 轻量模式不构建链，不做人工复核投影；reviewed_profile 只在完整快照模式生效（报告会标明）。
+        reviewed_chains: BTreeMap::new(),
     })
 }
 
 fn tree_key(file_hash: &BTreeMap<String, u64>) -> u64 {
     // 版本盐：快照结构/判定规则变化时让旧缓存失效
-    let mut acc: u64 = fnv64("gate-snapshot-v7");
+    let mut acc: u64 = fnv64("gate-snapshot-v8");
     let mut items: Vec<(&String, &u64)> = file_hash.iter().collect();
     items.sort();
     for (p, h) in items {
@@ -944,6 +988,20 @@ fn load_snapshot_or_light(root: &Path, light: bool) -> Result<Snapshot, String> 
     }
 }
 
+/// 快照内容还依赖只读复核记录（.ctx-audit/chain-confirmations.json）与本地动态验证白名单开关；
+/// 缓存键必须把这些输入算进去，否则同内容的两棵树（或记录变化前后）会错误共用一份快照。
+fn snapshot_aux_key(root: &Path) -> u64 {
+    let mut acc: u64 = fnv64("ctx-audit-review-aux-v1");
+    let p = root.join(super::chain_confirmation::CHAIN_CONFIRMATIONS_REL);
+    match std::fs::read(&p) {
+        Ok(bytes) => { acc = acc.wrapping_mul(0x100000001b3) ^ fnv64("present"); for b in bytes { acc = acc.wrapping_mul(0x100000001b3) ^ (b as u64); } }
+        Err(_) => { acc = acc.wrapping_mul(0x100000001b3) ^ fnv64("absent"); }
+    }
+    let env_v = std::env::var("CTX_AUDIT_VERIFY_DIR").unwrap_or_default();
+    acc = acc.wrapping_mul(0x100000001b3) ^ fnv64(&env_v);
+    acc
+}
+
 fn load_snapshot_cached(
     root: &Path,
     cache_dir: Option<&Path>,
@@ -953,7 +1011,8 @@ fn load_snapshot_cached(
     let Some(dir) = cache_dir else { return load_snapshot_or_light(root, light) };
     // 有 git tree sha 时完全不用读文件即可判缓存；否则回退到"读文件 + 哈希"。
     let key = match explicit_key {
-        Some(ns) => fnv64(if light { "gate-snapshot-light-v4" } else { "gate-snapshot-v7" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
+        // v8 / light-v5：快照结构增加运行期 reviewed_chains 投影（不写入缓存），版本盐随之递增让旧缓存失效。
+        Some(ns) => fnv64(if light { "gate-snapshot-light-v5" } else { "gate-snapshot-v8" }).wrapping_mul(0x100000001b3) ^ fnv64(ns),
         None => {
             let loaded = super::index::load_files(root);
             let mut file_hash: BTreeMap<String, u64> = BTreeMap::new();
@@ -963,6 +1022,8 @@ fn load_snapshot_cached(
             tree_key(&file_hash)
         }
     };
+    // 复核记录/白名单开关影响快照中的 reviewed_chains，必须进缓存键（内容相同的 base/head 也不能共用）。
+    let key = key.wrapping_mul(0x100000001b3) ^ snapshot_aux_key(root);
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join(format!("{:016x}.json", key));
     if path.exists() {
@@ -1034,7 +1095,39 @@ fn waived(v: &Value, waivers: &[Value]) -> Option<String> {
     None
 }
 
-/// PR 漂移闸门：对比 base/head 两棵源码树（默认选项）。
+/// 人工/本地动态复核口径的独立结论（opt-in）：只读核验过的 reviewed_confirmed / dynamic_verified 链。
+/// 默认 warn 提示（reviewed_block=false）；reviewed_block=true 时 block。
+/// 它不把人工审阅包装成引擎证明：verdict 带 `confirmation_basis`/`not_engine_confirmed=true`，
+/// 且不改变 evidence.tier / by_tier / 普通门禁判决。
+fn reviewed_profile_verdicts(base: &Snapshot, head: &Snapshot, review_block: bool) -> Vec<Value> {
+    let severity = if review_block { "block" } else { "warn" };
+    let mut out: Vec<Value> = Vec::new();
+    for (cid, r) in head.reviewed_chains.iter() {
+        let reviewed = r["reviewed_confirmed"].as_bool().unwrap_or(false);
+        let dynamic = r["dynamic_verified"].as_bool().unwrap_or(false);
+        if !reviewed && !dynamic { continue; }
+        let verdict_kind = if dynamic { "chain_dynamic_fixture_verified" } else { "chain_reviewed_confirmed" };
+        let base_state = base.reviewed_chains.get(cid);
+        let base_reviewed = base_state.and_then(|b| b["reviewed_confirmed"].as_bool()).unwrap_or(false);
+        let base_dynamic = base_state.and_then(|b| b["dynamic_verified"].as_bool()).unwrap_or(false);
+        // 已在 base 中同口径成立的链不算本次漂移；只对“本次新增/新近成立”的复核结论报警。
+        if base_reviewed && (!dynamic || base_dynamic) { continue; }
+        let title = if dynamic { "新增链：本地白名单 fixture 动态复跑验证（非引擎 confirmed，opt-in reviewed 口径）" } else { "新增链：人工复核确认（非引擎 confirmed，opt-in reviewed 口径）" };
+        let route = r["entry_route"].as_str().unwrap_or("");
+        let file = r["sink_file"].as_str().unwrap_or("");
+        let line = r["sink_line"].as_u64().unwrap_or(0);
+        let evidence = format!("chain {} route={} sink={}:{}:{} reviewed_confirmed={} dynamic_verified={} evidence_tier={} reviewer={} review_id={}", cid, if route.is_empty() { "-" } else { route }, file, line, r["sink_kind"].as_str().unwrap_or("?"), reviewed, dynamic, r["evidence_tier"].as_str().unwrap_or("?"), r["reviewer"].as_str().unwrap_or("-"), r["review_id"].as_str().unwrap_or("-"));
+        out.push(verdict(verdict_kind, severity, title, evidence, json!({
+            "chain_id": cid, "route": route, "sink_file": file, "sink_line": line, "sink_kind": r["sink_kind"],
+            "reviewed_confirmed": reviewed, "dynamic_verified": dynamic, "confirmed_by_engine": r["confirmed_by_engine"],
+            "evidence_tier": r["evidence_tier"], "review_id": r["review_id"], "human_verdict": r["human_verdict"], "reviewer": r["reviewer"],
+            "confirmation_basis": if dynamic { "local_whitelisted_fixture_dynamic_reverification" } else { "human_review_declaration_anchor_verified" },
+            "not_engine_confirmed": r["confirmed_by_engine"].as_bool() != Some(true),
+            "review_schema": super::chain_confirmation::CHAIN_CONFIRMATIONS_SCHEMA,
+        })));
+    }
+    out
+}
 pub fn gate_report(base: &Path, head: &Path) -> Result<Value, String> {
     gate_report_with_options(base, head, &GateOptions::default())
 }
@@ -1063,6 +1156,12 @@ pub fn gate_report_with_options(
     let hsnap = hsnap?;
     let (added, modified, deleted, mut verdicts) =
         diff_fields(&bsnap, &hsnap, opts.strict_sinks, opts.strict_annotations, opts.strict_ui);
+    if opts.reviewed_profile && !opts.light {
+        verdicts.extend(reviewed_profile_verdicts(&bsnap, &hsnap, opts.reviewed_block));
+        verdicts.sort_by(|a, b| {
+            (a["severity"].as_str().unwrap_or(""), a["kind"].as_str().unwrap_or("")).cmp(&(b["severity"].as_str().unwrap_or(""), b["kind"].as_str().unwrap_or("")))
+        });
+    }
     let waivers = load_waivers(head, opts.allow_path.as_deref());
     let mut waived_count = 0usize;
     for v in verdicts.iter_mut() {
@@ -1091,7 +1190,7 @@ pub fn gate_report_with_options(
         .filter(|v| v["severity"].as_str() == Some("info"))
         .count();
     let duration_ms = t0.elapsed().as_millis() as u64;
-    Ok(json!({
+    let mut out = json!({
         "schema": GATE_SCHEMA,
         "base": {
             "files": bsnap.file_hash.len(),
@@ -1129,7 +1228,17 @@ pub fn gate_report_with_options(
         },
         "verdicts": verdicts,
         "duration_ms": duration_ms,
-    }))
+    });
+    // 独立复核口径的说明键只在显式 opt-in 时出现：默认报告与旧口径逐字段一致。
+    if opts.reviewed_profile {
+        if let Some(sum) = out["summary"].as_object_mut() {
+            sum.insert("reviewed_profile".to_string(), json!(true));
+            sum.insert("reviewed_block".to_string(), json!(opts.reviewed_block));
+            sum.insert("reviewed_chains_in_head".to_string(), json!(hsnap.reviewed_chains.len()));
+            sum.insert("reviewed_profile_note".to_string(), json!("reviewed_profile=独立人工/本地复核口径（opt-in）：只读核验记录；reviewed_confirmed/dynamic_verified 不改写 evidence.tier，不是引擎 confirmed"));
+        }
+    }
+    Ok(out)
 }
 
 /// 把 gate 报告渲染成 PR 评论用的 Markdown。
@@ -1341,7 +1450,7 @@ public class AdminController {
         let strict = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: true, strict_annotations: false, strict_ui: false, allow_path: None, cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: true, strict_annotations: false, strict_ui: false, reviewed_profile: false, reviewed_block: false, allow_path: None, cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         let kinds: Vec<&str> = strict["verdicts"]
@@ -1405,7 +1514,7 @@ public class B {
         let r = gate_report_with_options(
             &base,
             &head,
-            &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
+            &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: false, reviewed_profile: false, reviewed_block: false, allow_path: Some(allow), cache_dir: None, cache_keys: None, light: false },
         )
         .unwrap();
         assert_eq!(r["summary"]["blocks"], 0);
@@ -1438,7 +1547,7 @@ public class A {
         assert!(kinds.contains(&"ui_xss_sink_added"), "default should report ui_xss_sink_added as warn: {kinds:?} {}", default["verdicts"]);
         assert_eq!(default["summary"]["blocks"], 0, "UI drift is advisory by default");
         assert_eq!(default["summary"]["exit_code"], 0);
-        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, reviewed_profile: false, reviewed_block: false, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
         let sv: Vec<&Value> = strict["verdicts"].as_array().unwrap().iter().collect();
         let ui = sv.iter().find(|v| v["kind"] == "ui_xss_sink_added").expect("strict should still report ui_xss_sink_added");
         assert_eq!(ui["severity"], "block", "strict_ui promotes UI drift to block: {ui}");
@@ -1446,7 +1555,7 @@ public class A {
         assert_eq!(strict["summary"]["exit_code"], 2);
         assert_eq!(strict["summary"]["strict_ui"], true);
         // 同一棵树自比较：strict_ui 下 0 verdicts、exit_code 0（不误报自身）。
-        let same = gate_report_with_options(&base, &base, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        let same = gate_report_with_options(&base, &base, &GateOptions { strict_sinks: false, strict_annotations: false, strict_ui: true, reviewed_profile: false, reviewed_block: false, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
         assert_eq!(same["verdicts"].as_array().unwrap().len(), 0, "self compare should have no verdicts: {}", same["verdicts"]);
         assert_eq!(same["summary"]["exit_code"], 0);
     }
@@ -1490,7 +1599,7 @@ public class AdminController {
         assert!(dk.contains(&"annotation_regression"), "default should warn annotation_regression: {dk:?} {}", default["verdicts"]);
         let warn_v = default["verdicts"].as_array().unwrap().iter().find(|v| v["kind"] == "annotation_regression").unwrap();
         assert_eq!(warn_v["severity"], "warn", "default annotation_regression is warn: {warn_v}");
-        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: true, strict_ui: false, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
+        let strict = gate_report_with_options(&base, &head, &GateOptions { strict_sinks: false, strict_annotations: true, strict_ui: false, reviewed_profile: false, reviewed_block: false, allow_path: None, cache_dir: None, cache_keys: None, light: false }).unwrap();
         let sv = strict["verdicts"].as_array().unwrap();
         let blk = sv.iter().find(|v| v["kind"] == "annotation_regression").expect("strict should report annotation_regression");
         assert_eq!(blk["severity"], "block", "strict_annotations promotes annotation_regression to block: {blk}");
@@ -1562,7 +1671,7 @@ fn native_linked_xss_sink_still_blocks_strict_sinks() {
         linked_sinks: if linked { [("app/X.java".to_string(), "xss".to_string())].into_iter().collect() } else { BTreeSet::new() },
         indirect_sinks: BTreeSet::new(), auth_patterns: BTreeMap::new(), route_annotations: BTreeMap::new(),
         ui_candidates: BTreeSet::new(), ui_tiers: BTreeMap::new(), url_candidates: BTreeSet::new(), url_tiers: BTreeMap::new(),
-        chain_count: if linked { 1 } else { 0 }, shown_count: 0,
+        chain_count: if linked { 1 } else { 0 }, shown_count: 0, reviewed_chains: BTreeMap::new(),
     };
     let base = mk(false);
     let head = mk(true);

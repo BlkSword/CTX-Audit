@@ -118,8 +118,10 @@ provenance，实测同一位置 3KB vs 10KB。只有需要 `reachability` / `dis
 | `by_rule` / `by_type` / `by_severity` | `scan_code` 报告 | 严重度过滤后 finding 集的计数：`by_rule` 按**检测器**（regex/AST/污点/跨文件），`by_type` 按漏洞类型。`by_rule` 回答“是哪个检测器报的”，不是置信度判定 |
 | `taint_confirmed` / `taint_confirmation` | `scan_code` findings 与报告 | **仅**挂在经审阅 `taint-confirmation/v1` 记录（`.ctx-audit/taint-confirmations.json`）恢复一档的 finding 上：捕获参数源通过锚点原文/作用域/绑定校验后 low→medium。报告级 `taint_confirmed` 是条数。审阅确认只核定来源归属，**不是**自动确认、动态验证或最终漏洞判定；未确认 finding 省略这两个键 |
 | `confirmed_by_engine` / `reviewed_confirmed` / `dynamic_verified` | 链记录（JSON / `chain_dossier`，CLI `chain`、`triage`） | 三个**独立布尔**：`confirmed_by_engine` 是严格引擎门（同一函数请求参数证明到达 sink 实参；启发式和跨函数摘要永不置真）；`reviewed_confirmed` 是人工对 `.ctx-audit/chain-confirmations.json` 的声明经锚点整行 SHA-256 + 原文 + 步骤绑定核验后成立（`likely`/`rejected` 不算确认）；`dynamic_verified` 只在白名单本地 fixture 实跑 `payload_verified` 且 evidence 摘要匹配时为真。三者都不改 `evidence.tier`；后两者不是引擎证明，须分开读 |
+| `reviewed_profile`（opt-in） | `triage --reviewed-profile`、`gate --reviewed-profile [--reviewed-block]`、带复核口径的 truth 评测 | **独立、显式开启的复核口径**：带生效 `reviewed_confirmed` 或 `dynamic_verified` 的链 lead 在开启时按 P1 排序（`priority_basis`、`base_priority`、`reviewed_profile_promoted=true`）；truth 评测只追加独立 `reviewed_profile` 块（reviewed/dynamic 各自覆盖的 finding 与 lead id），复核标记本身不是命中判据，引擎仍按文本模式匹配返回的每条 lead，复核链被提升进入截断窗口时可在引擎口径成为弱命中；开启后复核链前移为 P1 会改变 `--limit` 截断窗口组成，窗口内引擎统计（precision、distinct 等）可能随之变化，opt-in 数字应与默认跑分分开对照（例如 100-lead 窗口里两条 P1 提升会把原本在窗口内的独立强证据 lead 挤出）。引擎命中规则本身不变。gate 只对本次 head 新成立的复核链输出 `chain_reviewed_confirmed`/`chain_dynamic_fixture_verified` verdict（默认 warn，`reviewed_block` 才 block）；三者都不改 `evidence.tier` 或 `confirmed_by_engine`。未开启时默认输出与旧口径一致；`light` 快照不评估；快照缓存键包含复核记录字节与 `CTX_AUDIT_VERIFY_DIR` |
 | `sink_dead` / `sink_callers` | native 链记录 | `sink_callers` 数汇所在函数在生产代码里的名字级调用点数（Java 方法；Python/Rust/Go 按模块限定）。`sink_dead=true` 只在确定是 **private** Java 方法零调用且非框架回调/入口（或旧 Python/Rust/Go 路径）时给出——未建模时省略该键，**省略不等于存活/已证明**。死代码只是评分提示，不是可达性证明 |
-| `controllability_proof` / `controllability_rejection` | 链记录 | `controllability_proof` 带控制证据及其 `kind`/`confirmation_eligible`：`intraproc_request_param_def_use`（同函数严格门，可确认）vs `interproc_request_param_summary`（沿链组合的保守函数摘要，**不可**单独确认）。`controllability_rejection` 说明未建立控制证据的原因（`stage`/`kind`/`reason`/`detail`）。摘要或拒绝都是证据材料，不是漏洞判定 |
+| `controllability_proof` / `controllability_rejection` | 链记录 | `controllability_proof` 带控制证据及其 `kind`/`confirmation_eligible`：`intraproc_request_param_def_use`（同函数严格门，可确认）vs `interproc_request_param_summary`（沿链组合的保守函数摘要，**不可**单独确认）。仅 Java 同 arity 重载时，摘要层可按调用点静态实参类型做有限唯一消歧（字面量、`new T(...)`、强转、已声明的局部变量/形参如数组或流变量、数组下标、少数 Servlet 返回类型与保守 JDK/Servlet 父子类型表）；类型未知、多命中/零命中或非 Java 仍记 `ambiguous_overloaded_callee`，静态类型唯一选中另一个重载时记 `callee_definition_mismatch`。这是有限静态类型消歧，不是完整类型系统或别名/对象模型。`controllability_rejection` 说明未建立控制证据的原因（`stage`/`kind`/`reason`/`detail`）。摘要或拒绝都是证据材料，不是漏洞判定 |
+| `template_dataflow` / `datatable_row` / 注解 SQL | 模板桥接链记录与 `facts.template_dataflow` | 仅启发式静态证据（`template-dataflow/v1`、`tier=heuristic`、`establishes_confirmed=false`，不改链 tier/优先级）：模板变量→model 属性→service→mapper→表/列；DataTable `row.*` 变量与同列 formatter 的 `value` 经模板内 `prefix` + `url: prefix + "/list"` 字面量定位 POST/GET 列表 handler → service → mapper select → resultMap/列（无 resultMap 时仅按 SQL 中真实出现的 camelCase→snake_case 列回退）；未解析字段带 `reason` 且不编造列。写侧只认同表同列写语句（XML 或 `@Insert/@Update`；update 只看 WHERE 之前的 SET 段，insert 只看 VALUES 之前的列清单，单行 SQL 也按关键字截断），再由 mapper 方法→service 实现→controller handler 调用点给出 `permission_value`/`annotation_state`/`xss_route_excluded`。XML 无对应 statement 时回退 Mapper 注解 SQL（`@Select/@Insert/@Update/@Delete`，含多行括号/数组与 `@Results/@Result` property→column），输出 `statement_kind="annotation_sql"`、`xml_file=null`、`annotation_name`/`annotation_line`。汇总单独报账（`datatable_row_variables_attempted/resolved`、`datatable_row_write_routes_total` 等）；全部为启发式，不证明实际渲染、字段赋值控制或运行期参数绑定 |
 
 ### 3.2 `provenance` 与 `uncertainty`
 
@@ -235,6 +237,8 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 `ctx-audit chain-review <PATH> --id <CHAIN_ID> [-o json|md]` 按链打印可填写的 `chain-confirmation/v1` 模板：锚点原文摘录与整行 SHA-256 已按当前源码算好，reviewer/basis/verdict 留空。`chain-review <PATH> --status` 只报告 `.ctx-audit/chain-confirmations.json` 的文件级状态。
 两者都只读：不写项目文件、不执行动态验证，也不会自己把链标成 confirmed。填好的记录在下次 `chain` / `triage` 重算时由引擎逐条核验：`reviewed_confirmed=true` 只表示人工声明通过锚点与步骤绑定校验；`dynamic_verified=true` 需要 `CTX_AUDIT_VERIFY_DIR` 白名单内的本地 fixture 实跑达到 `payload_verified` 且 `evidence_sha256` 匹配。二者都不改 `evidence.tier` 或 `confirmed_by_engine`。污点 finding 的同类审阅记录是 `.ctx-audit/taint-confirmations.json`（`taint-confirmation/v1`）。
 
+**额外 opt-in 口径**（默认引擎标定不变）：`triage --reviewed-profile` 把经核验的复核记录在 reviewed 口径中排为 P1，并在 facts/triage truth 评测中追加独立 `reviewed_profile` 块（引擎 truth 指标不变）；`gate --reviewed-profile [--reviewed-block]` 输出独立的 `chain_reviewed_confirmed` / `chain_dynamic_fixture_verified` verdict（默认 warn，加 `--reviewed-block` 才 block，`light` 不评估）。这些 flag 不会让链变成 `confirmed_by_engine`；动态记录只在白名单 `CTX_AUDIT_VERIFY_DIR` 的本地 fixture 上重跑生效，不是对真实目标的动态测试。
+
 ---
 
 ## 6. 输出契约（除任务另有要求外输出 JSON）
@@ -312,7 +316,7 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 | `audit_workflow` | — | `triage_limit` `chain_limit` `deep_limit` `stop_after` | 10–18KB |
 | `autopilot` | — | `budget`(1–20) `verify` `poc` | ~3.3KB |
 | `poc_package` | `chain_id` 或 `entry_*`+`sink_*` | — | ~3.7KB |
-| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` `strict_annotations` `strict_ui` | 0.9KB+ |
+| `pr_drift_gate` | `base` `head` | `light` `strict_sinks` `strict_annotations` `strict_ui` `reviewed_profile` `reviewed_block` | 0.9KB+ |
 
 **F. 候选源**
 
@@ -320,7 +324,7 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 |---|---|---|---|
 | `scan_code` | — | `mode`(rules/taint/deep) `min_severity` `limit`(50, 0=200, 上限 500) | 1–23KB |
 
-`scan_code` 同时返回 `preview_limit` / `previewed`（与 `total` / `after_severity_filter` / `returned` / `truncated` 并列），可区分 findings 预览与全量；`pr_drift_gate` 保留 `strict_sinks`，新增 `strict_annotations`（注解回退/注解消费者缺失升 block）与 `strict_ui`（模板/前端 XSS、URL 绑定证据面新增或升级为结构性升 block），默认均为 warn。 扫描报告里的链是候选材料：`candidate_chains` / 链记录带 `evidence.tier`（`confirmed` / `structural` / `heuristic`）、三个独立确认布尔（`confirmed_by_engine`、`reviewed_confirmed`、`dynamic_verified`，见 §3.1）、`controllability_proof`（同函数严格证明 vs 不可确认的 `interproc_request_param_summary`）与 `controllability_rejection`。只有 `confirmed_by_engine=true` 表示引擎严格门成立；人工/动态确认、跨函数摘要、模板桥接候选都不会成为 engine-confirmed 链。
+`scan_code` 同时返回 `preview_limit` / `previewed`（与 `total` / `after_severity_filter` / `returned` / `truncated` 并列），可区分 findings 预览与全量；`pr_drift_gate` 保留 `strict_sinks`，新增 `strict_annotations`（注解回退/注解消费者缺失升 block）与 `strict_ui`（模板/前端 XSS、URL 绑定证据面新增或升级为结构性升 block），默认均为 warn。 扫描报告里的链是候选材料：`candidate_chains` / 链记录带 `evidence.tier`（`confirmed` / `structural` / `heuristic`）、三个独立确认布尔（`confirmed_by_engine`、`reviewed_confirmed`、`dynamic_verified`，见 §3.1）、`controllability_proof`（同函数严格证明 vs 不可确认的 `interproc_request_param_summary`）与 `controllability_rejection`。只有 `confirmed_by_engine=true` 表示引擎严格门成立；人工/动态确认、跨函数摘要、模板桥接候选都不会成为 engine-confirmed 链。MCP `pr_drift_gate` 的 `reviewed_profile=true` 与 CLI 的同名 opt-in 口径一致（追加独立 verdict），`reviewed_block=true` 只把这些 verdict 升为 block。
 
 **G. 证据面与版本归因面**
 

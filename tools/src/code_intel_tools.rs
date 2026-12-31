@@ -484,6 +484,8 @@ impl CodeIntelTool {
                 bool_param("strict_sinks", "受保护接口新增危险汇也阻断"),
         bool_param("strict_annotations", "方法级权限注解回退（covered→absent）也阻断（默认仅 warn）"),
                 bool_param("strict_ui", "模板/前端证据面（XSS 强汇或 URL 绑定）新增/升级也阻断（默认仅 warn）"),
+                bool_param("reviewed_profile", "独立复核口径（opt-in）：人工复核/白名单本地 fixture 动态验证的链输出独立 verdict（默认 warn，不改 tier）"),
+                bool_param("reviewed_block", "与 reviewed_profile 合用：复核确认链 verdict 升级为 block（默认 false=warn）"),
                 bool_param("light", "轻量快照（只做路由/守卫/汇，不做反向可达 BFS）"),
             ],
             IntelKind::CandidateChains => vec![
@@ -3437,6 +3439,8 @@ all_chains.extend(sa_token_security_chains(policy_files));
                     strict_sinks: input["strict_sinks"].as_bool().unwrap_or(false),
         strict_annotations: input["strict_annotations"].as_bool().unwrap_or(false),
                     strict_ui: input["strict_ui"].as_bool().unwrap_or(false),
+                    reviewed_profile: input["reviewed_profile"].as_bool().unwrap_or(false),
+                    reviewed_block: input["reviewed_block"].as_bool().unwrap_or(false),
                     allow_path: None,
                     cache_dir: None,
                     cache_keys: None,

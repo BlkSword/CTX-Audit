@@ -103,7 +103,7 @@ fn interproc_rejection_label(reason: &str) -> &'static str {
         "call_site_not_found_in_caller" => "调用者函数体内未找到对应 callee 的调用点",
         "no_bound_request_param" => "HTTP handler 没有可绑定的请求数据形参",
         "constant_or_literal_only" => "sink/调用实参是纯字面量或常量拼接（不含请求参数值）",
-        "ambiguous_overloaded_callee" => "同名同参数个数的多个定义：名字级链无法唯一消歧，不做重载/类型推断",
+        "ambiguous_overloaded_callee" => "同名同参数个数的多个定义：Java 摘要层按调用点静态类型（字面量/new/强转/已声明的局部变量与形参等）仍无法唯一消歧，或非 Java / 类型未知，不做猜测",
         "callee_takes_no_arguments" => "被调函数无参数，摘要无实参可传",
         "callee_arity_mismatch" => "调用点实参个数与定位到的定义形参个数不一致（疑似名字级重载误连）",
         "callee_definition_mismatch" => "调用实参个数对应的定义不是链上定位到的定义（疑似名字级重载误连）",
@@ -249,6 +249,12 @@ pub(crate) fn template_render_links(project: &Path) -> std::collections::BTreeMa
 
 /// 统一分诊报告（CLI `ctx-audit triage` 共用）。
 pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>) -> Result<Value, String> {
+    audit_triage_report_with_profile(project, limit, scan_mode, false)
+}
+
+/// 统一分诊报告的复核口径入口（`reviewed_profile=true` 时把人工审阅确认 / 本地动态验证的链
+/// 作为独立 P1 口径，不改写 evidence.tier / confirmed_by_engine / 默认报告）。
+pub fn audit_triage_report_with_profile(project: &Path, limit: usize, scan_mode: Option<&str>, reviewed_profile: bool) -> Result<Value, String> {
     // --scan 时上限放宽到 800（默认 400；limit=0 仍 200），因为 scan 档会加数百条 leads，
     // 否则低严重度的真实污点命中（如 RuoYi Log Injection low / AsyncFactory:120）会被截断。
     let cap = if limit == 0 { 200usize } else if scan_mode.map(|s| !s.trim().is_empty()).unwrap_or(false) { limit.clamp(1, 800) } else { limit.clamp(1, 400) };
@@ -544,13 +550,19 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         // 模板桥接链的渲染关系仅是启发式链接（evidence.tier=heuristic），不是调用图证据：
         // 降为 P3 弱线索，避免 89 条桥接候选挤占默认窗口里的 native P2 / P3 证据；链候选总数与 tier 不变。
         let template_bridge = ev["template_chain"].as_bool() == Some(true);
-        let p = match (tier, has_entry) {
+        let reviewed_ok = c["reviewed_confirmed"].as_bool() == Some(true);
+        let dynamic_ok = c["dynamic_verified"].as_bool() == Some(true);
+        let mut p = match (tier, has_entry) {
             ("confirmed", _) => 1u8,
             (_, _) if template_bridge => 3u8,
             ("structural", true) => 2u8,
             (_, true) => 2u8,
             _ => 3u8,
         };
+        // 复核口径（opt-in）：人工审阅确认 / 白名单本地 fixture 动态验证的链在显式开启时按 P1 排；
+        // 这是独立口径，不改写 evidence.tier/killed_at/score/confirmed_by_engine。
+        let reviewed_promoted = reviewed_profile && (reviewed_ok || dynamic_ok);
+        if reviewed_promoted { p = 1u8; }
         let chain_id = c["chain_id"].as_str().unwrap_or("");
         let interproc_gap: Option<String> = if is_interproc_summary_proof(&c["controllability_proof"]) {
             if killed == "control" { Some("跨函数摘要控制证据未能到达 sink 的可注入实参（见 controllability_rejection）".to_string()) } else { None }
@@ -588,7 +600,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
                 "无（严格证据级已通过；仍需人工/动态终验）".to_string()
             } else if is_interproc_summary_proof(&c["controllability_proof"]) {
                 if killed.is_empty() {
-                    "已通过证据漏斗并取得跨函数函数摘要控制证据（controllability_proof.kind=interproc_request_param_summary，confirmation_eligible=false）：摘要只沿既有名字级调用图组合、不做类型/重载/别名/对象建模，不足以 confirmed；仍需同函数严格证明或人工/动态复核".to_string()
+                    "已通过证据漏斗并取得跨函数函数摘要控制证据（controllability_proof.kind=interproc_request_param_summary，confirmation_eligible=false）：摘要沿既有名字级调用图组合，仅对 Java 同 arity 重载按调用点静态类型做有限唯一消歧、不做完整类型系统/别名/对象建模，不足以 confirmed；仍需同函数严格证明或人工/动态复核".to_string()
                 } else if killed == "control" {
                     interproc_gap.clone().unwrap_or_default()
                 } else {
@@ -641,6 +653,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             o.insert("reviewed_confirmed".to_string(), json!(c["reviewed_confirmed"].as_bool().unwrap_or(false)));
             o.insert("dynamic_verified".to_string(), json!(c["dynamic_verified"].as_bool().unwrap_or(false)));
             o.insert("review".to_string(), c.get("review").cloned().unwrap_or(Value::Null));
+            if reviewed_profile {
+                o.insert("reviewed_profile_enabled".to_string(), json!(true));
+                o.insert("reviewed_profile_promoted".to_string(), json!(reviewed_promoted));
+                if reviewed_promoted {
+                    o.insert("base_priority".to_string(), json!(priority_label(match (tier, has_entry) { ("confirmed", _) => 1u8, (_, _) if template_bridge => 3u8, ("structural", true) => 2u8, (_, true) => 2u8, _ => 3u8 })));
+                    o.insert("priority_basis".to_string(), json!(if dynamic_ok { "reviewed_profile:dynamic_verified(local_whitelisted_fixture)" } else { "reviewed_profile:reviewed_confirmed(human_review_declaration)" }));
+                }
+            }
         }
         leads.push(lead);
     }
@@ -1020,8 +1040,12 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
         "proof_kind": "interproc_request_param_summary",
         "confirmation_eligible": false,
         "basis": "param_summary",
-        "note": "函数级摘要沿既有名字级调用图组合（param→return / 局部纯变换 / store 记录 / sink 实参）；不做类型/重载/别名/对象建模，不新建边，不升 confirmed。只有 kind=intraproc_request_param_def_use 且 confirmation_eligible=true 才触发 confirmed。"
+        "note": "函数级摘要沿既有名字级调用图组合（param→return / 局部纯变换 / store 记录 / sink 实参）；不做完整类型系统/别名/对象建模，不新建边，不升 confirmed；Java 同 arity 重载可做有限静态类型唯一消歧（未知仍拒）。只有 kind=intraproc_request_param_def_use 且 confirmation_eligible=true 才触发 confirmed。"
     });
+    // 复核口径（opt-in）：独立计数与 P1 提升；绝不改 tier/score/confirmed_by_engine。
+    let reviewed_chain_ids: Vec<String> = chains.iter().filter(|c| c["reviewed_confirmed"].as_bool() == Some(true)).filter_map(|c| c["chain_id"].as_str().map(|s| s.to_string())).collect();
+    let dynamic_chain_ids: Vec<String> = chains.iter().filter(|c| c["dynamic_verified"].as_bool() == Some(true)).filter_map(|c| c["chain_id"].as_str().map(|s| s.to_string())).collect();
+    let reviewed_profile_promoted_ids: Vec<String> = chains.iter().filter(|c| c["reviewed_confirmed"].as_bool() == Some(true) || c["dynamic_verified"].as_bool() == Some(true)).filter_map(|c| c["chain_id"].as_str().map(|s| s.to_string())).collect();
     let mut out = json!({
         "schema": "audit-triage/v1",
         "project": bundle["project"].clone(),
@@ -1134,7 +1158,7 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
             "facts 只陈述引擎读到/没读到的事实；absent 注解不等于未授权",
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
             "候选链 killed_at 非空的条目表示被漏斗某一级淘汰，仅作排序与线索，不要当发现",
-            "controllability_proof.kind=interproc_request_param_summary 是沿名字级调用图组合的跨函数函数摘要控制证据（controllability_basis=param_summary，confirmation_eligible=false），不做类型/重载/别名/对象建模，不升 confirmed；controllability_rejection 记录摘要在哪条不传播规则/调用实参上失败",
+            "controllability_proof.kind=interproc_request_param_summary 是沿名字级调用图组合的跨函数函数摘要控制证据（controllability_basis=param_summary，confirmation_eligible=false），不做完整类型系统/别名/对象建模，不升 confirmed；Java 同 arity 重载仅按调用点静态类型有限消歧，未知仍拒；controllability_rejection 记录摘要在哪条不传播规则/调用实参上失败",
             "只有 controllability_proof.kind=intraproc_request_param_def_use 且 confirmation_eligible=true（同一 handler 函数体严格请求参数污点）才可进 confirmed",
             "config 来源的条目是 application 配置的原文事实（xss.excludes/csrf/druid/springdoc 开关），不是漏洞结论；须结合端点覆盖与模板/规则证据读",
             "模板 XSS 桥接链（evidence.template_chain=true）来自 ui structural 候选 + handler_window_view_literal 启发式渲染链接，并附 template_dataflow（变量抽取/model→service→mapper→表列/写侧同列语句与路由注解/输出与过滤器事实）：全部是启发式静态证据，tier=heuristic、killed_at=reach、controllability=unknown，establishes_confirmed=false；不是 native 调用图/confirmed 证明，永不计 confirmed；heuristic/命中守卫的模板候选不接；沿用 ui 侧表达式/字面量判定；ui lead 的 render_links 仍只是入口线索，chain lead 才是链层候选；日志/跨方法污点见 scan --taint 覆盖边界",
@@ -1142,6 +1166,30 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
     });
     if let Some(o) = out.as_object_mut() {
         o.insert("scan_mode".to_string(), json!(scan_mode.unwrap_or("")));
+    }
+    if reviewed_profile {
+        // 独立复核口径只在显式 opt-in 时写入：默认报告全部键与旧口径逐字段一致。
+        // 先在独立对象里组装 facts.chains.reviewed_profile，再统一插入，避免对 out 的嵌套可变借用冲突。
+        let fps = json!({
+            "enabled": true,
+            "basis": "opt-in 独立口径：reviewed_confirmed（人工审阅声明，锚点核验）/ dynamic_verified（白名单本地 fixture 复跑）不是引擎 confirmed，也不作为引擎命中计入；evidence.tier / confirmed_by_engine / 默认优先级均不改写。开启后复核链前移为 P1 会改变 --limit 截断窗口的组成，窗口内引擎统计可能随窗口变化",
+            "variables": {"reviewed_confirmed": reviewed_chain_ids.len(), "dynamic_verified": dynamic_chain_ids.len()},
+            "promoted_chain_ids": reviewed_profile_promoted_ids.clone(),
+            "promoted_count": reviewed_profile_promoted_ids.len(),
+            "note": "被复核链在 leads 中按 P1 排序并带 priority_basis（base_priority=原档位），不改 tier/score/确认布尔；--limit 截断时窗口内引擎统计可能因窗口组成变化而变；未开启时不出现本键",
+        });
+        if let Some(chains_facts) = out.get_mut("facts").and_then(|f| f.get_mut("chains")).and_then(|c| c.as_object_mut()) {
+            chains_facts.insert("reviewed_profile".to_string(), fps);
+        }
+        let top = json!({
+            "enabled": true,
+            "basis": "独立复核口径：人工审阅确认（chain-confirmation/v1 reviewed_confirmed）与本地白名单 fixture 动态验证（dynamic_verified）按 P1 排序；不改写 evidence.tier/killed_at/score/confirmed_by_engine，也不是引擎严格证明；--limit 截断时窗口内引擎统计可能因 P1 重排改变窗口组成而变化",
+            "promoted_chain_ids": reviewed_profile_promoted_ids.clone(),
+            "promoted_count": reviewed_profile_promoted_ids.len(),
+            "by_priority_override": "leads 中复核链 priority=P1、priority_rank=1，并带 reviewed_profile_promoted=true、base_priority、priority_basis",
+            "note": "默认（未开启 --reviewed-profile）报告与旧口径逐字段一致；开启后只改这些复核链的 priority/priority_rank 与排序（以及由排序导致的返回窗口组成），不改证据字段/tier/score/确认布尔。--limit 截断时窗口内引擎统计可能变化；reviewed_profile 块本身独立另列",
+        });
+        if let Some(o) = out.as_object_mut() { o.insert("reviewed_profile".to_string(), top); }
     }
     Ok(out)
 }
@@ -1155,6 +1203,14 @@ pub fn audit_triage_report(project: &Path, limit: usize, scan_mode: Option<&str>
 /// `strong_hit`（强证据：如 ui xss 结构性、scan AstTaintScanner 等）；仅命中泛化 `match_any` 者为 `weak_hit`
 /// （如 url_binding 同文件、permission 同文件、同文件 Prototype Pollution）。未给强模式的 finding 全部按 strong 计（兼容旧真值）。
 pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
+    evaluate_triage_truth_with_profile(data, truth, false)
+}
+
+/// 复核口径入口（opt-in）：reviewed_profile=true 时在旧有 triage-truth-eval/v1 上只追加独立的
+/// reviewed_profile 块（人工审阅确认 / 白名单本地 fixture 动态验证的 lead 覆盖了哪些 truth finding）。
+/// 引擎口径 matched_findings/strong_recall 等的计算方式不变，也不把复核记录算作引擎强证据；
+/// 但开启 reviewed_profile 时 P1 重排会改变 --limit 截断窗口组成，窗口内引擎统计（如 precision、distinct）可能随之变化。
+pub fn evaluate_triage_truth_with_profile(data: &Value, truth: &Value, reviewed_profile: bool) -> Value {
     let leads = data["leads"].as_array().cloned().unwrap_or_default();
     let truth_items = truth["findings"].as_array().cloned().unwrap_or_default();
     let lead_blob = |l: &Value| -> String {
@@ -1180,6 +1236,28 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let mut matched_sources: std::collections::BTreeMap<String, usize> = Default::default();
     // 每个 finding 的独立强证据集合（lead id 去重）→ per_finding.strong_evidence_lead_ids / strong_evidence_count。
     let mut strong_evidence_all: std::collections::BTreeSet<String> = Default::default();
+    // 复核口径（opt-in）独立计数：reviewed_confirmed / dynamic_verified 的 lead 不参与引擎口径 recall/precision。
+    let mut rev_matched = 0usize;
+    let mut rev_strong_matched = 0usize;
+    let mut rev_dyn_matched = 0usize;
+    let mut rev_dyn_strong_matched = 0usize;
+    let mut rev_matched_evidence_expected = 0usize;
+    let mut rev_strong_matched_evidence_expected = 0usize;
+    let mut rev_any_leads: std::collections::BTreeSet<String> = Default::default();
+    let mut rev_strong_leads: std::collections::BTreeSet<String> = Default::default();
+    let mut rev_dyn_any_leads: std::collections::BTreeSet<String> = Default::default();
+    let mut rev_dyn_strong_leads: std::collections::BTreeSet<String> = Default::default();
+    let mut verified_leads: std::collections::BTreeSet<String> = Default::default();
+    let mut rev_confirmed_leads_returned = 0usize;
+    let mut dynamic_verified_leads_returned = 0usize;
+    for l in leads.iter() {
+        let lid = l["id"].as_str().unwrap_or("").to_string();
+        let rc = l["reviewed_confirmed"].as_bool() == Some(true);
+        let dv = l["dynamic_verified"].as_bool() == Some(true);
+        if rc { rev_confirmed_leads_returned += 1; }
+        if dv { dynamic_verified_leads_returned += 1; }
+        if (rc || dv) && !lid.is_empty() { verified_leads.insert(lid); }
+    }
     for t in truth_items.iter() {
         let tid = t["id"].as_str().unwrap_or("");
         let pats: Vec<String> = t["match_any"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
@@ -1211,6 +1289,17 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
             if any_hit || strong_hit {
                 let lid = l["id"].as_str().unwrap_or("").to_string();
                 let lsrc = l["source"].as_str().unwrap_or("?").to_string();
+                // 复核口径的命中 lead id 集合：只在已有文本证据命中 truth 模式时收集。
+                let is_rc = l["reviewed_confirmed"].as_bool() == Some(true);
+                let is_dv = l["dynamic_verified"].as_bool() == Some(true);
+                if is_rc && !lid.is_empty() {
+                    rev_any_leads.insert(lid.clone());
+                    if strong_hit { rev_strong_leads.insert(lid.clone()); }
+                }
+                if is_dv && !lid.is_empty() {
+                    rev_dyn_any_leads.insert(lid.clone());
+                    if strong_hit { rev_dyn_strong_leads.insert(lid.clone()); }
+                }
                 any_truth_lead_ids.insert(lid.clone());
                 if strong_hit {
                     strong_hits += 1;
@@ -1230,8 +1319,30 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         let evidence_expected = t.get("evidence_expected").and_then(|v| v.as_bool()).unwrap_or(true);
         if matched { matched_count += 1; }
         if strong_matched { strong_count += 1; }
+        // 复核口径（opt-in）：分别按 reviewed_confirmed（人工声明）与 dynamic_verified（白名单本地 fixture 实跑）
+        // 统计该 finding 的匹配 / 强匹配；只用于独立块，不进引擎 matched_findings / strong_recall / precision。
+        let hit_flags = |l: &Value| -> (bool, bool) {
+            let blob = lead_blob(l);
+            let any_hit = pats.iter().any(|p| blob.contains(p.as_str()));
+            let strong_hit = if has_strong_spec {
+                strong_pats.iter().any(|p| blob.contains(p.as_str()))
+                    || strong_all.iter().any(|g| g.iter().all(|p| blob.contains(p.as_str())))
+            } else { any_hit };
+            (any_hit || strong_hit, strong_hit)
+        };
+        let rev_hit_any = leads.iter().any(|l| l["reviewed_confirmed"].as_bool() == Some(true) && hit_flags(l).0);
+        let rev_hit_strong = leads.iter().any(|l| l["reviewed_confirmed"].as_bool() == Some(true) && hit_flags(l).1);
+        let dyn_hit_any = leads.iter().any(|l| l["dynamic_verified"].as_bool() == Some(true) && hit_flags(l).0);
+        let dyn_hit_strong = leads.iter().any(|l| l["dynamic_verified"].as_bool() == Some(true) && hit_flags(l).1);
+        if rev_hit_any { rev_matched += 1; }
+        if rev_hit_strong { rev_strong_matched += 1; }
+        if dyn_hit_any { rev_dyn_matched += 1; }
+        if dyn_hit_strong { rev_dyn_strong_matched += 1; }
+        if rev_hit_any && evidence_expected { rev_matched_evidence_expected += 1; }
+        if rev_hit_strong && evidence_expected { rev_strong_matched_evidence_expected += 1; }
         if evidence_expected {
             evidence_expected_total += 1;
+
             if strong_matched { strong_evidence_expected += 1; }
         }
         if hits.iter().any(|h| h["triage_id"].as_str().map(|s| s.starts_with('T')).unwrap_or(false)) { in_returned_count += 1; }
@@ -1254,7 +1365,7 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
     let recall = if total > 0 { (matched_count as f64) / (total as f64) } else { 0.0 };
     let strong_recall = if total > 0 { (strong_count as f64) / (total as f64) } else { 0.0 };
     let strong_recall_evidence_expected = if evidence_expected_total > 0 { (strong_evidence_expected as f64) / (evidence_expected_total as f64) } else { 0.0 };
-    json!({
+    let mut out = json!({
         "schema": "triage-truth-eval/v1",
         "truth_target": truth["target"].clone(),
         "truth_findings": total,
@@ -1279,7 +1390,39 @@ pub fn evaluate_triage_truth(data: &Value, truth: &Value) -> Value {
         "matched_lead_sources": matched_sources,
         "per_finding": per_finding,
         "note": "以历史审计 findings 为真值评估 triage 覆盖：match_any 为子串匹配（file/route/fact/kind 等），只表示“引擎的 leads 覆盖了该发现的相关证据/事实”，不等于引擎独立发现了漏洞；match_strong_any 命中为强证据（strong_hit）；strong_hits 是命中次数，strong_evidence_count 是同一 finding 下按 lead id 去重后的独立强证据条数，strong_evidence_leads_distinct 是跨 finding 的独立强证据 lead 数；仅 match_any 命中为弱证据（weak_hit）；evidence_expected=false 的发现（如配置/口令策略类）不计入 strong_recall_evidence_expected 分母；未命中=当前 leads 无对应内容（可能需 --scan 或人工）。",
-    })
+    });
+    if reviewed_profile {
+        // 独立复核口径块：只回答被人工复核声明 / 白名单本地 fixture 动态验证标记过的 lead，其已有文本证据覆盖哪些 truth finding；
+        // 不改写上面引擎口径的 matched/strong_recall/precision 等任何字段。
+        let rp = json!({
+            "profile": "reviewed",
+            "enabled": true,
+            "basis": "独立复核口径：只统计 lead 上 reviewed_confirmed=true（人工审阅声明，锚点已核验）或 dynamic_verified=true（白名单本地 fixture 实跑）的命中/强证据；不是引擎严格证明，也不把复核标记计作引擎命中。开启后的 P1 重排会改变 --limit 截断窗口组成，窗口内引擎统计（precision、distinct 等）可能随窗口变化；本块计数独立给出",
+            "truth_findings": total,
+            "leads_returned": returned,
+            "reviewed_confirmed_leads_returned": rev_confirmed_leads_returned,
+            "dynamic_verified_leads_returned": dynamic_verified_leads_returned,
+            "verified_leads_distinct": verified_leads.len(),
+            "reviewed_matched_findings": rev_matched,
+            "reviewed_strong_matched_findings": rev_strong_matched,
+            "reviewed_strong_evidence_leads_distinct": rev_strong_leads.len(),
+            "reviewed_matched_findings_evidence_expected": rev_matched_evidence_expected,
+            "reviewed_strong_matched_findings_evidence_expected": rev_strong_matched_evidence_expected,
+            "dynamic_matched_findings": rev_dyn_matched,
+            "dynamic_strong_matched_findings": rev_dyn_strong_matched,
+            "dynamic_matched_leads_distinct": rev_dyn_any_leads.len(),
+            "dynamic_strong_evidence_leads_distinct": rev_dyn_strong_leads.len(),
+            "evidence_expected_findings": evidence_expected_total,
+            "not_reported": "不把 reviewed/dynamic 计入引擎 strong_recall / precision；如需按复核口径衡量覆盖率，请以 reviewed_matched_findings / truth_findings 与 reviewed_strong_matched_findings / truth_findings 单独解读，并注明记录性质。reviewed_profile 开启时引擎的窗口内统计可能因 P1 重排改变窗口组成而变化，应与默认口径分开阅读",
+            "note": "无人工/动态复核记录的 lead 不计入本块（记录为 0 条时各计数为 0）；lead id 只列 reviewed_confirmed 或 dynamic_verified 且已有文本证据命中 truth 模式的 lead。reviewed_profile 开启时 P1 重排会改变 --limit 截断窗口组成，窗口内引擎统计可能变化；引擎 matched/strong 命中规则本身不变",
+            "reviewed_lead_ids": rev_any_leads.iter().collect::<Vec<_>>(),
+            "reviewed_strong_lead_ids": rev_strong_leads.iter().collect::<Vec<_>>(),
+            "dynamic_lead_ids": rev_dyn_any_leads.iter().collect::<Vec<_>>(),
+            "dynamic_strong_lead_ids": rev_dyn_strong_leads.iter().collect::<Vec<_>>(),
+        });
+        if let Some(o) = out.as_object_mut() { o.insert("reviewed_profile".to_string(), rp); }
+    }
+    out
 }
 
 /// Markdown 版分诊板（人读；与 JSON 同源）。

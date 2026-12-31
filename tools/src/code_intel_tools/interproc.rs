@@ -4,9 +4,18 @@
 //! 跨函数值传播：函数级参数摘要 + 沿既有名字级链的保守组合。
 //!
 //! 这是给已有名字级候选链**补控制证据**的摘要层，不是完整的过程间数据流引擎：
-//! 不做类型/重载解析、别名或对象建模，也不新建调用边。只回答：从 HTTP handler 的
+//! 不做完整类型系统/别名或对象建模，也不新建调用边。只回答：从 HTTP handler 的
 //! 请求数据形参出发，沿该候选链已有的函数步骤，能否由赋值/纯变换/函数摘要证明
 //! 请求载荷到达 sink 的可注入实参？
+//!
+//! 重载消歧（有限）：名字级调用图本身不解析重载；摘要层先用调用点实参个数缩小候选，
+//! 仅当同语言、同形参个数的定义不止一个时才尝试静态类型消歧，且只限 Java：从调用点
+//! 字面量、`new`、强转、已声明的简单局部变量/形参（含 `byte[]` 等数组类型）、数组下标
+//! 与少数常见返回类型（如 `HttpServletResponse.getOutputStream()` → ServletOutputStream，
+//! 按保守子类型表兼容 OutputStream）推断实参类型，与候选定义规范化后的形参类型逐一
+//! 比对；恰有一个候选在每个调用点都命中链上锚定定义才继续。类型未知、候选形参无类型、
+//! 命中 0 个或多个、调用点不属于同一锚定定义、或非 Java 重载，一律保持歧义拒绝。
+//! 这只减少 `ambiguous_overloaded_callee`，不改变“仅同函数严格证明才可 confirmed”的口径。
 //!
 //! 明确的不传播规则（宁缺勿假）：
 //! - 未知库 API 的返回值不继承实参污点（只有纯变换白名单和项目内真实函数定义可传播）；
@@ -69,6 +78,254 @@ struct Node {
 struct State {
     taint: BTreeSet<String>,
     hops: Vec<Value>,
+}
+
+/// 参数声明拆成（规范化类型, 形参名）；动态语言无类型时类型为空串。
+fn parse_param_type_and_name(raw: &str) -> Option<(String, String)> {
+    let mut t = raw.trim();
+    if t.is_empty() { return None; }
+    loop {
+        t = t.trim_start();
+        if let Some(rest) = t.strip_prefix('@') {
+            let mut end = 0usize;
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            for (i, c) in rest.char_indices() {
+                if let Some(q) = quote { if c == q { quote = None; } continue; }
+                match c {
+                    '"' | '\'' => { quote = Some(c); }
+                    '(' => depth += 1,
+                    ')' => { depth -= 1; if depth == 0 { end = i + 1; break; } }
+                    c if depth == 0 && c.is_whitespace() => { end = i; break; }
+                    _ => {}
+                }
+            }
+            if end == 0 { end = rest.len(); }
+            t = &rest[end..];
+            continue;
+        }
+        break;
+    }
+    let t = t.split('=').next().unwrap_or(t).trim();
+    let t: String = t.chars().filter(|c| !matches!(c, '(' | ')' | ',' | ';')).collect();
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let last = toks.last()?;
+    let nm = last.trim_matches(|c: char| c == '*' || c == '&');
+    if nm.is_empty() || !nm.chars().all(ident_char) { return None; }
+    let mut rest: Vec<&str> = toks[..toks.len() - 1].to_vec();
+    while matches!(rest.first().copied(), Some("final") | Some("volatile") | Some("transient")) {
+        rest.remove(0);
+    }
+    let ty = if rest.is_empty() { String::new() } else { normalize_type(&rest.join(" ")) };
+    Some((ty, nm.to_string()))
+}
+
+/// 简单类型名规范化：去空白/泛型实参/包前缀；String... 视作 String[]；byte [] 同 byte[]。
+fn normalize_type(raw: &str) -> String {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() { return String::new(); }
+    let mut base = String::new();
+    let mut depth = 0i32;
+    for c in compact.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => { if depth > 0 { depth -= 1; } }
+            _ if depth == 0 => base.push(c),
+            _ => {}
+        }
+    }
+    let mut suffix = String::new();
+    let mut core = base.as_str();
+    loop {
+        if let Some(rest) = core.strip_suffix("...") {
+            suffix.push_str("[]");
+            core = rest;
+        } else if let Some(rest) = core.strip_suffix("[]") {
+            suffix.push_str("[]");
+            core = rest;
+        } else {
+            break;
+        }
+    }
+    let simple = core.rsplit('.').next().unwrap_or(core);
+    if simple.is_empty() { return String::new(); }
+    format!("{simple}{suffix}")
+}
+
+fn is_java_type_token(t: &str) -> bool {
+    if t.is_empty() { return false; }
+    let prim = ["byte", "short", "int", "long", "float", "double", "boolean", "char"];
+    let simple = normalize_type(t);
+    if simple.is_empty() { return false; }
+    let base = simple.trim_end_matches("[]");
+    prim.contains(&base) || base.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+}
+
+/// 已知的静态返回类型（仅常见 Servlet/JDK 对象方法；未知一律 None，不猜）。
+fn known_return_type(recv_type: &str, method: &str) -> Option<&'static str> {
+    let r = normalize_type(recv_type);
+    let base = r.trim_end_matches("[]");
+    match (base, method) {
+        ("HttpServletResponse", "getOutputStream") | ("ServletResponse", "getOutputStream") => Some("ServletOutputStream"),
+        ("HttpServletResponse", "getWriter") | ("ServletResponse", "getWriter") => Some("PrintWriter"),
+        ("ServletRequest", "getInputStream") | ("HttpServletRequest", "getInputStream") => Some("ServletInputStream"),
+        _ => None,
+    }
+}
+
+/// 保守的子类型关系（只列常见 JDK/Servlet 父子，不做完整继承图建模）。
+fn known_subtype(actual: &str, expected: &str) -> bool {
+    if actual == expected { return true; }
+    const PAIRS: [(&str, &str); 12] = [
+        ("ServletOutputStream", "OutputStream"),
+        ("FileOutputStream", "OutputStream"),
+        ("ByteArrayOutputStream", "OutputStream"),
+        ("FilterOutputStream", "OutputStream"),
+        ("ObjectOutputStream", "OutputStream"),
+        ("PrintWriter", "Writer"),
+        ("StringWriter", "Writer"),
+        ("ServletInputStream", "InputStream"),
+        ("FileInputStream", "InputStream"),
+        ("ByteArrayInputStream", "InputStream"),
+        ("HttpServletResponse", "ServletResponse"),
+        ("HttpServletRequest", "ServletRequest"),
+    ];
+    PAIRS.iter().any(|(a, b)| *a == actual && *b == expected)
+}
+
+fn type_compatible(actual: &str, expected: &str) -> bool {
+    let a = normalize_type(actual);
+    let e = normalize_type(expected);
+    if a.is_empty() || e.is_empty() { return false; }
+    if a == e { return true; }
+    // Object 是任何引用类型（含数组）的父类型：Object 形参与更具体形参同时命中时保持歧义。
+    if e == "Object" {
+        let prim = ["byte", "short", "int", "long", "float", "double", "boolean", "char"];
+        return a.ends_with("[]") || !prim.contains(&a.as_str());
+    }
+    if a.ends_with("[]") || e.ends_with("[]") { return false; }
+    known_subtype(&a, &e)
+}
+
+/// 从调用点的实参表达式推断静态类型：只认字面量、new、强转、已声明的局部变量/形参、
+/// 数组下标与上表的常见返回类型；其余返回 None（未知不参与消歧）。
+fn infer_arg_type(expr: &str, env: &HashMap<String, String>) -> Option<String> {
+    let mut e = expr.trim();
+    loop {
+        let s = e.trim();
+        if s.starts_with('(') {
+            if let Some(close) = matching_close(s, 0) {
+                if close == s.len() - 1 { e = &s[1..close]; continue; }
+                let inner = s[1..close].trim();
+                let rest = s[close + 1..].trim();
+                if !rest.is_empty() && is_java_type_token(inner) && !inner.contains(' ') {
+                    return Some(normalize_type(inner));
+                }
+            }
+        }
+        break;
+    }
+    let e = e.trim();
+    if e.is_empty() { return None; }
+    if e.starts_with('"') && e.ends_with('"') && e.len() >= 2 { return Some("String".to_string()); }
+    if e.starts_with('\'') && e.ends_with('\'') && e.len() >= 2 { return Some("char".to_string()); }
+    if e == "true" || e == "false" { return Some("boolean".to_string()); }
+    if e.starts_with("new ") {
+        let rest = e[4..].trim_start();
+        let mut ty = String::new();
+        for c in rest.chars() {
+            if c.is_alphanumeric() || c == '_' || c == '$' || c == '.' { ty.push(c); } else { break; }
+        }
+        if ty.is_empty() { return None; }
+        let is_array = rest[ty.len()..].trim_start().starts_with('[');
+        let base = normalize_type(&ty);
+        if base.is_empty() { return None; }
+        return Some(if is_array { format!("{base}[]") } else { base });
+    }
+    // 链式/单次方法调用：仅接收者为已声明简单变量且返回类型在已知表中。
+    if e.ends_with(')') {
+        if let Some(open) = matching_open_at_end(e) {
+            let before = e[..open].trim_end();
+            let mut start = before.len();
+            while start > 0 {
+                let ch = before[..start].chars().next_back().unwrap();
+                if ident_char(ch) { start -= ch.len_utf8(); } else { break; }
+            }
+            let name = &before[start..];
+            let recv = before[..start].trim_end();
+            if !name.is_empty() && recv.ends_with('.') {
+                let recv = recv[..recv.len() - 1].trim_end();
+                let rt = env.get(recv)?;
+                return known_return_type(rt, name).map(|s| s.to_string());
+            }
+        }
+        return None;
+    }
+    // 数组下标：数组元素的简单类型（byte[] → byte）。
+    if e.ends_with(']') {
+        if let Some(open) = e.rfind('[') {
+            if open > 0 {
+                let base = e[..open].trim();
+                if !base.is_empty() && base.chars().all(ident_char) {
+                    let ty = env.get(base)?;
+                    if let Some(elem) = ty.strip_suffix("[]") { return Some(elem.to_string()); }
+                }
+            }
+        }
+        return None;
+    }
+    if e.chars().all(ident_char) { return env.get(e).cloned(); }
+    None
+}
+
+/// 更新局部静态类型环境：仅声明/赋值的简单局部变量；成员写、带下标的写不跟踪。
+fn update_local_type(env: &mut HashMap<String, String>, lhs: &str, rhs: &str) -> bool {
+    let lhs = lhs.trim();
+    if lhs.is_empty() || lhs.contains('.') || lhs.contains('(') { return false; }
+    let name: String = lhs.chars().rev().take_while(|c| ident_char(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+    if name.is_empty() || matches!(name.as_str(), "if" | "for" | "while" | "switch" | "catch" | "return" | "throw" | "else") { return false; }
+    let prefix = lhs[..lhs.len() - name.len()].trim();
+    if prefix.is_empty() {
+        // 无声明类型的赋值：已知则更新（仅当新类型兼容时保留更强声明类型），未知则移除。
+        match infer_arg_type(rhs, env) {
+            Some(t) => {
+                let keep = env.get(&name).map(|old| type_compatible(&t, old)).unwrap_or(false);
+                if !keep { env.insert(name, t); }
+            }
+            None => { /* 保留已声明类型（静态语言），不因未知右值抹掉 */ }
+        }
+        return true;
+    }
+    let mut decl = prefix;
+    loop {
+        let first = decl.split_whitespace().next().unwrap_or("");
+        if matches!(first, "final" | "volatile" | "transient") {
+            decl = decl[first.len()..].trim_start();
+            continue;
+        }
+        break;
+    }
+    if decl.is_empty() { return false; }
+    // 形如 `String tableName` / `byte[] data` / `List<Foo> xs`；前缀必须至少有一个类型记号。
+    // 下标写（`arr[i] = ...` 的 lhs 前缀为 `arr[`）不是声明：normalize_type 后不是合法类型记号，被拒。
+    let ty = normalize_type(decl);
+    if ty.is_empty() || !is_java_type_token(&ty) { return false; }
+    if decl.contains('[') && ty.matches("[]").count() == 0 { return false; }
+    env.insert(name, ty);
+    true
+}
+/// 类型唯一消歧：所有实参类型都已知、每个候选形参类型个数相同且全部兼容时，恰有一个候选才返回其下标。
+fn choose_overload_by_types(cands: &[(usize, usize, Vec<String>)], arg_types: &[Option<String>]) -> Option<usize> {
+    if arg_types.is_empty() || arg_types.iter().any(|t| t.as_deref().map(|s| s.is_empty()).unwrap_or(true)) { return None; }
+    let mut hit: Vec<usize> = Vec::new();
+    for (idx, (_, _, ptypes)) in cands.iter().enumerate() {
+        if ptypes.len() != arg_types.len() || ptypes.iter().any(|t| t.is_empty()) { continue; }
+        let ok = arg_types.iter().enumerate().all(|(i, actual)| {
+            actual.as_deref().map(|a| type_compatible(a, &ptypes[i])).unwrap_or(false)
+        });
+        if ok { hit.push(idx); }
+    }
+    if hit.len() == 1 { Some(hit[0]) } else { None }
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -216,6 +473,8 @@ pub(crate) struct InterprocAnalyzer<'a> {
     trace: Vec<Value>,
     blocked: Vec<(&'static str, String)>,
     return_rejections: HashMap<String, (&'static str, String)>,
+    /// 当前函数的局部静态类型环境（只服务重载消歧；遇到未知右值时移除，不猜）。
+    types: HashMap<String, String>,
 }
 
 impl<'a> InterprocAnalyzer<'a> {
@@ -253,7 +512,7 @@ impl<'a> InterprocAnalyzer<'a> {
             lines.push(ls);
             spans.push(fs);
         }
-        InterprocAnalyzer { files, lines, spans, by_name, memo: HashMap::new(), visiting: HashSet::new(), trace: Vec::new(), blocked: Vec::new(), return_rejections: HashMap::new() }
+        InterprocAnalyzer { files, lines, spans, by_name, memo: HashMap::new(), visiting: HashSet::new(), trace: Vec::new(), blocked: Vec::new(), return_rejections: HashMap::new(), types: HashMap::new() }
     }
 
     fn span_at(&self, fi: usize, sig0: usize) -> Option<FnSpan> {
@@ -306,6 +565,44 @@ impl<'a> InterprocAnalyzer<'a> {
         names
     }
 
+    /// 形参的（规范化类型, 名）；无类型时为 None。
+    fn param_types(&self, fi: usize, sig0: usize) -> Vec<(Option<String>, String)> {
+        let Some((_, inner)) = self.sig_open_close(fi, sig0) else { return Vec::new() };
+        let mut out = Vec::new();
+        for raw in super::chain_scan::split_signature_args(&inner) {
+            if let Some((ty, nm)) = parse_param_type_and_name(&raw) {
+                out.push((if ty.is_empty() { None } else { Some(ty) }, nm));
+            }
+        }
+        out
+    }
+
+    /// 形参名对应的静态类型表（只含已知类型）。
+    fn param_type_env(&self, fi: usize, sig0: usize) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        for (ty, nm) in self.param_types(fi, sig0) { if let Some(t) = ty { env.insert(nm, t); } }
+        env
+    }
+
+    /// 只扫声明/赋值的轻量类型环境：从函数头到 up_to（0-based 行，不含该行）。
+    fn locals_types(&self, fi: usize, sig0: usize, up_to: usize) -> HashMap<String, String> {
+        let Some(span) = self.span_at(fi, sig0) else { return HashMap::new() };
+        let mut env = self.param_type_env(fi, sig0);
+        let stop = up_to.min(span.last + 1);
+        for li in span.sig_end..stop {
+            let orig = self.lines.get(fi).and_then(|l| l.get(li)).copied().unwrap_or("");
+            let line: &str = if li == span.sig_end {
+                match orig.find('{') { Some(pos) => &orig[pos + 1..], None => continue }
+            } else { orig };
+            for part in line.split(';') {
+                let pt = part.trim();
+                if pt.is_empty() || pt.starts_with("//") || pt.starts_with('*') || pt.starts_with("/*") { continue; }
+                let Some((lhs, rhs, _plus)) = split_assignment(pt) else { continue; };
+                if !update_local_type(&mut env, lhs.trim(), &rhs) { continue; }
+            }
+        }
+        env
+    }
     fn signature_text(&self, fi: usize, sig0: usize) -> String {
         let Some(span) = self.span_at(fi, sig0) else { return String::new(); };
         let max = span.sig_end.min(span.last).min(self.lines.get(fi).map(|l| l.len().saturating_sub(1)).unwrap_or(0));
@@ -323,6 +620,7 @@ impl<'a> InterprocAnalyzer<'a> {
         let Some(span) = self.span_at(fi, sig0) else { return (initial.clone(), false); };
         let stop = up_to.map(|u| u.min(span.last + 1)).unwrap_or(span.last + 1);
         let mut taint = initial.clone();
+        let mut tyenv = self.param_type_env(fi, sig0);
         let mut found_return = false;
         // 单行函数体（`... { String v = s; return v; }`）不是每条语句一行：按 `;` 拆成伪语句。
         // 只拆物理行，不处理字符串里的分号（字符串字面量中的 `;` 拆分后仍是字面量片段，不会引入污点）。
@@ -344,6 +642,7 @@ impl<'a> InterprocAnalyzer<'a> {
             if want_return && t.starts_with("return") && (t.len() == 6 || !t[6..].chars().next().map(|c| ident_char(c)).unwrap_or(false)) {
                 let body = t[6..].trim().trim_end_matches(';').trim();
                 if !body.is_empty() {
+                    self.types = tyenv.clone();
                     if self.eval_expr(body, &taint, fi, depth + 1) { found_return = true; }
                     else if mentions_taint(body, &taint) { record_blocked(&mut self.blocked, body); }
                 }
@@ -362,6 +661,7 @@ impl<'a> InterprocAnalyzer<'a> {
                 if bt.ends_with(']') { continue; }
                 // 字段/成员写只做事实记录：绝不能把成员名加入局部污点集，否则 `this.x = s; return x;`
                 // 会把碰巧同名的局部变量/字段读误当形参派生。字段/别名建模不在摘要语义内。
+                self.types = tyenv.clone();
                 let rhs_t = self.eval_expr(&rhs, &taint, fi, depth + 1);
                 if rhs_t {
                     let dup = self.trace.iter().any(|x| x["kind"] == "param_to_field_store" && x["target"] == short(lhs_t, 80) && x["expr"] == short(&rhs, 100) && x["line"] == i + 1);
@@ -371,7 +671,9 @@ impl<'a> InterprocAnalyzer<'a> {
             }
             let _ = type_array_lhs;
             if bt.contains('.') || bt.contains(')') { continue; }
+            self.types = tyenv.clone();
             let rhs_t = self.eval_expr(&rhs, &taint, fi, depth + 1);
+            let _ = update_local_type(&mut tyenv, lhs_t, &rhs);
             if rhs_t || (plus && taint.contains(&name)) {
                 taint.insert(name);
             } else if !plus {
@@ -426,6 +728,7 @@ impl<'a> InterprocAnalyzer<'a> {
         code = unwrap_parens(code);
         if code.is_empty() { return false; }
         if taint.contains(code) { return true; }
+        let tenv = self.types.clone();
         if code.starts_with("new ") || code.starts_with("new(") { return false; }
         // 顶层运算符分类：逻辑/比较/算术结果是数值或布尔，不传播；`+` 视作字符串拼接。
         // 用 char_indices 扫描（不能用字节下标切片，中文注释/非 ASCII 源码会造成边界错误）。
@@ -488,11 +791,32 @@ impl<'a> InterprocAnalyzer<'a> {
                     if arg_parts.is_empty() || cands_all.is_empty() { return false; }
                     let here_lang = self.files.get(fi).map(|(p, _)| super::chain::chain_language_of(p)).unwrap_or("other");
                     let cands: Vec<(usize, usize)> = cands_all.into_iter().filter(|(cfi, _)| self.files.get(*cfi).map(|(p, _)| super::chain::chain_language_of(p) == here_lang).unwrap_or(false)).collect();
-                    // 仅对唯一同语言定义内联摘要；同名多候选/重载一律不解析（不做重载/类型推断）。
-                    if cands.len() != 1 { self.note_ambiguous_callee(name); return false; }
+                    // 同语言唯一候选直接内联；同名多候选/重载只在 Java 上尝试有限静态类型消歧：
+                    // 仅认字面量/new/强转/已声明局部变量与参数/数组下标/常见 Servlet getter 的返回类型，
+                    // 实参类型或候选形参类型任一未知、或命中多个/零个候选时一律保持歧义并拒绝（不猜）。
+                    let chosen: (usize, usize) = if cands.len() == 1 {
+                        cands[0]
+                    } else if here_lang == "java" {
+                        let typed: Vec<(usize, usize, Vec<String>)> = cands
+                            .iter()
+                            .filter(|(cfi, csig)| self.param_names(*cfi, *csig).len() == arg_parts.len())
+                            .map(|(cfi, csig)| {
+                                let pt: Vec<String> = self.param_types(*cfi, *csig).into_iter().map(|(t, _)| t.unwrap_or_default()).collect();
+                                (*cfi, *csig, pt)
+                            })
+                            .collect();
+                        let arg_types: Vec<Option<String>> = arg_parts.iter().map(|a| infer_arg_type(a, &tenv)).collect();
+                        match choose_overload_by_types(&typed, &arg_types) {
+                            Some(idx) => (typed[idx].0, typed[idx].1),
+                            None => { self.note_ambiguous_callee(name); return false; }
+                        }
+                    } else {
+                        self.note_ambiguous_callee(name);
+                        return false;
+                    };
                     let flags: Vec<bool> = arg_parts.iter().map(|a| self.eval_expr(a, taint, fi, depth + 1)).collect();
                     if !flags.iter().any(|b| *b) { return false; }
-                    for (cfi, csig) in cands {
+                    for (cfi, csig) in [chosen] {
                         let params = self.param_names(cfi, csig);
                         let mut tp = BTreeSet::new();
                         for (idx, flag) in flags.iter().enumerate() {
@@ -834,9 +1158,11 @@ pub(crate) fn interprocedural_param_proof(
             let reason = if empty_parens { "callee_takes_no_arguments" } else { "callee_parameters_unparsed" };
             return Rejected(InterprocReject { reason, detail: callee.name.clone() });
         }
-        // 名字级调用图不解析重载：这里用调用点实参个数做唯一的、必要不充分的消歧。
-        // 只有当同名同语言、参数个数相符的定义**只有一个**且正是链上定位到的定义时才继续；
-        // 多个同参数个数重载（如 writeBytes(String,OutputStream)/(byte[],String)）一律判歧义拒绝，不做类型推断。
+        // 重载消歧（保守、有限）：先用调用点实参个数缩小到同语言、同形参个数的定义；
+        // 只剩一个时保持原行为（必要不充分）。同 arity 仍有多个时，仅对 Java 用调用点静态类型
+        // （字面量/new/强转/已声明局部变量与形参/数组下标/少数 Servlet getter 返回类型）与形参
+        // 规范化类型逐一比对；若每个调用点都唯一命中链上锚定的定义则继续，否则仍判歧义拒绝。
+        // 任一实参类型未知、候选形参类型缺失、命中 0 个或多个、或调用点在非 Java 语言 → 不消歧。
         let call_argcs: Vec<usize> = calls.iter().map(|(_, a)| split_top_args(a).iter().filter(|x| !x.trim().is_empty()).count()).collect();
         let chosen_arity = callee_params.len();
         if call_argcs.iter().any(|n| *n != chosen_arity) {
@@ -845,9 +1171,37 @@ pub(crate) fn interprocedural_param_proof(
         let same_lang_all: Vec<(usize, usize)> = analyzer.by_name.get(&callee.name).map(|v| v.iter().filter(|(dfi, _)| same_language(&analyzer.files[*dfi].0, &analyzer.files[callee.fi].0)).cloned().collect()).unwrap_or_default();
         let arity_match: Vec<(usize, usize)> = same_lang_all.iter().filter(|(dfi, dsig)| analyzer.param_names(*dfi, *dsig).len() == chosen_arity).cloned().collect();
         if arity_match.len() > 1 {
-            return Rejected(InterprocReject { reason: "ambiguous_overloaded_callee", detail: format!("{} has {} same-language definitions with {} parameter(s)", callee.name, arity_match.len(), chosen_arity) });
-        }
-        if !arity_match.iter().any(|(dfi, dsig)| *dfi == callee.fi && *dsig == callee.sig0) {
+            let callee_lang = chain_language_of(&analyzer.files[callee.fi].0);
+            if callee_lang != "java" {
+                return Rejected(InterprocReject { reason: "ambiguous_overloaded_callee", detail: format!("{} has {} same-language definitions with {} parameter(s)", callee.name, arity_match.len(), chosen_arity) });
+            }
+            let mut resolved_anchor_at = 0usize;
+            for (line0, argtext) in calls.iter() {
+                let raw_args: Vec<&str> = split_top_args(argtext).into_iter().map(|a| a.trim()).filter(|a| !a.is_empty()).collect();
+                let tyenv = analyzer.locals_types(caller.fi, caller.sig0, *line0);
+                let arg_types: Vec<Option<String>> = raw_args.iter().map(|a| infer_arg_type(a, &tyenv)).collect();
+                let typed: Vec<(usize, usize, Vec<String>)> = arity_match.iter().map(|(dfi, dsig)| {
+                    let pt: Vec<String> = analyzer.param_types(*dfi, *dsig).into_iter().map(|(t, _)| t.unwrap_or_default()).collect();
+                    (*dfi, *dsig, pt)
+                }).collect();
+                match choose_overload_by_types(&typed, &arg_types) {
+                    Some(idx) => {
+                        if typed[idx].0 == callee.fi && typed[idx].1 == callee.sig0 {
+                            resolved_anchor_at += 1;
+                        } else {
+                            let target_ty = typed[idx].2.join(", ");
+                            return Rejected(InterprocReject { reason: "callee_definition_mismatch", detail: format!("{}: static argument types at call site line {} select another overload ({}) instead of the step-anchored definition", callee.name, line0 + 1, target_ty) });
+                        }
+                    }
+                    None => {
+                        return Rejected(InterprocReject { reason: "ambiguous_overloaded_callee", detail: format!("{} has {} same-language definitions with {} parameter(s); static argument types at call site line {} do not uniquely select one", callee.name, arity_match.len(), chosen_arity, line0 + 1) });
+                    }
+                }
+            }
+            if resolved_anchor_at == 0 {
+                return Rejected(InterprocReject { reason: "callee_definition_mismatch", detail: format!("{}: no call site resolves to the step-anchored definition", callee.name) });
+            }
+        } else if !arity_match.iter().any(|(dfi, dsig)| *dfi == callee.fi && *dsig == callee.sig0) {
             return Rejected(InterprocReject { reason: "callee_definition_mismatch", detail: format!("{}: call arity matches {} candidate(s) but not the step-anchored definition", callee.name, arity_match.len()) });
         }
         let mut next: Vec<State> = Vec::new();
@@ -914,7 +1268,7 @@ pub(crate) fn interprocedural_param_proof(
                 "kind": INTERPROC_PROOF_KIND,
                 "scope": "interprocedural_call_chain",
                 "confirmation_eligible": false,
-                "confirmation_note": "函数摘要沿名字级调用图组合；不做类型/重载/别名/对象建模，仅给出参数级控制证据，不单独触发 confirmed",
+                "confirmation_note": "函数摘要沿名字级调用图组合；不做完整类型系统/别名/对象建模，仅对 Java 同参数个数的重载用调用点字面量、new、强转、已声明局部变量/形参等静态类型做唯一消歧（未知仍拒绝）；仅给出参数级控制证据，不单独触发 confirmed",
                 "sources": sources,
                 "flow": flow.join(" -> "),
                 "hops": st.hops,

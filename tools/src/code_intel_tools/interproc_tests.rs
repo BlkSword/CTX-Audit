@@ -367,3 +367,149 @@ fn local_array_declaration_is_a_variable_not_subscript() {
     assert!(!local_value_use("obj.s", "s"));
     assert!(!local_value_use("xs[0]", "xs"));
 }
+
+// ── ⑤ 跨函数摘要的有限 Java 重载类型消歧 ─────────────────────────────────────
+
+fn typed_overload_files() -> Vec<(String, String)> {
+    // 同名同 arity 重载：String + byte[] 的入口把 name 带入响应头（header_injection）；
+    // String + OutputStream 只写流（file_write）；另有 1 参同名重载（arity 先缩小）。
+    let lib = r#"public class Pack {
+    public static void emit(String name, byte[] data) {
+        javax.servlet.http.HttpServletResponse resp = null;
+        resp.setHeader("X-Out", name);
+    }
+    public static void emit(String name, java.io.OutputStream os) {
+        os.write(name.getBytes());
+    }
+    public static String emit(String only) { return only; }
+    public static String keep(String head, byte[] data) { return head; }
+    public static String keep(String head, OutputStream os) { return head; }
+    public static void sink(String name, byte[] data) {
+        javax.servlet.http.HttpServletResponse resp = null;
+        resp.setHeader("X-Sec", name);
+        resp.setHeader("X-Len", "" + data.length);
+    }
+}
+"#;
+    let ctrl = r#"public class TypedOverloadController {
+    @GetMapping("/a")
+    public void a(String name, HttpServletResponse response) {
+        byte[] data = fetchBytes(name);
+        Pack.emit(name, data);
+    }
+    @GetMapping("/b")
+    public void b(String name, HttpServletResponse response) {
+        byte[] data = fetchBytes(name);
+        FileOutputStream fos = new FileOutputStream(name);
+        Pack.emit(name, fos);
+    }
+    @GetMapping("/c")
+    public void c(String name, HttpServletResponse response) {
+        Pack.emit(name, response.getOutputStream());
+    }
+    @GetMapping("/d")
+    public void d(String name, HttpServletResponse response) {
+        byte[] data = fetchBytes(name);
+        Pack.sink(name, data);
+    }
+    private byte[] fetchBytes(String s) { return s.getBytes(); }
+}
+"#;
+    vec![("Pack.java".to_string(), lib.to_string()), ("TypedOverloadController.java".to_string(), ctrl.to_string())]
+}
+
+#[test]
+fn java_overloads_are_disambiguated_by_static_argument_types_only_when_unique() {
+    let files = typed_overload_files();
+    let src0 = files[0].1.clone();
+    let src1 = files[1].1.clone();
+    let mut an = InterprocAnalyzer::new(&files);
+    let pack = 0usize;
+    let emit_data = sig_index(&src0, "public static void emit(String name, byte[] data)");
+    let emit_os = sig_index(&src0, "public static void emit(String name, java.io.OutputStream os)");
+    assert_eq!(an.param_types(pack, emit_data), vec![(Some("String".to_string()), "name".to_string()), (Some("byte[]".to_string()), "data".to_string())]);
+    assert_eq!(an.param_types(pack, emit_os).iter().map(|(t, _)| t.clone().unwrap_or_default()).collect::<Vec<_>>(), vec!["String".to_string(), "OutputStream".to_string()]);
+    // 局部静态类型环境：byte[] 声明、new FileOutputStream、形参 HttpServletResponse。
+    let ctrl = 1usize;
+    let a_line = sig_index(&src1, "Pack.emit(name, data);");
+    let env_a = an.locals_types(ctrl, sig_index(&src1, "public void a("), a_line);
+    assert_eq!(env_a.get("data").map(String::as_str), Some("byte[]"));
+    assert_eq!(env_a.get("name").map(String::as_str), Some("String"));
+    assert_eq!(env_a.get("response").map(String::as_str), Some("HttpServletResponse"));
+    let d_line = sig_index(&src1, "Pack.sink(name, data);");
+    let env_d = an.locals_types(ctrl, sig_index(&src1, "public void d("), d_line);
+    assert_eq!(env_d.get("data").map(String::as_str), Some("byte[]"));
+    let b_line = sig_index(&src1, "FileOutputStream fos = new FileOutputStream(name);");
+    let env_b = an.locals_types(ctrl, sig_index(&src1, "public void b("), b_line + 1);
+    assert_eq!(env_b.get("fos").map(String::as_str), Some("FileOutputStream"));
+    // 类型推断只认闭合规则；未知不猜。
+    assert_eq!(infer_arg_type("fos", &env_b).as_deref(), Some("FileOutputStream"));
+    assert!(known_subtype("FileOutputStream", "OutputStream"));
+    assert!(known_subtype("ServletOutputStream", "OutputStream"));
+    assert!(!type_compatible("byte[]", "OutputStream"));
+    assert!(!type_compatible("byte[]", "String"));
+    assert_eq!(infer_arg_type("response.getOutputStream()", &env_a).as_deref(), Some("ServletOutputStream"));
+    assert_eq!(infer_arg_type("\"lit\"", &env_a).as_deref(), Some("String"));
+    assert_eq!(infer_arg_type("new byte[16]", &env_a).as_deref(), Some("byte[]"));
+    assert_eq!(infer_arg_type("(String) obj", &env_a).as_deref(), Some("String"));
+    assert_eq!(infer_arg_type("obj.getBytes()", &env_a), None, "unknown receiver type must stay unknown");
+    assert_eq!(infer_arg_type("helper()", &env_a), None, "unknown method return type must stay unknown");
+    assert_eq!(infer_arg_type("mystery", &env_a), None, "undeclared identifier must stay unknown");
+    // 唯一命中：String+byte[] 只有 emit(String, byte[]) 兼容；FileOutputStream/ServletOutputStream 只有 emit(String, OutputStream) 兼容。
+    let cands: Vec<(usize, usize, Vec<String>)> = vec![(0, emit_data, vec!["String".to_string(), "byte[]".to_string()]), (0, emit_os, vec!["String".to_string(), "OutputStream".to_string()])];
+    assert_eq!(choose_overload_by_types(&cands, &[Some("String".to_string()), Some("byte[]".to_string())]), Some(0));
+    assert_eq!(choose_overload_by_types(&cands, &[Some("String".to_string()), Some("FileOutputStream".to_string())]), Some(1));
+    assert_eq!(choose_overload_by_types(&cands, &[Some("String".to_string()), Some("ServletOutputStream".to_string())]), Some(1));
+    // 零命中/多命中/类型未知/候选形参无类型 → 不消歧。
+    assert_eq!(choose_overload_by_types(&cands, &[Some("String".to_string()), Some("String".to_string())]), None);
+    assert_eq!(choose_overload_by_types(&cands, &[Some("String".to_string()), None]), None);
+    let tie: Vec<(usize, usize, Vec<String>)> = vec![(0, 1, vec!["String".to_string(), "OutputStream".to_string()]), (0, 2, vec!["String".to_string(), "Object".to_string()])];
+    assert_eq!(choose_overload_by_types(&tie, &[Some("String".to_string()), Some("FileOutputStream".to_string())]), None, "two compatible candidates must stay ambiguous");
+    // 负例：sink 的第二实参 data.length 不传播；即使消歧成功也不得升 confirmed。
+    let chains = chains_of(&files);
+    let proof_with_header = chains.iter().find(|c| {
+        let flow = c["controllability_proof"]["flow"].as_str().unwrap_or("");
+        c["sink"]["kind"] == "header_injection" && flow.contains("emit")
+    });
+    if let Some(c) = proof_with_header {
+        assert_eq!(c["evidence"]["tier"], "structural", "{c}");
+        assert_eq!(c["controllability_proof"]["kind"], INTERPROC_PROOF_KIND);
+        assert_eq!(c["controllability_proof"]["confirmation_eligible"], false);
+        assert!(!c["controllability_proof"]["hops"].as_array().map(|a| a.is_empty()).unwrap_or(true), "{c}");
+    }
+    let len_chain = chains.iter().find(|c| c["sink"]["kind"] == "header_injection" && c["sink"]["expr"].as_str().unwrap_or("").contains("data.length"));
+    if let Some(c) = len_chain {
+        assert_ne!(c["controllability_proof"]["kind"], INTERPROC_PROOF_KIND, "numeric derivation must not be proved: {c}");
+    }
+}
+
+#[test]
+fn unknown_static_types_or_non_java_overloads_stay_ambiguous() {
+    // Java：调用点实参 mystery 没有任何声明/字面量类型 → infer_arg_type 返回 None，不消歧。
+    let src = r#"public class Amb {
+    public static void emit(String name, Mystery data) {
+        javax.servlet.http.HttpServletResponse resp = null;
+        resp.setHeader("X-M", name);
+    }
+    public static void emit(String name, Wrapper data) {
+        javax.servlet.http.HttpServletResponse resp = null;
+        resp.setHeader("X-W", name);
+    }
+    @GetMapping("/m")
+    public void m(String name, HttpServletResponse response) {
+        emit(name, mystery);
+    }
+}
+"#;
+    let files = src_of(src);
+    let mut an = InterprocAnalyzer::new(&files);
+    let l = sig_index(src, "emit(name, mystery);");
+    let env = an.locals_types(0, sig_index(src, "public void m("), l);
+    assert_eq!(infer_arg_type("mystery", &env), None);
+    // 非 Java 同名多定义：不做类型消歧、不产生摘要 proof。
+    let js = "function handle(req, res) {\n  var out = decorate(req.query.q, req.query.r);\n  res.setHeader(\"X-Out\", out);\n}\nfunction decorate(a, b) { return a; }\nfunction decorate(c, d) { return d; }\n";
+    let jf = vec![("x.js".to_string(), js.to_string())];
+    for c in chains_of(&jf) {
+        assert_ne!(c["controllability_proof"]["kind"], INTERPROC_PROOF_KIND, "{c}");
+    }
+}

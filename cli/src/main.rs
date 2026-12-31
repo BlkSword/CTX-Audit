@@ -496,6 +496,14 @@ enum Commands {
         #[arg(long)]
         strict_ui: bool,
 
+        /// 独立复核口径（opt-in）：人工审阅确认 / 白名单本地 fixture 动态验证的链输出独立 verdict（默认 warn，不改 tier）
+        #[arg(long = "reviewed-profile")]
+        reviewed_profile: bool,
+
+        /// 与 --reviewed-profile 合用：把复核确认链的 verdict 升级为 block（默认 false=warn）
+        #[arg(long = "reviewed-block")]
+        reviewed_block: bool,
+
         /// 豁免规则 JSON（也可放 <head>/.ctx-audit/gate-allow.json 自动加载）
         #[arg(long, value_name = "FILE")]
         allow: Option<String>,
@@ -766,6 +774,10 @@ enum Commands {
         /// 可选：给已知真值 findings JSON（audit-truth/v1），输出 triage 的 recall/precision 评估（`evaluate_triage_truth`）
         #[arg(long = "truth-file")]
         truth_file: Option<String>,
+
+        /// 独立复核口径（opt-in）：人工审阅确认 / 白名单本地 fixture 动态验证的链按 P1 排序（不改 tier/score/confirmed_by_engine）
+        #[arg(long = "reviewed-profile")]
+        reviewed_profile: bool,
 
         /// 输出格式 (json, md)
         #[arg(short = 'o', long = "output", default_value = "json")]
@@ -1224,8 +1236,8 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Ui { path, limit, output } => commands::ui::execute(path, limit, output).await,
-        Commands::Triage { path, limit, scan, truth_file, output } => {
-            commands::triage::execute(path, limit, scan, truth_file, output).await
+        Commands::Triage { path, limit, scan, truth_file, reviewed_profile, output } => {
+            commands::triage::execute(path, limit, scan, truth_file, reviewed_profile, output).await
         }
         Commands::Authz { path, limit, output } => commands::authz::execute(path, limit, output).await,
         Commands::DriftSignals { base, head, limit, output } => {
@@ -1248,6 +1260,8 @@ async fn async_main() -> Result<()> {
             strict_sinks,
             strict_annotations,
             strict_ui,
+            reviewed_profile,
+            reviewed_block,
             allow,
             cache_dir,
             light,
@@ -1262,6 +1276,8 @@ async fn async_main() -> Result<()> {
                 strict_sinks,
                 strict_annotations,
                 strict_ui,
+                reviewed_profile,
+                reviewed_block,
                 allow,
                 cache_dir,
                 light,

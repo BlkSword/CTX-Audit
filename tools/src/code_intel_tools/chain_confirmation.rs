@@ -20,7 +20,9 @@
 //!
 //! 边界：`reviewer` 是声明式标识，不是身份认证；`reviewed_at`/`reproduced_at` 仅留痕，
 //! 引擎不把声明时间当可信时间；人工确认不等于引擎严格证明，也不等于动态验证真实目标；
-//! 本文件不改变 triage 优先级、`by_tier` 计数、gate 快照或 truth 评测口径。
+//! 默认引擎口径不变：本文件不改变 evidence.tier / by_tier 计数，也不改变默认 triage 优先级与旧 truth 数值。
+//! 独立的 opt-in reviewed 口径（triage/gate 的 reviewed_profile 与 truth 的 reviewed_profile 块）
+//! 只消费这里核验过的三个独立布尔，在报告中另列；不把复核声明混入 confirmed_by_engine。
 
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -363,7 +365,7 @@ fn apply_record(chain: &mut Value, rec: &Value, anchors: &[Value], chain_recompu
         "dynamic_verified": dynamic_verified,
         "dynamic_verification": dyn_ev,
         "flags": flags,
-        "note": "reviewer 是声明式标识而非身份认证；reviewed_confirmed 是人工结论，不等于引擎严格证明；动态验证只发生在 CTX_AUDIT_VERIFY_DIR 白名单本地 fixture，不执行记录里的 command；三字段分开，不改写 evidence.tier / by_tier / truth 口径"
+        "note": "reviewer 是声明式标识而非身份认证；reviewed_confirmed 是人工结论，不等于引擎严格证明；动态验证只发生在 CTX_AUDIT_VERIFY_DIR 白名单本地 fixture，不执行记录里的 command；三字段分开，不改写 evidence.tier / by_tier；仅在显式 opt-in 的 reviewed_profile 口径中另列，不改写默认 truth 指标"
     });
     stamp_three(chain, reviewed_confirmed, dynamic_verified);
     if let Some(o) = chain.as_object_mut() {
@@ -385,7 +387,7 @@ fn summary_skeleton() -> Value {
         "confirmed_by_engine": 0,
         "reviewed_confirmed": 0,
         "dynamic_verified": 0,
-        "note": "confirmed_by_engine=严格 proof 门；reviewed_confirmed=通过锚点核验的人工结论；dynamic_verified=白名单本地 fixture 重跑得到 payload_verified 且摘要匹配。三者独立，不改写 evidence.tier / by_tier / 排序 / truth 口径"
+        "note": "confirmed_by_engine=严格 proof 门；reviewed_confirmed=通过锚点核验的人工结论；dynamic_verified=白名单本地 fixture 重跑得到 payload_verified 且摘要匹配。三者独立，不改写 evidence.tier / by_tier；默认排序与旧 truth 指标不变，只有显式 opt-in 的 reviewed_profile 口径才另列其影响"
     })
 }
 
