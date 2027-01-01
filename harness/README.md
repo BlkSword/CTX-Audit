@@ -28,6 +28,6 @@ cargo build --release
 ## 验证状态
 
 - Windows 本轮（2026-12-31，Node v24.14.0，DSH 0.3.0-rc.4）：单元 **47/47 pass，0 fail，0 skipped**；schema **31 rows: 26 ok / 5 skipped / 0 failed**；假 MCP shim 的真实 spawn e2e 验证默认零工具、手动 connect 后 29、保存 workspace 后断开并持久化、再手动 connect 使用新 cwd、/ctx-audit connect 与 disconnect；暂无 Windows 真实 Rust 引擎二进制。
-- 上轮真实 Linux 测试机验证（2026-12-31，真实 ctx-audit 0.2.1 + DSH 0.3.0-rc.4，临时 /tmp/ctx-audit-dsh-verify）：真实 MCP 29 只读工具、真实 ToolsService.execute 调用多个真实工具、standard 0 CTX 而 audit/子代理 29 CTX、真实文件 marker 证明引擎 cwd 随目录变化、reload 后 scoped 工具仍 29；发现并修复 lossless meta undefined 与 surface 分类问题。**本轮手动连接/全局工作区改造尚未在测试机再次真实引擎复跑**；不要把它表述为已经真实机复验。临时进程与目录上轮已清理，Windows live profile 插件仍 disabled。
+- 2027-01-01 真实 Linux 测试机复验 cd446d2（真实 ctx-audit 0.2.1 + 隔离 DSH 0.3.0-rc.4）：启动默认 disconnected/0 工具且无真实 ctx-audit mcp 子进程；连接前 standard 32 工具 0 CTX、audit 与子代理 26 内置/0 CTX 但 audit skill+命令已在 scope；POST /ctx-audit/api/connect 后 audit+child 各 55 个工具含 29 CTX，真实 ToolsService.execute 在 fixture 跑 read_file/coverage_summary/slice_backward/scan_code --mode deep/pr_drift_gate 等得到真实内容/证据并带严格 JSON meta；read_only 拒绝 report_finding。Settings workspace fixture→targetA→targetB：保存即断开至 0 工具、不自动重连；手动 POST connect 后才恢复 29 工具，read_file 父与子代理分别读到 MANUAL_TARGET_A / MANUAL_TARGET_B marker 且 meta.lines 对应变化，证明真实引擎 cwd/project_path 是唯一全局工作区；重启后持久化 targetB、connected:false/toolCount:0/无子进程，手动 connect 才恢复。旧 /scope、/picker 404，/reload 405。临时 /tmp/ctx-audit-manual-verify 与临时进程清理，SSH helper 删除，Windows live profile 插件仍 disabled。
 
 skill dsh-ctx-audit-auditor 只在审计预设作用域注册；规则已同步为手动连接、唯一全局工作区和无输入框控件。

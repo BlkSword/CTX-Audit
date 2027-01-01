@@ -164,7 +164,7 @@ cargo build --release
 - 一个全局审计工作区，所有会话与子代理共用；Settings 或 `/ctx-audit workspace <path>` 更换，保存会断开旧连接，点“连接”才生效。没有输入框选择器、按会话覆盖或父会话继承；`allowedRoots` 限制允许根目录。
 - 默认只读：29/31 个工具（默认 29 只读）；`readOnly: false` 才发布 report_finding/finish_analysis，`writeApproval` 支持 `off | dangerous | all`。
 - 随包 skill `ctx-audit-auditor`、`/ctx-audit` 命令、提示只在审计预设作用域注册。
-- 没有独立 Web 控制台或 SPA 构建。细节见 [harness/README.md](harness/README.md)。上一轮真实 Linux 测试机验证的是旧按会话版本；本轮手动连接/全局工作区改动尚未在测试机真实引擎复跑，当前只有 Windows 单元与假引擎 spawn 验证。
+- 没有独立 Web 控制台或 SPA 构建。细节见 [harness/README.md](harness/README.md)。**2027-01-01 已在真实 Linux 测试机用真实 ctx-audit 0.2.1 + DSH 0.3.0-rc.4 复验本轮 cd446d2**：启动 disconnected/0 工具且无引擎子进程；POST connect 才出现 29 个只读工具；Settings 换工作区后自动断开且不自动重连，真实 read_file 在 targetA/targetB 分别读到对应 marker；重启持久化 targetB 仍不自动连接。详见插件 README。
 
 ### 常用命令
 
@@ -497,6 +497,7 @@ ctx-audit report --from .ctx-audit/gate-artifacts -o json  # 机器可读 gate-r
 | 真实 DSH 0.3.0-rc.4 隔离作用域验证（临时 `DSH_HOME` + 假引擎） | 实时标准预设 Agent 33 工具无 CTX；审计预设 Agent 56 工具含 29 个 `mcp__ctxaudit__*`；根 `ctx.tools` 仅 4 个内置 `team_task_*`；scope API 仅审计预设 `available:true` |
 | 隔离安装校验（临时 `DSH_HOME`，不影响 live profile） | 脚本安装成功；`dsh --profile web --dump-config` 确认 `ctx-audit`、`preset-ctx-audit`，且无 `ctx-audit-mcp`、无注册表覆盖 |
 | 真实 Rust 引擎（2026-12-31，Linux 测试机临时 DSH 0.3.0-rc.4） | **已实测通过**：真实 `ctx-audit 0.2.1` MCP `initialize/tools/list/tools/call` 返回 29 个只读工具与 17 种结果 envelope；真实 DSH `ToolsService.execute` 经插件执行 `read_file`/`coverage_summary`/`slice_backward`/`scan_code --mode deep`/`pr_drift_gate` 等成功；父→子目标继承/覆盖/清除通过真实文件标记验证。测试机 `d647500` 后本地修改 3 文件：修复 DSH lossless presentationMeta `undefined` 校验收敛 + surface 分类回归（57 tests pass）。仍无 Windows 本机 Cargo 引擎二进制，Windows e2e 继续用假引擎。 |
+| 真实 Linux 测试机复验（2027-01-01，cd446d2 手动连接版本） | **通过**：真实 DSH 0.3 + 真实 ctx-audit 0.2.1；启动 connected:false/toolCount:0/无引擎子进程；POST /ctx-audit/api/connect 后 29 个只读工具与真实 engine 子进程；连接前 standard/audit 均无 CTX 工具而 audit skill/command 已在其 scope；连接后 audit+child 各 55 工具有效含 29 CTX；真实 read_file 父/子 marker 随全局 workspace（fixture→targetA→targetB）切换，保存后自动断开、0 工具、不自动重连；重启持久化 targetB、仍 disconnected 且无子进程，手动 connect 才恢复 29 工具。临时目录/进程清理，live DSH 未动。 |
 
 
 ---
