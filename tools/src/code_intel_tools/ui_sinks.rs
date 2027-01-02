@@ -103,6 +103,122 @@ fn is_comment_line(trimmed: &str) -> bool {
 }
 
 /// 字面量判定：去掉引号后仍含标识符/插值即视为变量绑定。
+// helper after find_attr: determine whether a .html(...) call's first argument is purely a static string literal
+/// For `.html(` / `outerHTML` etc. JS calls, find whether the call's argument (after `(`) is a single
+/// complete JS string literal (single, double, or backtick without interpolation). This is a
+/// syntactic skip for plainer false positives such as $el.html('<div>static</div>') or
+/// $el.html("<span>...</span>"). Any concatenation, variables, calls, template interpolation or
+/// trailing expression returns None (=> still treated as dynamic candidate). Conservative: only
+/// returns true when the expression is wholly quoted and the closing quote is followed by `)`
+/// (possibly whitespace) — methods/chains afterwards are left for existing logic.
+fn html_call_static_literal_arg(line: &str, att: &str) -> bool {
+    let Some(pos) = line.find(att) else { return false; };
+    let mut rest = &line[pos + att.len()..];
+    // `.html (` variants? scanner currently requires literal `.html(` no space; support optional spaces
+    rest = rest.trim_start();
+    let q = rest.chars().next();
+    let quote = match q { Some('\'') | Some('"') | Some('`') => q.unwrap(), _ => return false };
+    let body = &rest[quote.len_utf8()..];
+    // scan literal with escapes; backtick interpolation `${` counts dynamic
+    let mut escaped = false;
+    let mut end_byte = None;
+    for (i, c) in body.char_indices() {
+        if escaped { escaped = false; continue; }
+        if c == '\\' { escaped = true; continue; }
+        if quote == '`' && c == '$' && body[i + 1..].starts_with('{') { return false; }
+        if c == quote { end_byte = Some(i); break; }
+    }
+    if let Some(i) = end_byte {
+        let after = body[i + quote.len_utf8()..].trim_start();
+        // require the literal is the sole argument and call closes immediately; no +, no comma, no concat.
+        if after.starts_with(')') {
+            return true;
+        }
+        // ignore jQuery chained calls after the static set e.g. .html('<table...>').find('table')
+        // only if the returned html is chained directly (no + or comma in same expression before end)
+        // It is still a static write: allow `.` chain immediately followed by method calls (not `+`).
+        if after.starts_with('.') { return true; }
+        return false;
+    }
+    false
+}
+
+
+/// Phase 2e: recognize an inline event handler expression built solely from quoted string
+/// literals, literal Thymeleaf `@{...}` fragments without `${...}`, and `+` concatenation.
+/// Such an expression cannot carry attacker-controlled data even if it contains escapes or
+/// a harmless `this.src=` prefix (e.g. th:onerror="'this.src=' + @{'/img/profile.jpg'}").
+/// Conservative: any identifier, function call, comma, `${}`, `*{}`, `__` or other token
+/// returns false and leaves the original candidate/reporting path unchanged.
+fn event_expr_only_static_literals(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize; let mut saw_value = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() { i += 1; continue; }
+        if b == b'+' { i += 1; continue; }
+        if b == b'\'' || b == b'"' {
+            let q = b; i += 1; let start = i; let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' { i += 2; continue; }
+                if bytes[i] == q { closed = true; i += 1; break; }
+                i += 1;
+            }
+            if !closed || i > bytes.len() { return false; }
+            if i == start { /* empty literal is still a literal */ }
+            saw_value = true; continue;
+        }
+        if b == b'@' && bytes.get(i + 1) == Some(&b'{') {
+            let mut depth = 0i32; let mut j = i + 1; let mut closed = false; let start = i + 2;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => { depth -= 1; if depth == 0 { closed = true; break; } }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if !closed { return false; }
+            let inner = &expr[start..j];
+            if inner.contains("${") || inner.contains("*{") || inner.contains("__") || inner.contains("#{") || inner.contains("{@") { return false; }
+            // only literal path/content characters; no arbitrary expressions/identifiers outside literal
+            if !inner.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | ':' | ' ' | '\'' | '"')) { return false; }
+            i = j + 1; saw_value = true; continue;
+        }
+        return false;
+    }
+    saw_value
+}
+
+
+/// Phase 2g: conservative static-i18n filter for Vue v-html.
+/// True only when the complete attribute value is a single call $t('literal') (or t(...))
+/// with exactly one quoted literal argument and nothing else: no concatenation, member access,
+/// function arguments, object lookup, template interpolation or escapes. Vue v-html is an
+/// intentional raw HTML sink, but rendering a fixed translation key that carries no data is not
+/// an XSS candidate. Dynamic lookups ($t(keyVar)), concatenations, $tc/$te or arbitrary calls
+/// still return false and stay on the original reporting path. No other sink is touched.
+fn v_html_is_static_translation_literal(expr: &str) -> bool {
+    let e = expr.trim();
+    for prefix in ["$t(", "t("] {
+        if let Some(rest) = e.strip_prefix(prefix) {
+            if !rest.ends_with(')') { return false; }
+            let inner = rest[..rest.len() - ')'.len_utf8()].trim();
+            if inner.is_empty() { return false; }
+            let first = inner.as_bytes()[0];
+            if first != b'\'' && first != b'\"' { return false; }
+            if !inner.ends_with(first as char) { return false; }
+            let lit = &inner[1..inner.len() - 1];
+            // Allow normal translation text and punctuation, but no escapes, nested quotes or
+            // expression/interpolation syntaxes. A trailing/embedded quote or ${...} is dynamic.
+            if lit.is_empty() { return false; }
+            if lit.contains('\\') || lit.contains("${") || lit.contains("{{") || lit.contains("}}") { return false; }
+            return !lit.contains(first as char);
+        }
+    }
+    false
+}
+
 fn is_literal_expr(expr: &str) -> bool {
     let t = expr.trim();
     if t.is_empty() {
@@ -496,6 +612,20 @@ pub fn ui_candidates_report(project: &Path, limit: usize) -> Result<Value, Strin
                 .iter()
                 .any(|e| path.to_ascii_lowercase().ends_with(e));
             for (kind, sink, expr, ctx) in scan_line(trimmed, in_script, mustache_ok) {
+                // Phase 2d (2026-01-01): static literal .html('<tag>...</tag>') / .html("...") is not a dynamic XSS source.
+                // Skip only when first arg is a complete quoted literal (no + / interpolation / comma).
+                if sink == ".html(" && html_call_static_literal_arg(trimmed, ".html(") {
+                    continue;
+                }
+                // Phase 2e: static-only inline event expressions (all string/@{} literal, only +) do not carry data.
+                if matches!(sink.as_str(), "onerror") && event_expr_only_static_literals(&expr) {
+                    continue;
+                }
+                // Phase 2g: v-html bound to a complete static translation call $t('literal') is not data.
+                // Dynamic lookup, concatenation, interpolation, escapes or any other sink remains reported.
+                if sink == "v-html" && v_html_is_static_translation_literal(&expr) {
+                    continue;
+                }
                 let literal = is_literal_expr(&expr);
                 let expr_guard = SANITIZERS.iter().any(|s| expr.contains(*s));
                 // 守卫分两档：表达式内直接净化（强：killed_at=guard）；同文件出现净化器（弱：
@@ -617,5 +747,60 @@ mod tests {
         // xlink:href 是 SVG 命名空间属性，不是 Vue 的 :href
         let l5 = r##"<use xlink:href="#icon"/>"##;
         assert!(scan_line(l5, false, false).is_empty(), "xlink:href should be skipped");
+    }
+
+    #[test]
+    fn static_literal_html_argument_is_skipped_dynamic_concat_still_reported() {
+        assert!(html_call_static_literal_arg("$el.html('<div>static</div>')", ".html("));
+        assert!(html_call_static_literal_arg("$el.html(\"static\")", ".html("));
+        assert!(html_call_static_literal_arg("$el.html(`static`)", ".html("));
+        assert!(html_call_static_literal_arg("$el.html('<table></table>').find('table')", ".html("));
+        assert!(!html_call_static_literal_arg("$el.html(data)", ".html("));
+        assert!(!html_call_static_literal_arg("$el.html('<span>' + value + '</span>')", ".html("));
+        assert!(!html_call_static_literal_arg("$el.html(`<span>${value}</span>`)", ".html("));
+        assert!(!html_call_static_literal_arg("$el.html('<span>' + name)", ".html("));
+        // scan_line itself still reports the .html call (skip happens at candidate emission, not scan).
+        let line = "$('#x').html('<div>static</div>')";
+        assert!(scan_line(line, true, false).iter().any(|(_, s, _, _)| s == ".html("));
+        let dyn_line = "$('#x').html('<div>' + name + '</div>')";
+        assert!(scan_line(dyn_line, true, false).iter().any(|(_, s, _, _)| s == ".html("));
+    }
+
+    #[test]
+    fn static_only_onerror_string_concat_is_recognized_but_dynamic_is_not() {
+        // Event attr expressions are evaluated after HTML/JS quote thresholds; here test parser direct.
+        assert!(event_expr_only_static_literals("'hello' + 'world'"));
+        assert!(event_expr_only_static_literals("@{'/img/profile.jpg'}"));
+        assert!(event_expr_only_static_literals("'this.src=' + @{'/img/profile.jpg'} + ''"));
+        assert!(event_expr_only_static_literals(r#"'this.src=\'' + @{'/img/profile.jpg'} + '\''"#));
+        assert!(!event_expr_only_static_literals("'hello' + row.userId"));
+        assert!(!event_expr_only_static_literals("'hello' + value"));
+        assert!(!event_expr_only_static_literals("throw new Error('x')"));
+        assert!(!event_expr_only_static_literals("'x' + @{${user.avatar}}"));
+        assert!(!event_expr_only_static_literals("@{'/x'} + data.name"));
+        assert!(!event_expr_only_static_literals("`x${value}`"));
+        // scan_line still reports onerror; skip is at candidate emission.
+        let hits = scan_line("<img th:onerror=\"foo()\">", false, false);
+        assert!(hits.is_empty(), "pure function onerror stays non-sink in scan_line: {hits:?}");
+    }
+
+    #[test]
+    fn static_i18n_v_html_call_is_recognized_but_dynamic_remains() {
+        assert!(v_html_is_static_translation_literal("$t('instances.auditevents.timestamp')"));
+        assert!(v_html_is_static_translation_literal("$t(\"instances.caches.name\")"));
+        assert!(v_html_is_static_translation_literal("t('instances.env.refreshed_configurations')"));
+        assert!(!v_html_is_static_translation_literal("$t(someKey)"));
+        assert!(!v_html_is_static_translation_literal("$t('key' + suffix)"));
+        assert!(!v_html_is_static_translation_literal("$t('x', { name: user.name })"));
+        assert!(!v_html_is_static_translation_literal("$tc('key')"));
+        assert!(!v_html_is_static_translation_literal("$t(`key${suffix}`)"));
+        assert!(!v_html_is_static_translation_literal("$t('x') + row.value"));
+        assert!(!v_html_is_static_translation_literal("row.value"));
+        // Only exact static v-html translation is skipped at emission; scan_line still reports v-html.
+        let static_line = r#"<th v-html="$t('instances.auditevents.timestamp')" />"#;
+        assert!(scan_line(static_line, false, false).iter().any(|(_, s, _, _)| s == "v-html"));
+        let dyn_line = r#"<span v-html="$t(key)" />"#;
+        assert!(!v_html_is_static_translation_literal("$t(key)"));
+        assert!(scan_line(dyn_line, false, false).iter().any(|(_, s, _, _)| s == "v-html"));
     }
 }

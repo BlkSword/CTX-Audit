@@ -51,6 +51,8 @@ pub mod ui_sinks;
 pub mod authz;
 pub mod drift;
 pub mod triage;
+/// 分诊首屏展示层。
+pub(crate) mod triage_first_screen;
 pub mod config_facts;
 pub mod harness;
 pub mod probe;

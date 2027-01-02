@@ -989,12 +989,17 @@ pub fn audit_triage_report_with_profile(project: &Path, limit: usize, scan_mode:
     let full_ui_linked_auth_gap = leads.iter().filter(|l| l["source"].as_str() == Some("ui") && l["render_links_auth_gap_count"].as_u64().unwrap_or(0) > 0).count();
     let full_perm_rendering = leads.iter().filter(|l| l["source"].as_str() == Some("permission") && l["renders_xss_template"].as_bool() == Some(true)).count();
     let returned = cap.min(leads.len());
-    leads.truncate(returned);
+    // 先给全量 leads 赋确定性编号（未返回项不会出现在 legacy leads 中），再构建首屏视图，
+    // 保证 first_screen 的 lead_id / primary.id / members[].id 与 legacy T### 完全一致。
     for (i, l) in leads.iter_mut().enumerate() {
         if let Some(o) = l.as_object_mut() {
             o.insert("id".to_string(), json!(format!("T{:03}", i + 1)));
         }
     }
+    // 首屏分层视图（展示层，Phase 1）：在截断前对全量 leads 做同族归并；
+    // 不改原始 leads 的顺序/行数/id，也不作为 truth 评测输入。
+    let first_screen = super::triage_first_screen::build_first_screen(&leads, returned);
+    leads.truncate(returned);
 
     let mut boundaries: Vec<&str> = Vec::new();
     if method_routes == 0 { boundaries.push("endpoint_axis_no_routes"); }
@@ -1154,6 +1159,7 @@ pub fn audit_triage_report_with_profile(project: &Path, limit: usize, scan_mode:
             },
         },
         "leads": leads,
+        "first_screen": first_screen,
         "honesty": [
             "facts 只陈述引擎读到/没读到的事实；absent 注解不等于未授权",
             "leads 中 evidence_class=lead 的条目是启发式候选（structural/heuristic），不是确认漏洞；confirmed 才进入发现",
@@ -1455,6 +1461,28 @@ pub fn triage_markdown(v: &Value) -> String {
         v["counts"]["leads_total"].as_u64().unwrap_or(0),
         v["counts"]["leads_returned"].as_u64().unwrap_or(0),
     ));
+    // 首屏视图摘要（仅新报告带 first_screen；旧 JSON/最小测试报告缺该键时跳过，不输出误导性 0）。
+    if let Some(fs) = v["first_screen"].as_object() {
+        if let Some(st) = fs.get("stats").and_then(|z| z.as_object()) {
+            let layer = |k: &str| st.get("by_layer").and_then(|z| z.get(k)).and_then(|z| z.as_u64()).unwrap_or(0);
+            let strength_brief = st.get("by_evidence_strength").and_then(|z| z.as_object()).map(|m| {
+                let mut parts: Vec<String> = m.iter().map(|(k, v)| format!("{}={}", k, v.as_u64().unwrap_or(0))).collect();
+                if parts.is_empty() { String::new() } else { format!(" · 证据强度 {{{}}}", parts.join(", ")) }
+            }).unwrap_or_default();
+            s.push_str(&format!(
+                "- 首屏视图（展示层归并，不改原始 leads/证据判据/truth 评测）: 原始 leads {}（返回 {}）→ 簇 {}（展示 {}）· 代表行 {} + 成员覆盖 {}（折叠 {}）· 去重文件 {} · 层 focus {} / next {} / rest {}{}\n",
+                st.get("leads_total").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("raw_leads_returned").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("groups_total").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("groups_returned").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("groups_returned").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("rows_represented").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("rows_folded").and_then(|z| z.as_u64()).unwrap_or(0),
+                st.get("distinct_files_returned").and_then(|z| z.as_u64()).unwrap_or(0),
+                layer("focus"), layer("next"), layer("rest"), strength_brief,
+            ));
+        }
+    }
     // 模板/路由互指（有则显示；旧报告缺字段时跳过，不输出误导性的 0）。
     // 全量口径优先（template_render_linked_candidates_total），旧报告回退到 candidates。
     let linked_ui = v["facts"]["ui"]["template_render_linked_candidates_total"].as_u64().or_else(|| v["facts"]["ui"]["template_render_linked_candidates"].as_u64());
@@ -1603,6 +1631,38 @@ pub fn triage_markdown(v: &Value) -> String {
             s.push_str(&format!("- 配置事实: {}\n\n", bits.join(" · ")));
         }
     }
+    // 首屏分层视图（人读优先）：每簇一行，列出代表 lead 与折叠成员数；legacy leads 全表仍保留在下方。
+    // Phase 2：有 evidence_strength 的报告加一列（旧最小 JSON 缺该键时显示 '-'，不破坏既有表格）。
+    if let Some(fs) = v["first_screen"].as_object() {
+        if let Some(groups) = fs.get("groups").and_then(|g| g.as_array()) {
+            s.push_str("## 首屏视图（展示层：同 source+file+kind 归并；不改原始 leads、证据判据或 truth 评测）\n\n");
+            s.push_str("| 排名 | 层 | 优先级 | 证据强度 | 来源 | 位置 | 条数 | 焦点信号 | 代表 lead 摘要 |\n|---|---|---|---|---|---|---|---|---|\n");
+            for g in groups {
+                let p = &g["primary"];
+                let loc = format!("{}:{}", g["file"].as_str().unwrap_or(""), p["line"].as_u64().unwrap_or(0));
+                let sigs: Vec<String> = g["signals"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|z| z.to_string())).collect()).unwrap_or_default();
+                let mut brief = p["why"].as_str().unwrap_or("").to_string();
+                if let Some(k) = p["kind"].as_str() { brief = format!("{}: {}", k, brief); }
+                let members: Vec<String> = g["members"].as_array().map(|a| a.iter().filter_map(|m| m["line"].as_u64().map(|n| n.to_string())).collect()).unwrap_or_default();
+                if g["cluster_size"].as_u64().unwrap_or(1) > 1 {
+                    brief.push_str(&format!(" 〔折叠 {} 行: {}{}〕", g["cluster_size"].as_u64().unwrap_or(1), members.iter().take(8).cloned().collect::<Vec<_>>().join(","), if members.len() > 8 { ",…" } else { "" }));
+                }
+                s.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | `{}` | {} | {} | {} |\n",
+                    g["rank"].as_u64().unwrap_or(0),
+                    g["layer"].as_str().unwrap_or(""),
+                    g["priority"].as_str().unwrap_or(""),
+                    g["evidence_strength"].as_str().unwrap_or("-"),
+                    g["source"].as_str().unwrap_or(""),
+                    loc,
+                    g["cluster_size"].as_u64().unwrap_or(1),
+                    sigs.join(", "),
+                    brief.replace('|', "\\|"),
+                ));
+            }
+            s.push_str("\n<details><summary>原始 leads 表（legacy，顺序与行数不变）</summary>\n\n");
+        }
+    }
     s.push_str("| 优先级 | 来源 | 证据类别 | 位置 | 是什么 | 为什么 | 证伪/下一步 |\n|---|---|---|---|---|---|---|\n");
     if let Some(items) = v["leads"].as_array() {
         for it in items {
@@ -1668,6 +1728,9 @@ pub fn triage_markdown(v: &Value) -> String {
                 loc, what.replace('|', "\\|"), why.replace('|', "\\|"), next.replace('|', "\\|"),
             ));
         }
+    }
+    if v["first_screen"].as_object().map(|f| f.get("groups").is_some()).unwrap_or(false) {
+        s.push_str("\n</details>\n");
     }
     s.push_str("\n> ");
     if let Some(h) = v["honesty"].as_array() {
