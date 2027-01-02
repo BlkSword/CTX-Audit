@@ -43,8 +43,8 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/ctx-audit dist/
-          cp target/${{ matrix.target }}/release/ctx-audit-daemon dist/
+          cp target/${{ matrix.target }}/dist/ctx-audit dist/
+          cp target/${{ matrix.target }}/dist/ctx-audit-daemon dist/
           cp -r rules dist/rules
           tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
 
@@ -53,8 +53,8 @@ jobs:
         shell: pwsh
         run: |
           mkdir dist
-          copy target/${{ matrix.target }}/release/ctx-audit.exe dist/
-          copy target/${{ matrix.target }}/release/ctx-audit-daemon.exe dist/
+          copy target/${{ matrix.target }}/dist/ctx-audit.exe dist/
+          copy target/${{ matrix.target }}/dist/ctx-audit-daemon.exe dist/
           xcopy rules dist\rules\ /E /I
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}.zip
 
