@@ -590,7 +590,7 @@ autopilot(budget=3)                                             # 3.3KB
 ### 12.4 派发模板（复制即用）
 
 ```text
-你在做只读安全审计。项目根：<abs>（主会话使用宿主的唯一全局 CTX-Audit 工作区；子代理共用该工作区，没有 per-session 目标控件）。引擎：MCP `mcp__ctxaudit__*`（只有在用户已在 Settings → CTX-Audit 手动连接、且你在审计预设/继承子代理时可见；仅只读 29 个）或 CLI <abs ctx-audit>（0.2.1）。
+你在做只读安全审计。项目根：<abs>（主会话使用宿主的唯一全局 CTX-Audit 工作区；子代理共用该工作区，没有 per-session 目标控件）。引擎：MCP `mcp__ctxaudit__*`（只有在用户已在 Settings → CTX-Audit 手动连接、且你在审计预设/继承子代理时可见；仅只读 29 个）或 CLI <abs ctx-audit>（0.3.0）。
 硬规则：只读；每条结论给 相对路径:行号 + ≤5 行原文；分类只许 tp/fp/hardening；
 必须实际执行 ≥3 次引擎调用（MCP 如 coverage_summary / candidate_chains / slice_backward / template_sinks，
 或 CLI explain-route / chain --list / scan --taint），

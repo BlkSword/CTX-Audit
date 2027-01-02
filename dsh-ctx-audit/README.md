@@ -1,6 +1,6 @@
 # @local/dsh-ctx-audit
 
-CTX-Audit 的 DSH 深度适配插件（独立包，版本 0.2.1，兼容 DSH 0.3.0-rc.4，Node ≥22）。宿主半区仅在显式手动操作时连接本机 ctx-audit。审计预设内的 scoped companion 只在 CTX-Audit Auditor 预设作用域注册工具、/ctx-audit 命令、随包 skill 与系统提示。输入框里没有目标选择控件；Settings → CTX-Audit 提供可更换、持久化的唯一全局审计工作区与可执行文件路径。
+CTX-Audit 的 DSH 深度适配插件（独立包，版本 0.3.0，兼容 DSH 0.3.0-rc.4，Node ≥22）。宿主半区仅在显式手动操作时连接本机 ctx-audit。审计预设内的 scoped companion 只在 CTX-Audit Auditor 预设作用域注册工具、/ctx-audit 命令、随包 skill 与系统提示。输入框里没有目标选择控件；Settings → CTX-Audit 提供可更换、持久化的唯一全局审计工作区与可执行文件路径。
 
 ## 当前行为
 

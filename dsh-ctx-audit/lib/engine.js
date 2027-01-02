@@ -224,7 +224,7 @@ export class MCPEngineSession {
     if (this.ready) return this.ready;
     this._spawn();
     const id = this.nextId++;
-    this.ready = this._request({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'dsh-ctx-audit', version: '0.2.1' } } }, this.startupTimeoutMs)
+    this.ready = this._request({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'dsh-ctx-audit', version: '0.3.0' } } }, this.startupTimeoutMs)
       .then((result) => {
         const negotiated = String(result.protocolVersion || PROTOCOL_VERSION);
         if (negotiated !== PROTOCOL_VERSION) throw new Error(`unsupported MCP protocol version: ${negotiated}`);

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-ctx-audit",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "CTX-Audit for DeepSeek Harness: manual-connect local engine adapter with a Settings-managed editable audit workspace, scoped read-only tools in the CTX-Audit Auditor preset, bundled skill and specialized tool cards.",
   "icon": "./icon.svg",
   "type": "module",
