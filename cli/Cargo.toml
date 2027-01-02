@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Security analysis daemon toolkit"
+description = "CTX-Audit CLI: deterministic security evidence and PR drift gate for human-led audits"
 
 [[bin]]
 name = "ctx-audit"

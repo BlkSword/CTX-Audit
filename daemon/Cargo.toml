@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Security analysis daemon for CTX-Audit"
+description = "CTX-Audit daemon: persistent incremental analysis cache and local IPC service"
 
 [[bin]]
 name = "ctx-audit-daemon"

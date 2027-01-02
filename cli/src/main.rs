@@ -19,7 +19,7 @@ use miette::{IntoDiagnostic, Result};
 #[command(author = "CTX-Audit Contributors")]
 #[command(version = VERSION)]
 #[command(
-    about = "CTX-Audit：确定性安全事实层与 PR 漂移闸门（人工审计取证辅助）",
+    about = "CTX-Audit：面向人工审计的确定性安全证据层与 PR 漂移闸门",
     long_about = "CTX-Audit — 面向人工审计与 Agent 的确定性安全事实层：端点/鉴权覆盖、候选链与证伪、模板/扫描证据面、统一分诊板、PR 漂移闸门与人工复核记录。\n\n引擎只输出可复核的事实、证据与门禁（heuristic / structural / confirmed 严格分层）；最终判定由人或经授权的 Agent 作出。子命令各有 --help。标注为 MCP 的工具（含 Agent 专属原语与会话状态工具）不在此 CLI 面，只通过 MCP 服务器提供。"
 )]
 #[command(propagate_version = true)]

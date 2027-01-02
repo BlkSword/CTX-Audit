@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Tool system for CTX-Audit"
+description = "CTX-Audit MCP tools: evidence surfaces, triage, chain dossiers and review verification"
 
 [features]
 default = ["legacy-tools"]
