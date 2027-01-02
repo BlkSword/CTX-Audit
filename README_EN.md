@@ -177,6 +177,8 @@ ctx-audit explain-route ./myproject /admin/users --assert uncovered
 # 4) Candidate chains / dossiers
 ctx-audit chain ./myproject --list
 ctx-audit chain ./myproject --id <chain-id>
+# 4b) mechanistic chain-step assertion (CI-friendly): exit 0=assertion holds, 1=failed/out-of-range, 2=bad args
+ctx-audit chain ./myproject --id <chain-id> --assert-step 2 --expect line_present -o json
 
 # 5) On-demand probes
 ctx-audit probe reach ./myproject \
@@ -207,6 +209,8 @@ ctx-audit chain-review ./myproject --status
 # 12) MCP server (stdio)
 ctx-audit mcp
 ```
+
+> `--help`: start with `ctx-audit --help`, then `ctx-audit <CMD> --help` (e.g. `chain --help` lists `--assert-step <STEP>` / `--expect line_present|line_absent`). `chain --id <ID> --assert-step <N>` is the CLI counterpart of the `assert_chain_step` MCP tool; other agent-only MCP tools (`read_file`, `list_files`, `slice_backward`, `trace_params`, `harness_skeleton`, `audit_brief`, `trace_vulnerability_chain`, session/investigation state tools) are MCP-only (see SKILLS.md). `completion <SHELL>` currently prints a hint only and does not generate completion scripts.
 
 ### GitHub Actions (example)
 

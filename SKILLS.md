@@ -255,6 +255,8 @@ a look — the engine never removes a candidate silently, and neither should you
 
 `ctx-audit triage <PATH> [--limit N] [--scan rules|taint|deep] [--truth-file FILE] [-o json|md]` prints the
 unified triage board (facts, ranked leads with `missing_for_confirmed`, truth calibration), and
+`ctx-audit chain <PATH> --id <CHAIN_ID> --assert-step <N> [--expect line_present|line_absent] [-o json|md]` performs a mechanistic chain-step assertion (same backend as MCP `assert_chain_step`): checks whether step N's symbol is still present on its source line; JSON is `chain-step-assert/v1` (`pass` + `detail`). Exit 0 = assertion holds, 1 = failed/step out of range, 2 = bad args. CLI-side counterpart of the MCP tool; it does not mark a chain confirmed.
+
 `ctx-audit chain-review <PATH> --id <CHAIN_ID> [-o json|md]` prints a fillable `chain-confirmation/v1`
 template for that chain (anchors pre-filled with line excerpts and SHA-256; reviewer/verdict left empty).
 `chain-review <PATH> --status` reports only the `.ctx-audit/chain-confirmations.json` file state.
@@ -266,6 +268,14 @@ matching `evidence_sha256`. Neither changes `evidence.tier` or `confirmed_by_eng
 `.ctx-audit/taint-confirmations.json` (`taint-confirmation/v1`) is the analogous review record.
 
 Additional **opt-in** flags keep the default engine-calibrated reports unchanged: `triage --reviewed-profile` (promote verified review records to P1 in the reviewed profile and add the independent `reviewed_profile` facts/truth block; truth engine metrics are untouched), `gate --reviewed-profile [--reviewed-block]` (independent `chain_reviewed_confirmed` / `chain_dynamic_fixture_verified` verdicts, warn by default, block with `--reviewed-block`; `light` skips it). These flags never make a chain `confirmed_by_engine`; a dynamic record is honored only inside a whitelisted `CTX_AUDIT_VERIFY_DIR` local fixture, never against a real target.
+
+---
+
+### CLI vs MCP surface
+
+- CLI (`ctx-audit --help`; 27 subcommands) is the full human/CI control plane for engine facts, triage, chain/dossier/step assertions, gate, review helpers and verify.
+- MCP (31 full / 29 read-only tools) is the agent-facing protocol surface. Agent-only tools have **no** CLI command: `read_file`, `list_files`, `slice_backward`, `get_sanitizer_guards`, `get_framework_context`, `trace_params`, `harness_skeleton`, `audit_brief`, `trace_vulnerability_chain`, `finish_analysis`, `report_finding`, and the stateful audit-session/investigation/plan tools (`start_audit_session`, `start_investigation`, `log_investigation_step`, `conclude_investigation`, `conclude_audit_session`, `audit_plan`, `audit_finalize_report`). Use MCP for these; do not assume a CLI flag exists.
+- `ctx-audit completion <SHELL>` currently only prints a hint (no generated completion script); do not rely on `--completion <SHELL>`.
 
 ---
 

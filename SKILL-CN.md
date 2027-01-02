@@ -234,6 +234,8 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 ### 5.1 人工 / 动态复核辅助（只读）
 
 `ctx-audit triage <PATH> [--limit N] [--scan rules|taint|deep] [--truth-file FILE] [-o json|md]` 输出统一分诊板（事实、带 `missing_for_confirmed` 的排序 leads、真值评测）。
+`ctx-audit chain <PATH> --id <CHAIN_ID> --assert-step <N> [--expect line_present|line_absent] [-o json|md]` 做链步骤机械证伪（与 MCP `assert_chain_step` 同后端）：检查第 N 步的符号是否仍出现在对应源码行；输出 `chain-step-assert/v1`（`pass`+`detail`）。退出码 0=期望成立，1=不成立/步骤越界，2=参数错误。CLI 一侧的对应入口；不会把链标成 confirmed。
+
 `ctx-audit chain-review <PATH> --id <CHAIN_ID> [-o json|md]` 按链打印可填写的 `chain-confirmation/v1` 模板：锚点原文摘录与整行 SHA-256 已按当前源码算好，reviewer/basis/verdict 留空。`chain-review <PATH> --status` 只报告 `.ctx-audit/chain-confirmations.json` 的文件级状态。
 两者都只读：不写项目文件、不执行动态验证，也不会自己把链标成 confirmed。填好的记录在下次 `chain` / `triage` 重算时由引擎逐条核验：`reviewed_confirmed=true` 只表示人工声明通过锚点与步骤绑定校验；`dynamic_verified=true` 需要 `CTX_AUDIT_VERIFY_DIR` 白名单内的本地 fixture 实跑达到 `payload_verified` 且 `evidence_sha256` 匹配。二者都不改 `evidence.tier` 或 `confirmed_by_engine`。污点 finding 的同类审阅记录是 `.ctx-audit/taint-confirmations.json`（`taint-confirmation/v1`）。
 
@@ -241,7 +243,17 @@ finding 是**候选**：`candidate: true`、`decision_required: true`。读 `det
 
 ---
 
-## 6. 输出契约（除任务另有要求外输出 JSON）
+### CLI 与 MCP 面边界
+
+- CLI（`ctx-audit --help`；27 个子命令）是人类/CI 的完整控制面：引擎事实、分诊、链/链档/步骤证伪、闸门、复核辅助与受限动态验证。
+- MCP（完整 31 / 只读 29 个工具）是给 Agent 的协议面。**没有 CLI 命令**的 Agent 专属工具：`read_file`、`list_files`、`slice_backward`、`get_sanitizer_guards`、`get_framework_context`、`trace_params`、`harness_skeleton`、`audit_brief`、`trace_vulnerability_chain`、`finish_analysis`、`report_finding`，以及有状态的审计会话/调查/计划工具（`start_audit_session`、`start_investigation`、`log_investigation_step`、`conclude_investigation`、`conclude_audit_session`、`audit_plan`、`audit_finalize_report`）。这些只能用 MCP（或直接调 Rust 库）；不要假设存在对应 CLI 参数。
+- `ctx-audit completion <SHELL>` 目前只打印说明提示（不生成补全脚本）；不支持 `--completion <SHELL>`。
+
+---
+
+## 6. 输出契约
+
+（除任务另有要求外输出 JSON）
 
 ```json
 {

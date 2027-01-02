@@ -182,6 +182,8 @@ ctx-audit explain-route ./myproject /admin/users --assert uncovered
 # 4) 候选链 / 链档
 ctx-audit chain ./myproject --list
 ctx-audit chain ./myproject --id <chain-id>
+# 4b) 链步骤机械证伪（可进 CI）：退出码 0=期望成立，1=不成立/越界，2=参数错误
+ctx-audit chain ./myproject --id <chain-id> --assert-step 2 --expect line_present -o json
 
 # 5) 按需探针
 ctx-audit probe reach ./myproject \
@@ -212,6 +214,8 @@ ctx-audit chain-review ./myproject --status
 # 12) MCP server（stdio）
 ctx-audit mcp
 ```
+
+> `--help`：总入口 `ctx-audit --help`，各子命令 `ctx-audit <CMD> --help`（例：`chain --help` 列出 `--assert-step <STEP>` / `--expect line_present|line_absent`）。`chain --id <ID> --assert-step <N>` 是 `assert_chain_step` 工具对应的 CLI 入口；其余 Agent 专属 MCP 工具（`read_file`、`list_files`、`slice_backward`、`trace_params`、`harness_skeleton`、`audit_brief`、`trace_vulnerability_chain`、会话/调查状态类）只在 MCP 面提供，详见 SKILLS.md。`completion <SHELL>` 当前只打印提示，不生成补全脚本。
 
 ### GitHub Actions（示例）
 

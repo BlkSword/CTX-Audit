@@ -11,6 +11,8 @@ pub async fn execute(
     path: String,
     list: bool,
     id: Option<String>,
+    assert_step: Option<usize>,
+    expect: String,
     sink: Option<String>,
     entry: Option<String>,
     learn: bool,
@@ -62,6 +64,41 @@ pub async fn execute(
         } else {
             println!("{text}");
         }
+        return Ok(());
+    }
+
+    if let Some(step) = assert_step {
+        // 机械步骤证伪：离线复核口径与 MCP assert_chain_step / 库函数 chain_assert_step_report 同源。
+        let Some(chain_id) = id else {
+            return Err(miette!("--assert-step 需要同时提供 --id <CHAIN_ID>"));
+        };
+        if step == 0 {
+            eprintln!("--assert-step 从 1 开始（1-based）；收到 0");
+            std::process::exit(2);
+        }
+        if expect != "line_present" && expect != "line_absent" {
+            eprintln!("--expect 只接受 line_present 或 line_absent（收到 {expect}）");
+            std::process::exit(2);
+        }
+        let data = ctx_audit_tools::chain_assert_step_report(&root, &chain_id, step, &expect)
+            .map_err(|e| miette!("{}", e))?;
+        let pass = data["pass"].as_bool().unwrap_or(false);
+        if output.eq_ignore_ascii_case("md") {
+            println!("# 链步骤证伪：`{}` 第 {} 步", chain_id, step);
+            println!();
+            println!("- 期望: `{}` · 结果: **{}**（pass={}）", expect, if pass { "PASS" } else { "FAIL" }, pass);
+            if let Some(d) = data.get("detail") {
+                println!("- 文件: `{}:{}` · 符号: `{}`", d["file"].as_str().unwrap_or(""), d["line"].as_u64().unwrap_or(0), d["symbol"].as_str().unwrap_or(""));
+                let text = d["line_text"].as_str().unwrap_or("");
+                if !text.is_empty() { println!("- 源码行: `{}`", text.replace('`', "\\`")); }
+                if d.get("present").is_some() { println!("- 符号在该行出现: {}", d["present"].as_bool().unwrap_or(false)); }
+                if let Some(reason) = d.get("reason").and_then(|v| v.as_str()) { println!("- 拒绝原因: {}（该链共 {} 步）", reason, d["steps"].as_u64().unwrap_or(0)); }
+            }
+            if !pass { std::process::exit(1); }
+            return Ok(());
+        }
+        println!("{}", serde_json::to_string_pretty(&data).into_diagnostic()?);
+        if !pass { std::process::exit(1); }
         return Ok(());
     }
 
